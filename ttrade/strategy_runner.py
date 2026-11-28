@@ -1747,7 +1747,7 @@ class PortfolioRunner:
                 # 🔴 信号一算完就按回测末态播种，不必等账户连上 / 开盘 /
                 # 走到 `_rebalance`。没接账户时界面和两个盈亏列也要立刻显示
                 # 回测末态，而不是先空一格再等第一笔 tick。
-                # 幂等；真正开跑的那一轮 `_rebalance` 首轮还会再对齐一次。
+                # 一次性（`_seed_theo` 自己把 based 立起来），后面不会再补种。
                 if not st.based:
                     self._seed_theo(st)
                 cost = time.monotonic() - t0
@@ -3638,24 +3638,28 @@ class PortfolioRunner:
         return int(getattr(st, "target", 0) or 0)
 
     def _seed_theo(self, st: SlotState) -> int:
-        """加载首轮：把 K 线内那族的理论仓按**回测末态**补进 `target`。
+        """加载首轮：把理论仓摆成**回测末态**，并让发单基线跟它相等（H 方案）。
 
-        为什么只补 K 线内那一族：普通策略的 `target` 本来就由信号算出（回测是
+        为什么要补 K 线内那一族：普通策略的 `target` 本来就由信号算出（回测是
         同一个数）；K 线内那族加载时还没走到触发价，`target` 恒 0，不回填的话
         界面会说「策略空仓」、一键对齐也看不见这些腿（2026-11-23 用户报的
         「34 个品种理论持仓全是 0、回测里 29 个品种有仓」）。
 
-        只补 **0 → 非 0**：`_ib_arm` 如果已经在盘中把 target 改成 0（反向突破
-        离场）或 ±手数（触发入场），那是更权威的实时判断，不回摆。
-        幂等、只写内存、不读账户、不发单。
+        🔴 **一次性**：进来先把 `based` 立起来。否则盘中出了离场信号、`target`
+        被状态机改成 0 之后，下一拍"补种"又会把它补回老仓 —— 平仓单永远发不出去
+        （没接账户时 `_rebalance` 不走，这个坑必现）。
+
+        只写内存：不读账户、不发单、不写盘；`based_target = target` 保证加载
+        这一刻 `delta = 0`，一手不发。
         """
-        if not self._ib_on(st):
+        if st.based:
             return int(st.target or 0)
-        if int(st.target or 0):
-            return int(st.target)
-        n = int(self._theo_lots_qty(st) or 0)
-        if n:
-            st.target = n
+        if self._ib_on(st) and not int(st.target or 0):
+            n = int(self._theo_lots_qty(st) or 0)
+            if n:
+                st.target = n
+        st.based_target = int(st.target or 0)
+        st.based = True
         return int(st.target or 0)
 
     def _slot_pnl(self, st: SlotState) -> tuple[float, float, float, str]:
@@ -4260,12 +4264,10 @@ class PortfolioRunner:
         # 手动修复，系统绝不自动补（用户要极致简化 + 实盘稳定）。
         # 换月段在上面：老合约平仓是独立的实时事件，不受这套逻辑影响。
         if not st.based:
-            st.based = True
             # 🔴 H 方案：加载首轮把两边都摆成回测末态（K 线内那族 target 还是
             # 0，由 `_seed_theo()` 按 signal × 开仓手数补上）。只摆内存，
             # 不读账户、不发单、不写盘，加载这一刻依旧零交易。
             qty = self._seed_theo(st)
-            st.based_target = int(st.target)
             st.last_action = (
                 f"已加载：回测末态理论仓 {qty:+d} 手（已作为发单基线），"
                 "加载这一刻不开仓（等新数据改变理论仓）")

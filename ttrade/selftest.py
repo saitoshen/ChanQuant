@@ -1617,6 +1617,12 @@ def _run() -> tuple[bool, list[str]]:
                 f"K 线内策略的理论仓该是 signal×lots = -32，实际 {got} —— "
                 "「理论持仓」列又会显示成 0（2026-11-23 用户报的 sbbox）")
 
+        # ①b 播种是一次性的：播完就按「持仓 -32」走，不会每拍补种
+        st.target = 0
+        f._seed_theo(st)
+        if int(st.target) != 0:
+            raise RuntimeError(f"播种不是一次性：target 又变回 {st.target}")
+
         # ② 普通策略：理论仓就是 target
         st2 = SR.SlotState(cfg=mk("t-plain", "ma_cross", sizing="fixed",
                                   volume=1))
@@ -1724,9 +1730,14 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(f"冷启动没按回测末态补进 target：{st.target}")
         if f._theo_qty(st) != -8:
             raise RuntimeError("冷启动还没触发过，理论仓该按回测口径 -8")
+        # 播种是按「回测末态持仓 -8」进来的；下面要验**盘中入场**，先摆成空仓
+        st.target, st.based_target, st.ib_fired = 0, 0, False
         f._intrabar_tick(st)
         if int(st.target) != -8:
             raise RuntimeError(f"盘中触发后理论仓该是 -8：{st.target}")
+        # 触发之后基线还是 0（单子还没发），发出去那一刻 `_rebalance` 才前移
+        if int(st.based_target) != 0:
+            raise RuntimeError(f"策略层不该自己前移基线：{st.based_target}")
         # signal 闪一下变 0，理论仓不许跟着回去（用户报的那个现象）
         st.signal = 0
         if f._theo_qty(st) != -8:
@@ -7439,14 +7450,14 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(f"对齐该补开 8 手空，实发 {sent}")
         # ④ 🔴 G 方案：一键对齐是**账户层面**操作，不碰策略状态 —— target /
         #     based_target 一个子儿都不动。对齐补的仓属于账户，跟策略无关。
+        #     基线是加载首轮（`_seed_theo`）写进去的 -8，对齐前后必须一样。
         if int(st.target or 0) != -8:
             raise RuntimeError(f"对齐不该改策略 target（应是 -8）：{st.target}")
-        if int(st.based_target or 0) != 0:
-            raise RuntimeError(f"对齐不该写策略基线：{st.based_target}")
+        if int(st.based_target or 0) != -8:
+            raise RuntimeError(f"对齐改了策略基线：{st.based_target}")
 
-        # ④b 策略为什么不会因为对齐自动发单：先把基线摆成理论仓（= 加载首轮
-        #     做的事），delta = -8 − (-8) = 0 ⇒ 一手不发。
-        st.based_target = -8
+        # ④b 策略为什么不会因为对齐自动发单：基线已经在加载首轮对齐到理论仓，
+        #     delta = -8 − (-8) = 0 ⇒ 一手不发。
         r._pos = {"SHFE.cu2701": P(0, 8)}
         r._align_slot.pending.clear()
         sent.clear()
@@ -8818,9 +8829,16 @@ def _run() -> tuple[bool, list[str]]:
         if int(st.target) != -8 or st.based_target != -8:
             raise RuntimeError(f"K 线内理论仓该补成 -8：{st.target}/{st.based_target}")
 
-        # ②b 🔴 反证：反向突破离场（target 改 0，基线仍是 -8）⇒ 必须发 +8 平仓。
-        #     以前拿 target 当基线，加载时 target=0 ⇒ 离场 Δ=0，平仓单被吞掉。
+        # ②b 🔴 播种是**一次性**的：出场把 target 写成 0 之后，下一拍 tick 还会
+        #     调 `_seed_theo()` —— 它必须直接返回，不许把仓位补回 -8。否则没接
+        #     账户时（`_rebalance` 不走）平仓单永远发不出去。
         st.target = 0
+        r._seed_theo(st)
+        if int(st.target) != 0:
+            raise RuntimeError(f"一次性播种被破坏：target 又变回 {st.target}")
+
+        # ②c 🔴 反证：反向突破离场（target 改 0，基线仍是 -8）⇒ 必须发 +8 平仓。
+        #     以前拿 target 当基线，加载时 target=0 ⇒ 离场 Δ=0，平仓单被吞掉。
         st.pending.clear()
         r.book.clear()
         r._rebalance(st)
