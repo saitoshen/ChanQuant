@@ -14,6 +14,10 @@
 策略 id 跟着组合文件走，所以删掉再加回来是同一条。
 
 清仓（仓位归 0）的条目直接删掉，文件不会越积越大。
+
+🔴 2026-11-28 去台账定稿后，这套持久化已经**不再被实盘引擎读写**：held 由
+回测末态播种 + 发单落定，real_day 从回测交易记录重算。保留模块只为兼容旧
+调用与历史数据清理，不要再往里加状态。
 """
 
 from __future__ import annotations
@@ -34,8 +38,7 @@ def _path() -> str:
 
 
 def exists() -> bool:
-    """账本文件在不在。**第一次**启动（升级上来的老用户）要据此认领账户里已有的
-    仓位，见 `PortfolioRunner._adopt_if_needed`。"""
+    """账本文件在不在（兼容旧调用；E 方案后引擎已不再据此认领账户仓）。"""
     return os.path.exists(_path())
 
 
@@ -51,9 +54,7 @@ def _read() -> dict:
 def _write(data: dict) -> None:
     try:
         if not data:
-            # 一条仓位都没有时不留空文件。`exists()` 是「本机已经启用过账本」的
-            # 标志，留个空文件会让首次认领（见 `_adopt_if_needed`）永远跳过 ——
-            # 那种情况下一启动就会在已有的仓上再开一遍。
+            # 一条仓位都没有时不留空文件，免得老版本残留影响兼容读取。
             if os.path.exists(_path()):
                 os.remove(_path())
             return

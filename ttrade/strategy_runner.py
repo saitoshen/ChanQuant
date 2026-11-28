@@ -158,10 +158,6 @@ SIG_BUDGET_MAX = 32
 #: 策略每轮都打就成刷屏了，只记录真正拖慢首屏的那几条。
 SLOW_SIGNAL_SEC = 1.0
 
-# 刚记完账（本策略成交）之后，账户持仓明细要过几百毫秒才跟上。这段时间里
-# 账本比账户多是一时的，不能当成「被手工平了」去收窄 —— 见 `_trim`。
-BOOK_GRACE = 3.0
-
 # 「一键对齐」两次点击之间至少隔这么久。连点两下不该下发两轮。
 ALIGN_GAP = 5.0
 
@@ -439,27 +435,31 @@ class SlotState:
     running: bool = False
     signal: int = 0
     lots: int = 1              # 一次满仓对应几手（按资金 / 止损金额算出来）
-    #: **下单目标**（手）。普通策略它就等于「理论净仓」= signal × lots；
-    #: K 线内那一族（`sbbox_ib` 等）只有盘中碰到触发价才会变 —— 它们的理论
-    #: 净仓另算（`_theo_qty`，= signal × lots，与回测同一口径），因为「策略
-    #: 认为该持多少」和「现在该不该按这个价发单」是两件事。
+    #: **策略口径的理论持仓**（手，带符号）—— 2026-11-28 用户定稿：
+    #: 「只用 target 来做为理论持仓，不需要 held 这个概念」。
+    #: 普通策略 = signal × 开仓手数（`_theo_lots_qty`）；K 线内那一族由状态机 /
+    #: 触发价改（盘中触发 → ±手数，反向突破 / 止损 → 0）。
+    #: 界面「理论」列、两个盈亏列、一键对齐全部读它 —— 不再有第二份持仓口径。
     target: int = 0
-    # **这条策略自己**在各合约上的净仓（手），按自己委托的成交累计，落盘在
-    # `positionbook`。不是账户净仓 —— 账户是所有策略 + 手工单 + 别的平台的和，
-    # 拿它当自己的仓，同品种两条策略就会互相把对方的仓当成自己的。
-    held: dict = field(default_factory=dict)
-    #: 每个合约的**持仓均价**（开仓方向上的加权成本），和 `held` 同一批键。
-    #: 只用来算「持仓盈亏」，不参与任何下单判断 —— 算错了顶多是那一列数字不准，
-    #: 不会变成多下一手。落盘在 `positionbook` 的 `_costs` 段。
+    #: **已经按哪个 target 发过单**（= 策略口径的当前持仓，手，带符号）。
+    #: `delta = target − based_target` 就是「要不要发单」的唯一判据：
+    #:   相等 ⇒ 一手不发；不等 ⇒ 按差额发，发单成功立刻前移到新 target。
+    #: 加载首轮按回测末态播种（H）⇒ 重启不会补开仓、也不会漏平仓。
+    #: 纯内存：不落盘、不等成交回报（F）、不受一键对齐影响（G）。
+    #:
+    #: 🔴 原来的 `held`（按成交累计的账本）已删除：它和 based_target 是同一件
+    #: 事的两份拷贝，一起前移必然不同步。2026-11-28 的现场就是 —— 加载时
+    #: target=0 而回测末态 -8，拿 target 当基线把 K 线内的离场单整个吞掉。
+    based_target: int = 0
+    #: 历史遗留：账本均价。去台账后引擎既不读也不写；留着字段只是为了不牵动
+    #: 自检里「改均价不许影响两列盈亏」那条护栏（它正是当年跟错账的证据）。
     cost: dict = field(default_factory=dict)
     #: 本交易日**已经落袋**的平仓盈亏（元）。当日盈亏 = 这个 + 持仓盈亏。
-    #: 🔴 口径和回测一致：只按**理论仓的变化**记账，不读柜台成交 / 账本均价
-    #: （2026-11-26 用户定调）。原来从账本 `_book_cost()` 记：对齐补仓没有均价
-    #: ⇒ 平仓盈亏恒 0，三条策略当天平过仓却全显示 +0，就是这个坑。
-    #: 🔴 11-27 改口径：平仓那半按 **(平仓价 − 昨收)** 记，不再按建仓价；
-    #: 和持仓浮动那一半的隔夜基准统一到昨天收盘。
-    #: 落盘在 `positionbook` 的 `_realized` 段（带交易日），重启后仍是当天的数；
-    #: 换交易日自动清零（`daylimit.trading_day`）。
+    #: 🔴 2026-11-28 用户定稿：**不持久化**。跨交易日第一次读时从 f(data)
+    #: 的回测交易记录算出当天已平仓那几笔（`_today_realized_from_backtest`），
+    #: 之后本进程里新触发的平仓由 `_note_theo_close` 增量累加。重启直接重算，
+    #: 磁盘上不再有一份会过期的数字。
+    #: 口径：平仓那半按 **(平仓价 − 昨收)**，和持仓浮动的隔夜基准同源。
     real_day: float = 0.0
     real_day_of: str = ""
     #: 上次记账用的理论仓 / 那一仓的理论建仓价。只在 `_slot_pnl` 里随理论仓
@@ -467,7 +467,7 @@ class SlotState:
     theo_book_qty: int = 0
     theo_book_px: float = 0.0
     #: 理论建仓价 —— 「持仓盈亏 / 当日盈亏」两列**只读这三个数 + 行情**，
-    #: 既不读台账（`held`/`cost`/`real_day`），也不读账户成交。
+    #: 既不读台账（`cost`/`real_day`），也不读账户成交。
     #: 用户 2026-11-20 明确：这两列是「策略理论上」的数，跟实际下单无关。
     #: `theo_sig` 是这两格对应的信号方向，方向变了就重算。
     #:
@@ -519,16 +519,12 @@ class SlotState:
     #: `theo_lots` 的来源：`sig` = 按信号波段起点那根 K 线推的；`ib` = K 线内
     #: 真的触发了、用**那一刻实际下单的手数**刷新的（更可信，同级不覆盖）。
     theo_lots_src: str = ""
-    book_ts: float = 0.0       # 最近一次账本变动的时刻，见 `_trim` 的宽限期
     # 本进程是否已经完成**加载时的首轮同步**。加载（启动 / 重新启用）后的第一轮
-    # 只把账本摆成「账户里现成的仓」并记下来，**一手都不发** —— 用户 2026-11-17：
-    # 「加一个策略加载的时候不要自动去根据台账去做交易」。
-    # 之后才按 `target - held` 调仓；换月仍是唯一无条件自动的动作。
+    # 只把 `based_target` 对齐到 `target`，**一手都不发** —— 用户 2026-11-17：
+    # 「加一个策略加载的时候不要自动去根据台账去做交易」；2026-11-28 进一步定稿：
+    # 加载时回测已有仓一律不开，只有新实时数据改变理论仓（target）才交易。
+    # 之后 `delta = target − based_target`；换月是独立的实时事件。
     based: bool = False
-    # 加载（启动 / 重新启用）时那一轮的目标仓。**目标没变就一手都不发** ——
-    # 这是「加载时不要自动根据台账交易」的判据本身：加载后账本和账户差多少
-    # 都不管，等信号真的把目标改了才按台账调仓。换月不走这条（无条件自动）。
-    based_target: int = 0
     underlying: str = ""       # 当前真实主力合约
     last_bar: object = None
     # 这一轮算信号用的是哪份行情：「本地 N 根 + 实时 M 根」/「退回实时原始价」/
@@ -581,16 +577,13 @@ class SlotState:
     # 这一笔**实际挂的**止损价：绑在成交时的触发价上，不跟着 bar 走。
     # 重启会丢，`_ib_arm` 会按标记价补挂一条并写日志
     ib_stop: float = float("nan")
-    # 已经决定平仓、但成交还没回来（或者回报慢）。下一根 bar 的 `_ib_arm`
-    # 看到 `st.held` 还是老仓时**不能**把它重新捡回来：那等于把刚下的平仓
-    # 单撤掉，止损白打了。成交回报到、`held` 归零之后自动清掉
+    # 已经决定平仓、但平仓单还在路上。下一根 bar 的 `_ib_arm` 看到
+    # `based_target` 还是老仓时**不能**把它重新捡回来：那等于把刚下的平仓
+    # 单撤掉，止损白打了。平仓单发出去（`based_target` 归零）之后自动清掉
     ib_exit_pending: bool = False
-    # 盘中真触发过之后，**理论仓就跟这一笔实际仓位走**（用户 2026-11-25 选的
-    # 口径：「盘中触发开仓后理论仓立刻变成对应方向/手数，止损平仓后归 0」）。
-    # None = 还没触发过，此时仍按回测口径 `signal × theo_lots` 显示（冷启动
-    # 一键对齐要靠它看见从没触发过的腿，见 `theoretical()`）。
-    # 一旦盘中入场/止损写过一次，就锁在那笔仓上，信号再闪也不跟着变回去。
-    theo_live_qty: int | None = None
+    # 🔴 `theo_live_qty` 已删除（2026-11-28）：它和 `target` 在 K 线内那族上
+    # 永远同时被写成同一个数（入场 ±手数、出场 0），留两份只会再一次分叉。
+    # 「盘中触发后理论仓立刻变成对应方向/手数」这条口径现在直接由 target 承担。
 
     def title(self) -> str:
         return self.cfg.title()
@@ -927,9 +920,6 @@ class PortfolioRunner:
         self._align_slot = SlotState(cfg=SStore.StrategyConfig(
             sid="__align__", name="一键对齐", period="1d"))
         self._align_ts = 0.0
-        # 这一轮对齐真正发出去过的合约。超时撤单时按它判断「账本要不要回摆」，
-        # 也方便把「点了 10 个只发了 5 个」和「发了但没成交」分开看。
-        self._align_touched: set[str] = set()
         # 已经为哪几笔委托写过「柜台没回委托回报」。每单只写一次，见 `_ack_note()`
         self._ack_warned: set[str] = set()
         # 上一次算出来的比对结果和它的时间戳。见 `MISMATCH_GAP`。
@@ -965,10 +955,6 @@ class PortfolioRunner:
         self._qfq_stamp_at: float = 0.0
         # K 线缺交易日的提示（键同 `_qfq_base`），同样的原因只记一次
         self._gap_note: dict[str, str] = {}
-        # 第一次跑持仓账本（升级上来的老用户，或者本机第一次跑）。这种时候账户里
-        # 可能已经有仓了，账本从 0 开始会把目标再开一遍 —— 见 `_adopt_if_needed`。
-        self._fresh_book = not positionbook.exists()
-        self._adopted: set[str] = set()
         self._aux_warned: set[str] = set()
         # 实盘数据就绪检查：每个品种用到的衍生源、上次检查结果、日内现算器。
         # 检查每小时一次就够（联网补数是分钟级），不跟着 0.4 秒的 tick 跑。
@@ -1407,22 +1393,14 @@ class PortfolioRunner:
 
     def _add_one(self, cfg: SStore.StrategyConfig) -> SlotState:
         st = SlotState(cfg=cfg)
-        # 账本跟着「账户 + 策略 id」走，重启后接着记。不读回来的话，目标 -11
-        # 会从头再开一遍，账户直接变 -22。
-        book = positionbook.load(self._book_key)
-        st.held = dict(book.get(cfg.sid, {}))
-        st.cost = dict(positionbook.load_costs(self._book_key).get(cfg.sid, {}))
-        # 当天已落袋的平仓盈亏也跟着账本恢复：策略平完仓后 held 是空的，
-        # 内存里的 real_day 一重启就没了，界面又变回 +0（11-26 用户反馈）。
-        # 只认**同一交易日**的记录，隔夜的不带过来。
-        rv = positionbook.load_realized(self._book_key).get(cfg.sid) or {}
-        if str(rv.get("day") or "") == daylimit.trading_day():
-            st.real_day = float(rv.get("pnl") or 0.0)
-            st.real_day_of = str(rv.get("day"))
-        # 仓位还在、均价丢了（老版本升级上来）时，按当前价补一个 —— 不补的话
-        # 那一列会一直是 0 盈亏，看着像「刚开仓」。宁可写一个近似值并在日志里
-        # 说清楚，也不要让用户对着一个不动的 0 猜
-        self._seed_cost(st)
+        # 🔴 2026-11-28 定稿：策略只有两个内存数 —— `target`（理论持仓）和
+        # `based_target`（已按哪个理论仓发过单）。**没有台账、不落盘**。
+        #   · 这里 `_add_one()` 只建空槽，磁盘上一个字也没有；
+        #   · 播种在信号算完的那一拍就做（`tick()`，`_rebalance` 首轮兜底）：
+        #     `_seed_theo()` 把 K 线内那族的 target 按回测末态补上，然后
+        #     `based_target = target` —— 加载这一刻 delta=0，一手不发；
+        #   · 之后 target 变了才按差额发单，发单成功 based_target 前移；
+        #   · 成交回报不回写（F）、一键对齐不动策略（G）、重启重新播（H）。
         self._slots[cfg.sid] = st
         return st
 
@@ -1479,13 +1457,13 @@ class PortfolioRunner:
         self._remove_one(sid)
 
     def _save_book(self, st: SlotState) -> None:
-        st.book_ts = time.time()
-        # `real_day_of` 为空 = 这条策略还没记过当日盈亏，传 None 表示别动盘上
-        # 已有的记录（比如加载时的 `_seed_cost()` 顺手存一次，不能把它清掉）。
-        realized = ({"day": st.real_day_of, "pnl": st.real_day}
-                    if getattr(st, "real_day_of", "") else None)
-        positionbook.save(self._book_key, st.cfg.sid, st.held,
-                          cost=st.cost, realized=realized)
+        """保留空壳：去台账架构后**什么都不落盘**。
+
+        held 由 H 播种 / F 发单落定，real_day 由回测交易记录重算 —— 两者都是
+        纯内存状态。旧版本写在 `positionbook` 里的账本不再被读，也不再被更新；
+        这里留个空壳只是为了不牵动还在调它的旧代码路径。
+        """
+        return
 
     def get(self, sid: str) -> SlotState | None:
         return self._slots.get(sid)
@@ -1535,17 +1513,15 @@ class PortfolioRunner:
             # `st.target`** —— 清了目标仓，`_rebalance` 会在下一根 `_refresh_signal`
             # 之前把它当成「该平仓」，一笔冤枉单就出去了。
             st.theo_lots = 0
-        # 🔴 K 线内那一族**不按 signal 反推目标仓**：它的 target 只能由盘中触发价
-        # 给（`_ib_arm` / `_intrabar_tick`）。`signal` 从 2026-11-23 起保留真值
-        # （给「理论持仓」列用），这里照旧套公式就成了「改一次手数 → 拿一根已经
-        # 收盘的 bar 去追一个过去的价位」，等于凭空发一笔单。手数改了等下一根
-        # `_ib_arm` 自然会重算（它按止损距离定手数）。
-        if not self._ib_on(st):
-            st.target = self._theo_lots_qty(st)
-        # 策略参数（快线 / 慢线）也可能一起改了。不清掉 last_bar 的话，
-        # `_refresh_signal` 认为「这根 bar 算过了」直接早退，新参数要等下一根
-        # K 线才生效 —— 用户会以为改了没用。
-        st.last_bar = None
+        # 🔴 P1 去台账：**刷新配置一律不重算 target、不推进状态**。
+        # 旧代码这里 `st.target = self._theo_lots_qty(st)` —— 用户改个名字 / 改个
+        # 资金参数就当场重算目标，`_rebalance` 下一轮 `target − held` 立刻发单。
+        # 这就是「策略刷新触发交易」的根源。新架构里 target 只有唯一来源：
+        # `_refresh_signal()` 在新 bar 上算 f(数据)。改了参数等下一根 bar 生效，
+        # 刷新这一刻只是改配置，绝不碰仓。
+        # 连 `st.last_bar = None` 也去掉：那会让下一轮 tick 认为「这根没算过」
+        # 而重算一次 —— 同样是刷新推进状态。参数变更的生效交给自然的新 bar。
+        # K 线内那一族同理，target 只由 `_ib_arm` / `_intrabar_tick` 给。
 
     def update(self, cfg: SStore.StrategyConfig) -> None:
         """换掉一条策略的配置。
@@ -1768,6 +1744,12 @@ class PortfolioRunner:
                 # 否则开盘时手上没有底料
                 t0 = time.monotonic()
                 self._refresh_signal(st)
+                # 🔴 信号一算完就按回测末态播种，不必等账户连上 / 开盘 /
+                # 走到 `_rebalance`。没接账户时界面和两个盈亏列也要立刻显示
+                # 回测末态，而不是先空一格再等第一笔 tick。
+                # 幂等；真正开跑的那一轮 `_rebalance` 首轮还会再对齐一次。
+                if not st.based:
+                    self._seed_theo(st)
                 cost = time.monotonic() - t0
                 new_bar = st.last_bar != before
                 if new_bar:
@@ -1821,18 +1803,10 @@ class PortfolioRunner:
                 self._diagw("ALIGN", f"对齐超时撤单（{timeout:.0f} 秒），在途明细："
                             + "、".join(self._pending_detail(self._align_slot)))
                 self._cancel_all(self._align_slot)
-                # 🔴 账本必须跟着撤回来：`_sync_after_align` 是发单时就摆的，
-                # 撤单意味着那些仓位根本没到位。
-                moved = self._resync_books()
-                self._align_touched = set()
-                if moved:
-                    self._diagw("ALIGN", "对齐没落地，账本按账户实际回摆："
-                                + "、".join(moved[:8])
-                                + ("…" if len(moved) > 8 else ""))
-                self._log(
-                    f"对齐委托 {timeout:.0f} 秒未成交，已撤单，策略恢复调仓"
-                    + ("（账本已按账户实际回摆）" if moved else "")
-                )
+                # 🔴 G 方案：对齐是账户层面的操作，**没有任何策略状态要跟着回摆**
+                # （`_resync_books` 已删）。策略的 `based_target` 只由自己的发单
+                # 前移，对齐超时与否都不碰它 —— 撤单只是账户那笔单没成。
+                self._log(f"对齐委托 {timeout:.0f} 秒未成交，已撤单，策略照常调仓")
             else:
                 try:
                     self._chase(self._align_slot)
@@ -2441,7 +2415,7 @@ class PortfolioRunner:
         prev = int(st.target)
         # 🔴 用 `_theo_qty()` 而不是 `signal × st.lots`：`st.lots` 是**这一根**按
         # 现在的 ATR 算的（每根都变），拿它当目标仓，同一笔持仓会被 ATR 的漂移
-        # 一路加仓 / 减仓（`_rebalance` 只比 `target − held`，它会当成信号变了）。
+        # 一路加仓 / 减仓（`_rebalance` 只比 `target − based_target`，会当成信号变了）。
         # 回测里手数是开仓那一根定死的，实盘必须一样。
         st.target = self._theo_lots_qty(st)
         self._sync_theo_entry(st, self._mark_price(st, df))
@@ -2545,7 +2519,7 @@ class PortfolioRunner:
             # 这时候 target 留在 0 就会被 `_rebalance` 当成「该平仓」，
             # 一次缺数就把用户的仓平掉，比不交易糟糕得多
             st.ib_armed = False
-            st.target = int(st.held.get(st.underlying, 0)) if st.underlying else 0
+            st.target = int(st.based_target or 0)
             return
 
         st.ib_entry_long = lv["entry_long"]
@@ -2566,19 +2540,17 @@ class PortfolioRunner:
         st.ib_fired = False
         st.ib_armed = True
 
-        held = int(st.held.get(st.underlying, 0)) if st.underlying else 0
+        # 策略口径的当前持仓 = 已按哪个 target 发过单（唯一一份，不再有 held）
+        held = int(st.based_target or 0)
         if held == 0:
             st.ib_exit_pending = False     # 平掉了，欠的那笔账清掉
 
         # ① 反向突破离场：上一根**收盘**决定，这一根**开盘**执行
         if held and ((held > 0 and lv["exit_long"]) or (held < 0 and lv["exit_short"])):
+            # 理论仓直接改 target：target 0 vs based_target ±手数 ⇒ `_rebalance`
+            # 下一轮就按差额发平仓单。signal 下一根可能还是 ±1，但 target 已经
+            # 是 0，不会有第二条路径把它「显示」回来。
             st.target = 0
-            # 🔴 理论仓跟着这一笔走：和 `_intrabar_tick` 的止损路径同一口径 ——
-            # 离场已经决定，signal 下一根可能还是 ±1，但不能让它把这笔已经平掉
-            # 的仓又「显示」回来。以前这里只写 target、漏了 theo_live_qty，
-            # 于是界面出现「已平仓、理论仍 -8」（2026-11-26 a2701 现场；那次
-            # 真正的错是 1h 库被 5m 污染，但口径不同步本身也是确定的 bug）。
-            st.theo_live_qty = 0
             st.ib_armed = False          # 这根不再看入场，等下一根重来
             st.ib_exit_pending = True
             st.ib_stop = float("nan")
@@ -2589,10 +2561,10 @@ class PortfolioRunner:
         # ② 有仓：继续拿着，等盘中的止损
         if held:
             if st.ib_exit_pending:
-                # 上一根已经决定平了，单子还没成交（或者回报没到）。这时候把
-                # `target` 写回 `held`，`_rebalance` 会认为目标仓没变 ⇒ 平仓单
-                # 不会被撤，但下一轮又按「持有」算 —— 只要中间哪次重算把
-                # target 改回去，这笔平仓就丢了。索性一直按平仓走到底
+                # 上一根已经决定平了，平仓单还在路上。这时候把 `target` 写回
+                # `held`，`_rebalance` 会认为目标仓没变 ⇒ 平仓单不会被撤，但
+                # 下一轮又按「持有」算 —— 只要中间哪次重算把 target 改回去，
+                # 这笔平仓就丢了。索性一直按平仓走到底
                 st.target = 0
                 st.ib_armed = False
                 return
@@ -2641,17 +2613,17 @@ class PortfolioRunner:
         if not (price > 0 and math.isfinite(price)):
             return                    # 没行情（收盘 / 断流）：这一轮什么也不做
 
-        held = int(st.held.get(st.underlying, 0))
+        held = int(st.based_target or 0)
 
         if held:
             sp = st.ib_stop
             if sp == sp and sp > 0:
                 hit = price <= sp if held > 0 else price >= sp
                 if hit:
+                    # 理论仓直接归 0：target 0 vs based_target ±手数 ⇒ 下一轮
+                    # `_rebalance` 按差额发平仓单。signal 下一根可能还是 -1，
+                    # 但 target 已经是 0，不会有第二条路径把它「显示」回来
                     st.target = 0
-                    # 🔴 理论仓跟着这一笔走：止损一打就归 0。signal 下一根
-                    # 可能还是 -1，但不能让它把已经平掉的仓又「显示」回来
-                    st.theo_live_qty = 0
                     st.ib_armed = False      # 这根 bar 不再入场
                     st.ib_exit_pending = True
                     st.ib_stop = float("nan")
@@ -2668,7 +2640,6 @@ class PortfolioRunner:
         if el == el and price >= el and not getattr(st.cfg, "short_only", False):
             # 禁止做多时多头触发价作废：价格冲上去了也不开多
             st.target = st.lots
-            st.theo_live_qty = int(st.target)
             st.ib_fired = True
             st.ib_exit_pending = False     # 重新持仓了，上一笔的平仓账已清
             # 理论手数跟着「这一笔实际下的手数」走，见 `_latch_to_order`
@@ -2688,7 +2659,6 @@ class PortfolioRunner:
             # 不要看 `note`：`note` 只是备注（曾被当批次标签写），照它判会让
             # 回测能双向、实盘只做多（#145）
             st.target = -st.lots
-            st.theo_live_qty = int(st.target)
             st.ib_fired = True
             st.ib_exit_pending = False
             self._latch_to_order(st, -1)
@@ -3239,27 +3209,6 @@ class PortfolioRunner:
                 return v
         return 0.0
 
-    def _seed_cost(self, st: SlotState) -> None:
-        """账本上有仓、却没有开仓均价时，按当前价补一个并落盘。
-
-        什么时候会缺：老版本升级上来（那时还没有均价这个概念）、或者账本被
-        手工改过。不补的话那几列永远是 0 盈亏 —— 看着像刚开仓，用户无从判断。
-        """
-        miss = [s for s, n in st.held.items() if int(n or 0) and not st.cost.get(s)]
-        if not miss:
-            return
-        got = []
-        for sym in miss:
-            px = self._last_px(sym)
-            if px > 0:
-                st.cost[sym] = px
-                got.append(sym)
-        if not got:
-            return
-        self._save_book(st)
-        self._log(f"{st.title()}：{len(got)} 个合约没有开仓均价记录，"
-                  "已按当前价补上 —— 这些品种的持仓盈亏从 0 起算")
-
     def _ib_open_trade(self, st: SlotState, df: pd.DataFrame,
                        e_long=None, e_short=None, x_long=None, x_short=None,
                        stop_dist=None):
@@ -3669,42 +3618,45 @@ class PortfolioRunner:
         return sig * n
 
     def _theo_qty(self, st: SlotState) -> int:
-        """策略口径的**理论持仓**（手，带符号）。对应回测里的 position 那一列。
+        """策略的**理论持仓**：就是 `target`（2026-11-28 用户定稿）。
 
-        - 普通策略：就是 `target`（而 `target` 现在由 `_theo_lots_qty` 定，也就是
-          「方向 × 开仓手数」，不再随当前 K 线的 ATR 漂）；
-        - **K 线内那一族**（`sbbox_ib` / `strat_im_orb` 这类），分两段：
+        用户原话：「只用 target 来做为理论持仓」—— 界面的「理论」列、两个盈亏
+        列、一键对齐、监控器全部读这一个数，不再有第二份 held 跟它比。
 
-          1. **还没盘中触发过**（`theo_live_qty is None`）：按回测口径
-             `signal × theo_lots`。冷启动时 `target` 恒 0，拿它当理论仓会让
-             界面一直说「策略空仓」，2026-11-23 用户报的「34 个品种理论持仓
-             全是 0、回测里 29 个品种有仓」就是这个；一键对齐也看不见这些腿。
-          2. **盘中真触发过之后**：直接读 `theo_live_qty`（入场写 ±手数、止损
-             写 0，见 `_intrabar_tick`）。用户 2026-11-25 明确选的口径：
-             「跟着实际持仓走（盘中触发开仓后理论仓立刻变成对应方向/手数，
-             止损平仓后归 0）—— 界面理论仓 = 策略当前真实该持的仓」。
-             以前一直按 signal 算，于是「信号莫名奇妙变一下触发交易、一会儿
-             又变回来」时，理论仓也跟着变回去，实际却还持着那笔仓 —— 对不上。
+        两类策略怎么得到这个数：
 
-        🔴 手数取的是**开仓那一根定的那个数**（`theo_lots`），不是当前这根 K 线
-        按现在的 ATR 算出来的（用户 2026-11-23：「理论列需要按照开仓的手数来算，
-        不能根据当前 k 线来算，实际上应该就从开仓那边获取，而不是自己擅自计算」）。
-        以前用 `st.lots`（每根 bar 重算）时，risk 口径下 ATR 从 12 掉到 4.7，
-        同一笔仓的理论手数就从 39 手漂到 106 手，和回测交易记录里那一笔永远
-        对不上。现在 `theo_lots` 只在开仓那根算一次（K 线内那族由
-        `ib_open_trade()` 按回测状态机给出开仓那根），持有期间不动；真的触发
-        时会刷新成实际下单的手数。
+        - 普通策略：`_refresh_signal()` 每根 bar 把 `target` 写成
+          `_theo_lots_qty()`（= 方向 × **开仓那一根**定的手数，不随当前 ATR 漂）；
+        - **K 线内那一族**（`sbbox_ib` / `strat_im_orb`）：状态机自己改 ——
+          盘中触发入场写 ±手数，反向突破 / 止损写 0；加载首轮由
+          `_seed_theo()` 按回测末态（`signal × theo_lots`）补上，所以冷启动
+          也看得见「该持 -8 手」，不必等触发价。
 
-        🔴 与账户、台账、成交一律无关（用户 2026-11-20 两次强调的口径）。
-        也**不**能拿它去下单（K 线内那族的下单目标必须由触发价给，见
-        `_refresh_signal` 里那一支的注释）。
+        🔴 与账户、成交回报、一键对齐一律无关（用户 2026-11-20 / 11-28 三次
+        强调）：这三个事件都不许改 target，也就改不动理论仓。
         """
-        if self._ib_on(st):
-            live = getattr(st, "theo_live_qty", None)
-            if live is not None:
-                return int(live)
-            return self._theo_lots_qty(st)
         return int(getattr(st, "target", 0) or 0)
+
+    def _seed_theo(self, st: SlotState) -> int:
+        """加载首轮：把 K 线内那族的理论仓按**回测末态**补进 `target`。
+
+        为什么只补 K 线内那一族：普通策略的 `target` 本来就由信号算出（回测是
+        同一个数）；K 线内那族加载时还没走到触发价，`target` 恒 0，不回填的话
+        界面会说「策略空仓」、一键对齐也看不见这些腿（2026-11-23 用户报的
+        「34 个品种理论持仓全是 0、回测里 29 个品种有仓」）。
+
+        只补 **0 → 非 0**：`_ib_arm` 如果已经在盘中把 target 改成 0（反向突破
+        离场）或 ±手数（触发入场），那是更权威的实时判断，不回摆。
+        幂等、只写内存、不读账户、不发单。
+        """
+        if not self._ib_on(st):
+            return int(st.target or 0)
+        if int(st.target or 0):
+            return int(st.target)
+        n = int(self._theo_lots_qty(st) or 0)
+        if n:
+            st.target = n
+        return int(st.target or 0)
 
     def _slot_pnl(self, st: SlotState) -> tuple[float, float, float, str]:
         """这条策略的「品种价格 / 当日盈亏 / 持仓盈亏」——**全是理论值**。
@@ -3713,12 +3665,11 @@ class PortfolioRunner:
         「持仓盈亏和当日盈亏都是策略理论上的，和实际账户交易无关」
         「不需要和实际交易和台账的情况拿来算」
 
-        持仓盈亏只读三样东西：理论仓位（`_theo_qty`：普通策略 = `target`
-        = signal × lots，K 线内那一族 = signal × lots）、
-        理论建仓价 `theo_px`（**策略自己写下来的**，见 `SlotState.theo_src`）、
-        当前行情价。台账 `held` / 均价 `cost` **一律不参与**
-        —— 以前拿它们算，于是「实际成交和理论不一致」时这两列会跟着实际仓走，
-        看起来像策略赚了钱，其实赚的是手工单的钱。
+        持仓盈亏只读三样东西：理论仓位（`_theo_qty` = `target`，2026-11-28
+        定稿）、理论建仓价 `theo_px`（**策略自己写下来的**，见
+        `SlotState.theo_src`）、当前行情价。均价 `cost` 和账户持仓一律不参与
+        —— 以前拿成交/账户算，于是「实际成交和理论不一致」时这两列会跟着
+        手工单走，看起来像策略赚了钱。
 
         🔴 **当日盈亏例外**（2026-11-26 用户明确）：当日盈亏 = 理论仓的当日浮动
         **＋ 这条策略本交易日已落袋的平仓盈亏**（`real_day`，只由本策略自己的
@@ -3798,8 +3749,9 @@ class PortfolioRunner:
         - 反手 / 归零：先把旧仓全平掉（同样按昨收），新仓另起一个基准价
         - 加仓：只换基准，不算已落袋
 
-        `theo_book_*` 不落盘，所以重启后「重启前已记的那笔」靠落盘的 `real_day`
-        保住，重启后新平的那笔从当前理论仓重新起基准，不会重复记。
+        `theo_book_*` / `real_day` 都不落盘：重启后当天的已落袋从回测交易记录
+        重算（`_today_realized_from_backtest`），本进程新平的那笔由这里增量加，
+        不会重复记。
         """
         qty = int(qty or 0)
         prev = int(getattr(st, "theo_book_qty", 0) or 0)
@@ -3827,14 +3779,66 @@ class PortfolioRunner:
         else:
             st.theo_book_qty = 0
             st.theo_book_px = 0.0
-        self._save_book(st)
+
+    def _today_realized_from_backtest(self, st: SlotState) -> float:
+        """从 f(data) 的**回测交易记录**算今天已落袋（2026-11-28 用户定稿）。
+
+        用户：「当日盈亏 real_day 也不需要持久化，从策略的回测记录里头完全
+        可以算出当日的盈亏。」所以重启 / 跨日第一次读时，用**和回测同一份
+        f(data)** 跑一遍回放，只取 `exit_date` 落在今天的那几笔，按用户口径
+        `(平仓价 − 昨收) × 手数 × 乘数 × 方向` 求和。之后本进程新触发的平仓
+        由 `_note_theo_close` 增量累加，不再每帧重跑回测。
+
+        截面腿 / 机器学习没有可直接复用的单品种回测交易记录：它们仍由本进程
+        `_note_theo_close` 累加，跨日返回 0；不拿近似值冒充回测口径。
+        取数失败（行情没订上 / 库被锁）也返回 0，绝不写一份错数进内存。
+        """
+        if self._is_ml(st.cfg) or self._child_of.get(st.cfg.sid) in self._cross:
+            return 0.0
+        try:
+            kl = self._klines.get(self._skey(st.cfg))
+            if kl is None or not len(kl):
+                return 0.0
+            df = self._signal_frame(st, kl)
+            if df is None or df.empty:
+                return 0.0
+            mode = getattr(st.cfg, "factor_mode", "") or ""
+            if st.cfg.family == "factor" or mode:
+                df = self._with_aux(st, df)
+                extra = self._period_extra(
+                    st, replay.factor_config(st.cfg.factor_cfg or {}))
+            else:
+                extra = None
+            rp = replay.run(st.cfg, df, extra=extra, with_bh=False)
+            trades = (getattr(getattr(rp, "res", None), "trades", None)
+                      or [])
+        except Exception:  # noqa: BLE001 - 算不出来就 0，不写错数
+            return 0.0
+
+        today = daylimit.trading_day()
+        pre = self._pre_px(st.underlying)
+        mult = self._volume_multiple(st)
+        out = 0.0
+        for t in trades:
+            if getattr(t, "open_position", False):
+                continue
+            when = getattr(t, "exit_date", None)
+            if when is None or daylimit.trading_day(when) != today:
+                continue
+            px = float(getattr(t, "exit_price", 0) or 0)
+            basis = pre or float(getattr(t, "entry_price", 0) or 0)
+            lots = float(getattr(t, "lots", 0) or 0)
+            direction = int(getattr(t, "direction", 0) or 0)
+            if px > 0 and basis > 0 and lots and mult > 0:
+                out += (px - basis) * lots * mult * direction
+        return out
 
     def _realized_today(self, st: SlotState) -> float:
-        """本交易日已落袋的平仓盈亏。跨交易日自动清零（夜盘 20 点后算次日）。"""
+        """本交易日已落袋：跨日从回测记录重算，日内用内存增量。"""
         today = daylimit.trading_day()
         if st.real_day_of != today:
             st.real_day_of = today
-            st.real_day = 0.0
+            st.real_day = self._today_realized_from_backtest(st)
         return st.real_day
 
     @staticmethod
@@ -4084,9 +4088,9 @@ class PortfolioRunner:
         """
         total = 0
         for other in self._slots.values():
-            if other is st:
+            if other is st or other.underlying != symbol:
                 continue
-            total += int(other.held.get(symbol, 0))
+            total += int(other.based_target or 0)
         return total
 
     def _side_pair(self, symbol: str) -> tuple[int, int]:
@@ -4228,79 +4232,51 @@ class PortfolioRunner:
 
         # 换月留下的老合约先平掉。一次只发一笔，等它落地再谈新合约 ——
         # 同时发两笔，账户上会出现一段「老合约还持着、新合约已开着」的双倍敞口。
+        # 🔴 E 方案：策略层不记老仓，执行层按账户净仓平老合约。
+        # 账户该老合约上有净仓就先平掉（含平今平昨），没有就移出 retired。
         for sym in list(st.retired):
-            have = self._trim(st, sym, int(st.held.get(sym, 0)))
+            have = self._net_pos(sym)     # 账户净仓（多−空），恒为 int
             if have == 0:
                 st.retired.remove(sym)
-                if st.held.pop(sym, None) is not None:
-                    self._save_book(st)
                 continue
-            if self._side_pos(sym, "long" if have > 0 else "short") < abs(have):
-                # 账户明细还没跟上（刚成交）。这时候发出去，`_legs` 会把平不掉
-                # 的部分当成开仓 —— 等下一轮，别抢
-                st.last_action = "老合约持仓还没跟上，等下一轮"
-                return
-            self._send(st, sym, -have, closeable=abs(have))
+            # 不传 closeable ⇒ `_legs()` 按账户真实持仓净额平（反向持仓先平）
+            n = self._send(st, sym, -have)
+            if n:
+                # 老合约上的理论仓跟着归零（新合约的仓另起一笔）
+                st.based_target = 0
             return
 
-        # ---- 加载首轮：**不根据台账交易** ----
-        # 用户 2026-11-17：「策略加载的时候不要自动去根据台账去做交易」。
-        # 老行为是加载完立刻 `target - held` 把差额发出去 —— 用户刚发现仓位
-        # 异常，单子已经在路上了。现在加载后的第一轮只把「这时的目标」记成基准，
-        # 之后**目标没变就一手都不发**（账本和账户不一致交给「一键对齐」）；
-        # 只有信号真的把目标改了，才按台账调仓。
-        # 注意位置：换月段在上面，老合约平仓不受这条影响（换月仍无条件自动）。
+        # ---- 🔴 唯一交易触发源：target 变了 ----
+        #
+        # `delta = target − based_target`：
+        #   · `target` = 策略口径的**理论持仓**（普通策略 = signal × 开仓手数；
+        #     K 线内那族由状态机 / 触发价改，加载首轮按回测末态播种）；
+        #   · `based_target` = **已经按哪个 target 发过单**；
+        #   · 加载首轮两者对齐 ⇒ delta=0，回测里已有仓一手也不开；
+        #   · 之后只有新 bar / 盘中 tick / ML 信号改变 target，delta 才非 0；
+        #   · 发单成功就把 based_target 前移到新 target ⇒ 同一信号只发一次。
+        #
+        # 账户净仓 **完全不参与决策**。理论与账户是否一致交给外部「一键对齐」
+        # 手动修复，系统绝不自动补（用户要极致简化 + 实盘稳定）。
+        # 换月段在上面：老合约平仓是独立的实时事件，不受这套逻辑影响。
         if not st.based:
             st.based = True
+            # 🔴 H 方案：加载首轮把两边都摆成回测末态（K 线内那族 target 还是
+            # 0，由 `_seed_theo()` 按 signal × 开仓手数补上）。只摆内存，
+            # 不读账户、不发单、不写盘，加载这一刻依旧零交易。
+            qty = self._seed_theo(st)
             st.based_target = int(st.target)
             st.last_action = (
-                f"已加载：目标 {int(st.target):+d} 手、"
-                f"账本 {sum(int(v) for v in st.held.values()):+d} 手，"
-                "目标不变前不自动交易（要跟账户对齐请点一键对齐）")
+                f"已加载：回测末态理论仓 {qty:+d} 手（已作为发单基线），"
+                "加载这一刻不开仓（等新数据改变理论仓）")
             self._log(f"{st.title()}：{st.last_action}")
             return
-        if int(st.target) == st.based_target:
-            # 目标没变过 ⇒ **默认**这一轮不发单。这正是「加载即发单」被挡住的地方：
-            # 重启后目标往往和停机前一样，而账本/账户差了十几手。
-            #
-            # 但「目标没变」不等于「什么都不该做」，两种情形必须放行（2026-11-19）：
-            #
-            # ① **减仓**。每天开盘执行的那笔平仓正好落在 `target == based_target`
-            #    上 —— 信号出在昨天最后一根 bar，今天开盘执行（T+1），加载时算出来
-            #    的 target 已经是 0，于是这笔平仓被这条闸永久挡住，账户里的仓一直
-            #    挂着，只有点「一键对齐」才会平（用户 11-18、11-19 报的定时平仓）。
-            #    减敞口造不出双倍仓位，交易所侧还按可平量校验，放行是安全的。
-            #
-            # ② **纯建仓**：账本 0、账户上也没有一分钱算得到这条策略头上。
-            #    这时没有任何历史仓可以重复开，挡着只是把信号白白吞掉 ——
-            #    用户看到的就是「目标 -1、账本 0，要我自己点一键对齐」。
-            #
-            # 真正要挡的是 11-17 说的那种：账本有仓（或账户上有「无主」的仓），
-            # 重启后目标与停机前一样，一加载就把差额补出去。判据因此取「账户净仓
-            # 减去其它策略账本」：不为 0 说明账户里有本策略说不清的仓，宁可不发。
-            held_now = int(st.held.get(st.underlying, 0)) if st.underlying else 0
-            if held_now and abs(int(st.target)) < abs(held_now):
-                pass                                  # ① 减仓
-            elif (self._pos is not None and not held_now and int(st.target)
-                  and self._net_pos(st.underlying) == self._others_book(st, st.underlying)):
-                pass                                  # ② 纯建仓
-            else:
-                return
 
-        # 只跟**自己记的仓位**比。账户净仓是所有策略 + 手工单 + 别的平台的和，
-        # 拿它当基准，同品种两条策略就会互相把对方的仓当成自己的 —— 一条想
-        # 空 11 手、一条想空 0 手，账户 -11，两边都认为自己差 11 手，来回对打。
-        self._adopt_if_needed(st)
-        held = self._trim(st, st.underlying, int(st.held.get(st.underlying, 0)))
-        delta = st.target - held
+        desired = int(st.target or 0)
+        delta = desired - int(st.based_target or 0)
         if delta == 0:
-            # 仓位对上了，之前的拒单记录可以清了
             st.rejects = 0
             st.reject_msg = ""
-            # 基准跟着「已对齐的仓位」往前挪。不挪的话，加载时那个目标值在本进程
-            # 里永远不可再交易：信号走一圈回到它，就会被当成「目标没变」挡住。
-            if st.based_target != int(st.target):
-                st.based_target = int(st.target)
             return
         if st.rejects >= MAX_REJECTS:
             return                       # `_chase` 已经停机，这里只是兜底
@@ -4312,91 +4288,14 @@ class PortfolioRunner:
             # 的单只会被打回，攒够 3 次策略就停机了。等下一根 bar 再说。
             st.last_action = "行情已停（收盘或断流），等下一根 bar 再调仓"
             return
-        if delta * held < 0:
-            # 要平自己那部分仓。账户明细可能还没跟上（刚成交），这时候发出去，
-            # `_legs` 会把平不掉的量当成开仓 —— 反手开一笔没道理的仓。
-            need = min(abs(delta), abs(held))
-            side = "long" if held > 0 else "short"
-            if self._side_pos(st.underlying, side) < need:
-                st.last_action = "账户持仓还没跟上，等下一轮"
-                return
-        self._send(st, st.underlying, delta, closeable=self._closeable(held, delta))
-
-    @staticmethod
-    def _closeable(held: int, delta: int) -> int:
-        """这次调仓里，本策略手上能拿去平的手数。
-
-        卖（delta<0）能平的是自己多的那部分，买（delta>0）能平的是自己空的那
-        部分。方向相同就是纯加仓，没有可平的量。
-        """
-        if delta < 0:
-            return max(0, int(held))
-        if delta > 0:
-            return max(0, -int(held))
-        return 0
-
-    def _trim(self, st: SlotState, sym: str, held: int) -> int:
-        """账本比账户里实际能平的还多时，按账户收窄。
-
-        只会发生在「有人手工平过、或者别的程序平过」之后：账户里已经没有这些手
-        了，再照着账本去平会被交易所打回；更糟的是 `_legs` 会把平不掉的量当成
-        开仓，反手开出一笔完全没道理的反向仓。所以这里**只收不放** —— 账户比
-        账本多的时候不管，那些多半是别人的仓，本来就不该由这条策略处置。
-
-        刚成交那几百毫秒账户明细还没跟上，`BOOK_GRACE` 之内不判，免得把正常
-        在途的仓位误判成「被别人平了」。
-        """
-        if not held:
-            return 0
-        if time.time() - st.book_ts <= BOOK_GRACE:
-            return held
-        side = "long" if held > 0 else "short"
-        have = self._side_pos(sym, side)
-        if abs(held) <= have:
-            return held
-        fixed = (1 if held > 0 else -1) * have
-        if fixed:
-            st.held[sym] = fixed
-        else:
-            st.held.pop(sym, None)
-        self._save_book(st)
-        self._log(
-            f"{st.title()}：{sym} 账本 {held:+d} 手，账户只有 {have} 手可平，"
-            f"已按账户收窄到 {fixed:+d}（可能被手工或别的程序动过）"
-        )
-        return fixed
-
-    def _adopt_if_needed(self, st: SlotState) -> None:
-        """本机第一次启用持仓账本时，把账户里现有的仓位认给这条策略。
-
-        升级上来的老用户账户里已经有仓了（老版本一直是「把账户对齐到目标」，
-        所以账户 ≈ 目标）。账本从 0 开始的话，目标 -11 会在已有的 -11 之上
-        再开 11 手，账户直接变 -22。所以**账本文件还不存在**这一次，按品种把
-        账户净仓认下来。
-
-        只认一次、只认一条：同品种还有别的策略在跑时不认（分不清是谁的）。
-        文件一旦存在就再也不认 —— 之后账户里多出来的仓位是手工开的、别的平台
-        开的，不属于任何策略，也不该被哪条策略拿去处置。
-        """
-        key = st.cfg.key()
-        if not self._fresh_book or key in self._adopted:
-            return
-        self._adopted.add(key)
-        sym = st.underlying
-        if not sym or st.held.get(sym):
-            return
-        same = [s for s in self._slots.values() if s.cfg.key() == key and s.running]
-        if len(same) > 1:
-            self._log(f"{st.title()}：同品种有 {len(same)} 条策略在跑，"
-                      "账户里已有的仓位分不清是谁的，不认领")
-            return
-        have = self._net_pos(sym)
-        if not have:
-            return
-        st.held[sym] = have
-        self._save_book(st)
-        self._log(f"{st.title()}：认领账户里已有的 {sym} {have:+d} 手"
-                  "（本机第一次启用持仓账本）")
+        # 执行层按**账户真实持仓**拆单：不传 closeable ⇒ `_legs()` 走账户口径，
+        # 反向持仓先平（含平今平昨）、不足部分才开。策略层不看账户、不等回包。
+        n = self._send(st, st.underlying, delta)
+        if n:
+            # 🔴 F 方案：**发单即落定基线**。发单那一刻把 based_target 摆成这一轮
+            # 的 target，不等成交、不看 orderref 回报；成交没成、被拒、追单全是
+            # 执行层 `_chase` 的事，实在补不回来交一键对齐 / 手动交易收尾。
+            st.based_target = desired
 
     # ---- 日内额度 ----
 
@@ -4759,62 +4658,26 @@ class PortfolioRunner:
     # ---- 追单 ----
 
     def _book(self, st: SlotState, o: PendingOrder, filled: int) -> None:
-        """把一笔委托的成交记进**本策略自己**的账本。
+        """成交回报只记诊断日志，**不回写任何策略状态**（F 方案）。
 
-        平仓和开仓都按方向加减：BUY 一律让净仓 +n，SELL 一律 -n。CLOSE 不是
-        「加回去」—— 账本记的是净仓，卖 3 手平多，净仓本来就是 +5 → +2，和
-        「开 3 手空」是同一次减法。偏移只影响交易所怎么校验，不影响净仓。
+        用户 2026-11-28 定稿：策略单子发出去就等于理论持仓已经改变、
+        `based_target` 已经前移，之后不用管 orderref 的成交回报。成交 / 部分
+        成交 / 被拒这些物理事件留在执行层 `_chase` 处理（追单、撤单、拒单计数），
+        策略状态不再随它们翻动 —— 这样柜台回报快慢、顺序都不会改变策略行为。
 
-        「一键对齐」的委托也走 `_chase`，但它不属于任何策略，不能记进账本 ——
-        记了就会出现一条 id 是 `__align__` 的幽灵策略持仓。
+        「一键对齐」的单子不属于任何策略，更不该记进策略状态（会出现 `__align__`
+        幽灵持仓），这里一并跳过日志之外的动作。
         """
         filled = int(filled or 0)
         if not filled or st is self._align_slot:
             return
-        sign = 1 if o.direction == "BUY" else -1
-        prev = int(st.held.get(o.symbol, 0))
-        cur = prev + sign * filled
-        self._book_cost(st, o, prev, sign * filled)
-        if cur:
-            st.held[o.symbol] = cur
-        else:
-            st.held.pop(o.symbol, None)
-            st.cost.pop(o.symbol, None)
-        self._save_book(st)
+        self._diagw("FILL", f"{st.title()}：{o.symbol} {o.offset} 回报成交 {filled} 手"
+                            "（策略状态已在发单时落定，此处只记日志）")
 
-    def _book_cost(self, st: SlotState, o: PendingOrder, prev: int,
-                   delta: int) -> None:
-        """按成交更新「持仓均价」——只供台账显示用，不参与任何盈亏列。
-
-        三种情况：
-
-        - 新开 / 反手（`prev` 为 0，或成交后方向翻过来）：均价 = 这笔成交价。
-          反手时把新方向的成本设成成交价 —— 拿旧仓的均价给新仓当成本，台账
-          会从几十个点的错数开始。
-        - 同向加仓：按手数加权平均。
-        - 减仓：均价不变（卖剩下的还是原来那批）。
-
-        🔴 这里**不再记 `real_day`**（2026-11-26 用户定调「从回测获得，不从
-        账本获得」）。账本均价在对齐补仓 / 老版本升级时会缺，缺了就拿成交价
-        当成本，平仓盈亏恒 0 —— 当天平过仓的策略三格全是 +0 就是这么来的。
-        已落袋改由 `_note_theo_close()` 按理论仓变化记，和回测同一口径。
-        """
-        sym = o.symbol
-        price = float(o.price or 0)
-        if price <= 0 or not delta:
-            return
-        old = float(st.cost.get(sym) or 0)
-        new = prev + delta
-        if not new:
-            st.cost.pop(sym, None)
-        elif not prev or (prev > 0) != (new > 0):
-            st.cost[sym] = price
-        elif abs(new) > abs(prev):
-            if old > 0:
-                st.cost[sym] = (old * abs(prev) + price * abs(delta)) / abs(new)
-            else:
-                st.cost[sym] = price
-        # 减仓同向：均价保持不动
+    # F 方案（2026-11-28）：原 `_book_cost()` 已删除 —— 它按成交回报更新台账
+    # 均价 `st.cost`，但 F 方案下成交回报不再回写策略状态（策略发单即落定基线），
+    # 而 `cost` 既不参与盈亏（`_slot_pnl` 只认理论价 theo_px）也无界面读取点。
+    # 留着只会被误用，直接删掉（历史演进见日志 2026-11-28）。
 
     def _chase(self, st: SlotState) -> None:
         """追单状态机：live →（超时）cancelling →（确认死）重报 → live …
@@ -4993,35 +4856,23 @@ class PortfolioRunner:
     def theoretical(self) -> dict[str, int]:
         """按合约汇总策略的**理论净仓**。同一个品种被多个策略持有时取和。
 
-        🔴 这里用的是 `_theo_qty()`（策略口径持仓 = 回测里 position 那一列），
-        **不是** `st.target`（实盘下单目标）。两者只在「K 线内」那一族
-        （`sbbox_ib` / `strat_im_orb` 等 `intrabar` 策略）上分叉：
+        2026-11-28 用户定稿：「只用 target 来做为理论持仓」—— 这里就按
+        `_theo_qty()`（= `target`）汇总，和策略表「理论」列、盈亏、一键对齐
+        全部同一个数。以前分叉过：监控器按 `target`、策略表按另一套 held，
+        结果「一键对齐没有读出来这个多品种模型的持仓」（2026-11-24 用户报），
+        融航 `sbbox多品种波段1h 基本面空` 7 条腿里只有 AL 出现过。
 
-          - `target` 只有在**盘中价格碰到触发价**之后才有值（`_ib_arm`），
-            冷启动时 state machine 说「该持 -8 手」而这一轮从没触发过 ⇒
-            `target` 恒 0；
-          - `_theo_qty()` = signal × `theo_lots`（开仓那一根锁死的），
-            与回测同一个数。
+        换月留下的老合约（`retired`）先占一个 0 行：它仍归这条策略管，不算
+        进 `managed` 的话一键对齐会绕开它，仓位就永远挂在那儿。
 
-        拿 `target` 当理论仓的后果（2026-11-24 用户报「一键对齐没有读出来这个
-        多品种模型的持仓」）：策略表「理论」列写 -8/-10/-44（走 `_theo_qty`），
-        而监控器和一键对齐按 `target` 算 ⇒ 那几条腿**连一行都不出现**，
-        用户点了对齐看不到它们，账户里也就一直是空的。
-        证据：融航 `sbbox多品种波段1h 基本面空` 7 条腿里只有 AL 在 09:18 开过仓
-        （台账 `1a797dc69879#AL_SHFE = -6`），其余 6 条 `[LOTS] 开仓手数 0 → 8/10/44`
-        都只有理论值、`target` 全是 0。
-
-        ⚠️ 下单路径**不能**跟着改：`_rebalance` / `_send` 仍按 `target` 走 ——
-        K 线内那族的入场必须等触发价，拿信号直接下单等于用「这根已收盘的 bar」
-        去追一个已经过去的价位（见 `_refresh_signal` 里那一支的注释）。
-        对齐是**用户显式点、并且看过确认框**的动作，口径跟「理论」列一致。
+        ⚠️ 对齐口径 = 「策略认为该持多少」，和下单路径**不是**一回事：K 线内
+        那族的入场仍要等触发价（`_rebalance` 按 `target − based_target` 发单，
+        没触发时两者相等，一手不发）。对齐是用户显式点、看过确认框的动作。
         """
         out: dict[str, int] = {}
         for st in self._slots.values():
             if not st.running:
                 continue
-            # 换月留下的老合约目标是 0：它仍然归这条策略管，所以必须算进
-            # `managed`，否则一键对齐会绕开它，仓位就永远挂在那儿。
             for sym in st.retired:
                 out.setdefault(sym, 0)
             if st.underlying:
@@ -5029,18 +4880,15 @@ class PortfolioRunner:
         return out
 
     def _theo_pending(self) -> set[str]:
-        """「理论有仓、但实盘还没触发过」的合约。
+        """恒为空集 —— 保留接口只为兼容监控器的 `theo_only` 字段。
 
-        确认框和监控器靠它把话说明白：这些行对齐下去是**按市价补开**，
-        不是把已有的仓调一调。少了这句话，用户会以为对齐只动手里那些仓。
+        它过去标的是「理论有仓、但 `target` 还是 0（K 线内还没触发）」那种腿。
+        2026-11-28 把理论仓与 `target` 合成一个数之后，这种腿不再存在：
+        加载首轮 `_seed_theo()` 就把回测末态写进 `target`，没触发过的腿也
+        直接显示该持多少手。对齐下去补开的那几行仍会出现在不一致表里，
+        只是不再需要单独一句「这是按市价补开」的提示。
         """
-        out: set[str] = set()
-        for st in self._slots.values():
-            if not st.running or not st.underlying:
-                continue
-            if self._theo_qty(st) and not int(getattr(st, "target", 0) or 0):
-                out.add(st.underlying)
-        return out
+        return set()
 
     def _pos_live(self) -> bool:
         """账户持仓到底**读到手里**没有 —— 「账户真没仓」≠「柜台一条都没回」。
@@ -5138,7 +4986,8 @@ class PortfolioRunner:
         但仓位还留着」，或者是用户手工开的仓。界面靠这个标记把两类分开显示 ——
         前者是策略自己没跟上，后者得先让人看清楚再动。
 
-        **比对的是两条腿，不是净仓。** 策略理论仓位是个净数（`target`，正多负空），
+        **比对的是两条腿，不是净仓。** 策略理论仓位是个净数（`theoretical()`
+        从 target 汇总，正多负空），
         落成目标只能是「只多」或「只空」：`target>0 → (target, 0)`。账户那边
         多空可以同时非零（锁仓），净仓会把它压成 0 —— 早先只看净仓，于是
         「多 4 空 4」被判成「没有仓」，既不上报也平不掉。现在按
@@ -5300,7 +5149,9 @@ class PortfolioRunner:
                       for r in rows}
         n = 0
         skipped, stale, busy = [], [], []
-        self._align_touched = set()
+        # 🔴 G 方案（2026-11-28）：一键对齐是**账户层面**的手动修复，和策略状态
+        # 无关 —— 不再摆 target / based_target（`_sync_after_align` 已删）。策略
+        # 的 based_target 只由自己的发单落定（F 方案），对齐动的是账户。
         for row in self.mismatch(fresh=True):
             sym = row["symbol"]
             pair = (int(row.get("a_long") or 0), int(row.get("a_short") or 0))
@@ -5334,19 +5185,10 @@ class PortfolioRunner:
                 f"（多{pair[0]} 空{pair[1]}） 差额 {int(row['delta']):+d}"
                 f"{self._pos_detail(sym)}")
             sent = self._send_row(self._align_slot, row)
-            if sent:
-                self._align_touched.add(sym)
-                # 对齐的目标就是 `sum(target)`，所以发完之后各策略的账本正好
-                # 是「自己的 target」。不跟着摆的话：停掉的策略留着 -11 的账本，
-                # 对齐把仓平了，再启动它目标 -11、账本 -11、差额 0 —— 它会以为
-                # 自己还空着 11 手，实际上账户是平的。
-                #
-                # 🔴 这是**乐观**写法：发出去 ≠ 成交。超时撤单那一头必须把它
-                # 摆回来（见 `_resync_books`），否则账本说「到位了」、账户却是
-                # 原样，之后策略按账本发「平仓手数超过持仓量」（2026-11-23 那张
-                # 截图里 T2612 / IC2612 的拒单就是这么来的）。
-                self._sync_after_align(sym)
-            else:
+            # 🔴 G 方案：对齐发单后**不碰策略状态**。成交/撤单由 `_chase` 在
+            # `_align_slot` 上管理；策略的 target / based_target 继续按自己的信号
+            # 走，两边完全独立。对齐就算没成交，也不会污染任何策略账本。
+            if not sent:
                 # 这笔一笔都没发出去。原因（等盘口 / 明细未就绪 / 非交易时段 /
                 # 可平量不够）写在 `last_action` 里，**必须逐个落日志** ——
                 # 以前只在「整轮一笔都没发」时才 echo 一次，于是「监控器上 10 个
@@ -5412,7 +5254,7 @@ class PortfolioRunner:
         # 闸门。`_legs()` 在 `have == 0` 时会把整笔当 OPEN 发出去：想平 2 手多，
         # 账户那一刻读不到多头（刚成交、刚对齐过一轮），就变成「开 2 手空」——
         # 方向反了、仓位还多了一倍，而且界面上的委托看起来完全正常。
-        # `_rebalance()` 早就有这道闸（见它里面 `delta * held < 0` 那段），
+        # `_rebalance()` 早就有这道闸（见 `_legs()` 里按账户净仓拆开平那段），
         # 一键对齐这条路径漏了。
         for side, want, cn in (("long", close_long, "多"),
                                ("short", close_short, "空")):
@@ -5436,81 +5278,11 @@ class PortfolioRunner:
         closed = min(close_long + close_short, abs(delta))
         return self._send(st, sym, delta, closeable=closed)
 
-    def _sync_after_align(self, sym: str) -> None:
-        """对齐发出去之后，把各策略的账本摆成「对齐完成时的样子」。
-
-        运行中且就是这个合约的策略，账本取它自己的**理论仓**（`_theo_qty`，
-        与 `theoretical()` 同一个函数）；其余情况（策略停着、或者这是换月留下
-        的老合约）归 0 —— 对齐会把这些当未托管平掉。
-
-        🔴 口径必须和 `theoretical()` 一字不差，否则对齐开的仓在账本里没人认领：
-        下一轮 `mismatch()` 把它当「未托管」，再点一次对齐就平掉（开了又平）。
-        🔴 因此这里**不能**再用 `if sym not in st.held: continue` 当闸门 ——
-        K 线内那族的仓 `held` 里本来就没有这一条（实盘从没触发过），
-        对齐补上之后必须给它**建**账本条目（2026-11-24 用户报「一键对齐没有
-        读出来这个多品种模型的持仓」，补的就是这一步）。
-
-        🔴 `held` 和 `target` 必须**一起**写。`_rebalance` 只看 `target − held`，
-        只写 `held` 会让「刚补开的仓」立刻被自己平掉（见下面那段注释）。
-        """
-        for st in self._slots.values():
-            qty = int(self._theo_qty(st) or 0)
-            if st.running and sym == st.underlying:
-                if qty:
-                    st.held[sym] = qty
-                    # 🔴 `target` 必须**跟着一起**摆（K 线内那族尤其）。它才是
-                    # `_rebalance` 的输入：只写 `held` 的话，对齐之后是
-                    # `target=0 / held=-8`，正好命中 `_rebalance` 里
-                    # 「目标没变 + 减仓」那条放行分支（`abs(target) < abs(held)`）
-                    # ⇒ 下一轮 `delta = 0 − (−8) = +8`，把刚补开的 8 手空
-                    # 按市价买平 —— 用户看到的还是「对齐了但仓没留住」，
-                    # 而且这次是策略自己动手，账本上查不出是谁干的。
-                    # 两者相等 ⇒ delta=0，一手不发；下一根 `_ib_arm` 走「② 有仓」
-                    # 分支把 `target` 写回 `held`，并补挂止损，一切照常。
-                    st.target = qty
-                else:
-                    st.held.pop(sym, None)
-                    st.target = 0            # 理论仓是 0，`target` 也得归 0
-            elif sym in st.held:
-                st.held.pop(sym, None)
-            else:
-                continue            # 与这个合约无关，也没什么可清的
-            if sym in st.retired and sym not in st.held:
-                st.retired.remove(sym)
-            # 对齐之后「当前目标」就是新基准：否则加载时记的旧基准还在，
-            # 目标没变 ⇒ 后面每一轮都被「目标不变不发单」挡住，策略再也不动
-            st.based = True
-            st.based_target = int(st.target or 0)
-            self._save_book(st)
-
-    def _resync_books(self) -> list[str]:
-        """对齐**没落地**时，把账本按账户实际重新摆一遍。返回改动过的清单。
-
-        🔴 为什么必须有这一步（2026-11-23）：`_sync_after_align()` 是**乐观**的
-        —— 委托一发出就把 `held` 写成 `target`。可对齐单是限价单，盘中价格一跑
-        就挂在那儿，`ALIGN_TIMEOUT` 一到整批撤掉，账户原地没动，而账本已经说
-        「我到位了」。之后策略一翻信号，就按这个假账本发「平仓 2 手」——
-        账户里那 2 手根本不存在，柜台当场打回「平仓手数超过持仓量」（那张截图
-        里 T2612 / IC2612 的说明就是它），而且被拒一次就少一次报单额度。
-
-        撤单之后账本 = 账户实际，谁都没到位，重新从真实起点算，这才是对的。
-        只改 `held`，**不动 `based` / `based_target`**：对齐没成功就不该把
-        当前目标设成新基准，否则「目标不变不发单」会把策略永久冻住。
-        """
-        changed: list[str] = []
-        for st in list(self._slots.values()):
-            for sym in list(st.held):
-                have = int(self._net_pos(sym))
-                old = int(st.held.get(sym) or 0)
-                if old == have:
-                    continue
-                if have:
-                    st.held[sym] = have
-                else:
-                    st.held.pop(sym, None)
-                changed.append(f"{st.cfg.sid} {sym} {old:+d}→{have:+d}")
-                self._save_book(st)
-        return changed
+    # G 方案（2026-11-28）：原 `_sync_after_align()`（发单后摆 target/基线）
+    # 与 `_resync_books()`（撤单后按账户回摆策略仓）已删除。理由：一键对齐是
+    # **账户层面**的手动修复，和策略状态无法关联 —— 策略的 target 与
+    # based_target 只由自己的信号与发单（F 方案）决定，对齐动的是账户仓位，
+    # 两边互不回写。历史演进见工作日志 2026-11-28。
 
     # ---- 给界面看的实时 K 线 ----
 

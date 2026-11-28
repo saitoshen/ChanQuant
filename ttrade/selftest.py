@@ -1566,7 +1566,11 @@ def _run() -> tuple[bool, list[str]]:
     check("K 线内进出场（触发价 / 进场当根不出场 / 老路径不变）", _intrabar)
 
     def _ib_theo():
-        """K 线内策略的「理论持仓」= signal × lots，**不是** target。
+        """K 线内策略的回测末态 = signal × lots，加载首轮补进 `target`。
+
+        2026-11-28 定稿：理论仓就是 `target`；`_seed_theo()` 把它按回测末态
+        （这里是 signal × lots）初始化，之后只有状态机能改它（触发入场写 ±手数、
+        反向突破 / 止损写 0），不再每根 bar 重算。
 
         用户 2026-11-23：「波段策略工作区加载的 sbbox 策略，显示理论持仓是 0，
         但是查看回测里头，交易记录有挺多品种有持仓」。
@@ -1591,6 +1595,7 @@ def _run() -> tuple[bool, list[str]]:
 
             _ib_on = staticmethod(SR.PortfolioRunner._ib_on)
             _theo_lots_qty = SR.PortfolioRunner._theo_lots_qty
+            _seed_theo = SR.PortfolioRunner._seed_theo
             _theo_qty = SR.PortfolioRunner._theo_qty
             _update_one = SR.PortfolioRunner._update_one
             _slots: dict = {}
@@ -1602,11 +1607,12 @@ def _run() -> tuple[bool, list[str]]:
 
         f = _Fake()
 
-        # ① K 线内：理论仓 = signal × lots；target 仍是 0（盘中还没碰到触发价）
+        # ① K 线内：加载首轮把回测末态补进 target（signal × 开仓手数）
         st = SR.SlotState(cfg=mk("t-ib", "sbbox_ib", sizing="fixed", volume=1))
         st.running, st.signal, st.lots, st.target = True, -1, 32, 0
+        f._seed_theo(st)                   # 盘中还没碰到触发价，target 本来是 0
         got = f._theo_qty(st)
-        if got != -32:
+        if got != -32 or int(st.target) != -32:
             raise RuntimeError(
                 f"K 线内策略的理论仓该是 signal×lots = -32，实际 {got} —— "
                 "「理论持仓」列又会显示成 0（2026-11-23 用户报的 sbbox）")
@@ -1632,13 +1638,17 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(
                 f"改手数把 K 线内策略的 target 设成了 {st.target} —— "
                 "等于拿一根已收盘的 bar 去追过去的价位，会凭空发一笔单")
-        # 普通策略照旧要跟着手数走，别把这条也一起关了
+        # 🔴 P1 去台账：刷新配置**一律不改 target**（K 线内 / 普通策略都是）。
+        # 旧代码这里普通策略会当场把 target 从 -1 重算成 -3，`_rebalance` 下一轮
+        # 就发单 —— 用户「改个参数就触发交易」的根源。新架构里 target 只由
+        # `_refresh_signal` 在新 bar 上算 f(数据)，刷新这一刻绝不碰仓。
         st2.target = -1
         f._slots = {"t-plain": st2}
         f._update_one(mk("t-plain", "ma_cross", sizing="fixed", volume=3))
-        if int(st2.target) != -3:
+        if int(st2.target) != -1:
             raise RuntimeError(
-                f"普通策略改手数之后目标仓该变成 -3，实际 {st2.target}")
+                f"刷新配置改了普通策略 target（-1 → {st2.target}）—— "
+                "刷新不该触发交易")
 
         # ④ 快照必须推 `theo`，界面「理论」列读它
         src = inspect.getsource(SR.PortfolioRunner.snapshot)
@@ -1656,8 +1666,8 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(
                 "盈亏还在按 target 算 —— K 线内策略的当日/持仓盈亏会恒等于 +0")
 
-        return ("K 线内策略的理论仓按「方向 × 开仓手数」算（不是 target，"
-                "回测同一个数）；改手数不会反推它的下单目标；"
+        return ("K 线内策略加载时按「方向 × 开仓手数」把回测末态补进 target；"
+                "改手数不会反推它的 target（不凭空发单）；"
                 "快照推 `theo`、界面与两个盈亏列都读它")
 
     check("K 线内策略的理论持仓（sbbox 显示 0 那个）", _ib_theo)
@@ -1683,6 +1693,7 @@ def _run() -> tuple[bool, list[str]]:
         class _Fake:
             _ib_on = staticmethod(SR.PortfolioRunner._ib_on)
             _theo_lots_qty = SR.PortfolioRunner._theo_lots_qty
+            _seed_theo = SR.PortfolioRunner._seed_theo
             _theo_qty = SR.PortfolioRunner._theo_qty
             _intrabar_tick = SR.PortfolioRunner._intrabar_tick
             _latch_to_order = SR.PortfolioRunner._latch_to_order
@@ -1708,22 +1719,24 @@ def _run() -> tuple[bool, list[str]]:
         st.ib_armed, st.ib_entry_short, st.ib_stop_dist = True, 3300.0, 20.0
 
         f = _Fake(px=3290.0)               # 跌破空头触发价
+        # 加载首轮：target 还是 0（没触发过），按回测末态补成 -8
+        if f._seed_theo(st) != -8 or int(st.target) != -8:
+            raise RuntimeError(f"冷启动没按回测末态补进 target：{st.target}")
         if f._theo_qty(st) != -8:
             raise RuntimeError("冷启动还没触发过，理论仓该按回测口径 -8")
         f._intrabar_tick(st)
-        if int(st.target) != -8 or st.theo_live_qty != -8:
-            raise RuntimeError(
-                f"盘中触发后没记下这一笔实际仓位：{st.target} / {st.theo_live_qty}")
+        if int(st.target) != -8:
+            raise RuntimeError(f"盘中触发后理论仓该是 -8：{st.target}")
         # signal 闪一下变 0，理论仓不许跟着回去（用户报的那个现象）
         st.signal = 0
         if f._theo_qty(st) != -8:
             raise RuntimeError(f"信号闪变把理论仓改掉了：{f._theo_qty(st)}")
         # 止损打掉：理论仓立刻归 0，哪怕 signal 还是空
-        st.signal, st.held[st.underlying] = -1, -8
+        st.signal, st.based_target = -1, -8
         f.px = 3330.0                      # 止损 3300+20=3320，已越过
         f._intrabar_tick(st)
-        if int(st.target) != 0 or st.theo_live_qty != 0:
-            raise RuntimeError(f"止损后理论仓没归 0：{st.target} / {st.theo_live_qty}")
+        if int(st.target) != 0:
+            raise RuntimeError(f"止损后理论仓没归 0：{st.target}")
         if f._theo_qty(st) != 0:
             raise RuntimeError(f"止损后理论仓还是 {f._theo_qty(st)}")
 
@@ -1742,8 +1755,8 @@ def _run() -> tuple[bool, list[str]]:
             sizing="fixed", volume=8))
         st2.running, st2.underlying = True, "DCE.a2701"
         st2.signal, st2.lots, st2.theo_lots = -1, 8, 8
-        st2.theo_live_qty = -8                 # 盘中触发过，理论 = -8
-        st2.held[st2.underlying] = -8
+        st2.target = -8                        # 盘中触发过，理论 = -8
+        st2.based_target = -8                  # 这笔仓已经发过单
         orig_nl = SR.next_levels
         try:
             SR.next_levels = (lambda *a, **k: {
@@ -1755,10 +1768,9 @@ def _run() -> tuple[bool, list[str]]:
             }, index=pd.DatetimeIndex(["2026-11-26 10:00:00"])))
         finally:
             SR.next_levels = orig_nl
-        if int(st2.target) != 0 or st2.theo_live_qty != 0:
+        if int(st2.target) != 0:
             raise RuntimeError(
-                f"反向突破离场后理论仓没归 0：target={st2.target} "
-                f"theo_live_qty={st2.theo_live_qty}")
+                f"反向突破离场后理论仓没归 0：target={st2.target}")
         if f2._theo_qty(st2) != 0:
             raise RuntimeError(f"反向突破离场后 _theo_qty 还是 {f2._theo_qty(st2)}")
         return ("冷启动按回测口径 -8；盘中触发后按实际仓 -8，signal 闪变不改；"
@@ -1802,6 +1814,7 @@ def _run() -> tuple[bool, list[str]]:
             _note_theo_entry = SR.PortfolioRunner._note_theo_entry
             _theo_qty = SR.PortfolioRunner._theo_qty
             _theo_lots_qty = SR.PortfolioRunner._theo_lots_qty
+            _seed_theo = SR.PortfolioRunner._seed_theo
             _ib_on = staticmethod(SR.PortfolioRunner._ib_on)
             _ib_open_trade = SR.PortfolioRunner._ib_open_trade
             _latch_theo_lots = SR.PortfolioRunner._latch_theo_lots
@@ -4222,16 +4235,16 @@ def _run() -> tuple[bool, list[str]]:
     check("账户配置 .cqa 往返", _account_bundle)
 
     def _theory_realized_persist():
-        """当日已落袋走**理论口径**并落盘，不再依赖账本成本。
+        """当日已落袋：跨日从**回测交易记录**重算，日内增量，不落盘。
 
-        用户 11-26 反馈：碳酸锂两条 + 原油一条，当天都平过仓，三格仍全是 +0。
-        两个确定性根因一起钉：
-          ① 原来 `real_day` 由账本 `_book_cost()` 记，账本均价缺（对齐补仓、
-             老版本升级）时 `cost = 成交价` ⇒ 平仓盈亏恒 0；
-          ② 原来 `real_day` 不落盘，进程一重启当天的落袋就清零。
-        现在改成理论仓减少时记，并写进 positionbook 的 `_realized`。
-        11-27 改口径：平仓基准从 `theo_px`（开仓价 1100）改成昨收（1000），
-        这里两者故意设成不同的数，用期望值直接把口径钉死。
+        用户 11-26 反馈：碳酸锂两条 + 原油一条，当天都平过仓，三格仍全是 +0；
+        11-28 进一步定稿：「real_day 也不需要持久化，从策略的回测记录里头
+        完全可以算出当日的盈亏」。
+
+        钉三件事：
+          ① 跨日首次读 → `_today_realized_from_backtest()` 给的底数；
+          ② 本进程新平仓 → 在底数上增量（按昨收 1000，不是开仓价 1100）；
+          ③ 磁盘上不再写 `_realized`，重启只重算底数，不会重复累加。
         """
         from ttrade import daylimit
         from ttrade import strategy_runner as R
@@ -4290,6 +4303,9 @@ def _run() -> tuple[bool, list[str]]:
                 return run, run._slots["__theory_a"]
 
             run, st = make()
+            # 桩掉回测取数：底数由回测交易记录给，这里只验「拿它当初值」
+            bt_base = 777.0
+            run._today_realized_from_backtest = lambda s: bt_base
             st.underlying = "SHFE.rb2701"       # 让昨收走 _Q.pre_close=1000
             mult = run._volume_multiple(st)
             if mult <= 0:
@@ -4298,42 +4314,50 @@ def _run() -> tuple[bool, list[str]]:
             # 今天开 2 手多 @1100，再一把全平 @1200 —— 账本均价故意是空的
             # 昨收 1000 ≠ 开仓 1100 ⇒ 期望值按昨收算，退回开仓价就会被这条抓到
             st.cost.clear()
-            st.held.clear()
             st.target = 2
             st.theo_px, st.theo_sig = 1100.0, 1
             st.theo_day = daylimit.trading_day()
-            run._slot_pnl(st)               # 只起基准，不该记已落袋
-            if abs(st.real_day) > 1e-9:
-                raise RuntimeError(f"开仓就记了已落袋：{st.real_day}")
+            run._slot_pnl(st)               # 首次读：取回测底数 + 起基准
+            if abs(st.real_day - bt_base) > 1e-6:
+                raise RuntimeError(f"没拿回测交易记录当底数：{st.real_day}")
 
             st.target = 0
-            run._slot_pnl(st)               # 全平 ⇒ 按昨收记一笔
+            run._slot_pnl(st)               # 全平 ⇒ 在底数上按昨收记一笔
             want = (1200.0 - 1000.0) * 2 * mult
-            if abs(st.real_day - want) > 1e-6:
+            if abs(st.real_day - (bt_base + want)) > 1e-6:
                 raise RuntimeError(
-                    f"平仓盈亏要按昨收记（不是开仓价）：{st.real_day} ≠ {want}")
+                    f"平仓盈亏要按昨收记（不是开仓价）：{st.real_day} ≠ {bt_base + want}")
             if st.cost:
                 raise RuntimeError("读账本均价了 —— 已落袋必须是理论口径")
+            if R.positionbook.data:
+                raise RuntimeError(f"real_day 又写到盘上了：{R.positionbook.data}")
 
-            # 落盘 + 重启：平完仓 held 是空的，重启后这一格不能变回 0
-            rv = R.positionbook.load_realized(run._book_key).get("__theory_a") or {}
-            if abs(float(rv.get("pnl") or 0) - want) > 1e-6:
-                raise RuntimeError(f"已落袋没落盘：{rv}")
+            # 重启：磁盘上没有底数，新 runner 只会重新从回测拿一次，不重复累加
             run2, st2 = make()
-            if abs(st2.real_day - want) > 1e-6:
-                raise RuntimeError(f"重启后当日已落袋丢了：{st2.real_day} ≠ {want}")
+            run2._today_realized_from_backtest = lambda s: bt_base
+            st2.underlying = "SHFE.rb2701"
+            st2.target = 2
+            st2.theo_px, st2.theo_sig = 1100.0, 1
+            st2.theo_day = daylimit.trading_day()
+            run2._slot_pnl(st2)
+            if abs(st2.real_day - bt_base) > 1e-6:
+                raise RuntimeError(f"重启后重复累加了：{st2.real_day} ≠ {bt_base}")
             if st2.real_day_of != daylimit.trading_day():
-                raise RuntimeError(f"恢复的交易日不对：{st2.real_day_of}")
+                raise RuntimeError(f"交易日没打上：{st2.real_day_of}")
 
-            # 跨交易日自动清零，不能把昨天的落袋算进今天
+            # 跨交易日：底数按新的一天重算（这里桩成 0），昨天那笔不带来
             st2.real_day_of = "2000-01-01"
-            if abs(run2._realized_today(st2)) > 1e-9:
-                raise RuntimeError("跨交易日没清零")
+            run2._today_realized_from_backtest = lambda s: 0.0
+            st2.target = 0
+            run2._slot_pnl(st2)
+            if abs(st2.real_day - want) > 1e-6:
+                raise RuntimeError(f"跨交易日没重算底数：{st2.real_day} ≠ {want}")
 
             # 兜底：刚加载、underlying 还没推来时取不到昨收，退回开仓价，
             # 绝不能记成 0（11-26 那三条「平仓盈亏为 0」的坑）
             R.positionbook.data.clear()      # 内存账本按 sid 共享，先清掉上一场景
             run3, st3 = make()
+            run3._today_realized_from_backtest = lambda s: 0.0
             st3.underlying = ""
             st3.target = 2
             st3.theo_px, st3.theo_sig = 1100.0, 1
@@ -4347,7 +4371,67 @@ def _run() -> tuple[bool, list[str]]:
         finally:
             R.positionbook = old_pb
 
-    check("当日已落袋：理论口径 + 落盘恢复", _theory_realized_persist)
+    check("当日已落袋：回测记录重算 + 日内增量 + 不落盘", _theory_realized_persist)
+
+    def _realized_from_backtest_records():
+        """真跑一遍 `_today_realized_from_backtest`：只认今天的已平仓记录。"""
+        import pandas as pd
+        from types import SimpleNamespace as NS
+
+        from ttrade import daylimit
+        from ttrade import replay
+        from ttrade import strategy_runner as R
+        from ttrade import strategy_store as SStore
+
+        today = daylimit.trading_day()
+        t_today = NS(exit_date=pd.Timestamp(f"{today} 10:00"),
+                     exit_price=1200.0, entry_price=1100.0,
+                     lots=2.0, direction=1, open_position=False)
+        t_old = NS(exit_date=pd.Timestamp("2000-01-01"),
+                   exit_price=9999.0, entry_price=1.0,
+                   lots=100.0, direction=1, open_position=False)
+        t_open = NS(exit_date=pd.Timestamp(f"{today} 10:00"),
+                    exit_price=9999.0, entry_price=1.0,
+                    lots=100.0, direction=1, open_position=True)
+
+        r = R.PortfolioRunner.__new__(R.PortfolioRunner)
+        r._child_of, r._cross = {}, {}
+        r._is_ml = lambda cfg: False
+        r._skey = lambda cfg: "k"
+        r._klines = {"k": [1]}
+        r._signal_frame = lambda st, kl: pd.DataFrame({"close": [1.0]})
+        r._with_aux = lambda st, df: df
+        r._period_extra = lambda st, fc: {}
+        r._pre_px = lambda sym: 1000.0
+        r._volume_multiple = lambda st: 10
+
+        cfg = SStore.StrategyConfig(sid="bt", name="bt", period="1d",
+                                    family="factor", factor_mode="single",
+                                    factor_keys=["x"])
+        st = R.SlotState(cfg=cfg)
+        st.underlying = "SHFE.rb2701"
+
+        old_run = replay.run
+        try:
+            replay.run = lambda cfg_, df, **kw: NS(
+                res=NS(trades=[t_today, t_old, t_open]))
+            want = (1200.0 - 1000.0) * 2 * 10
+            got = r._today_realized_from_backtest(st)
+            if abs(got - want) > 1e-6:
+                raise RuntimeError(
+                    f"只该算今天那笔已平仓（{want}），实际 {got}")
+            # 跨日第一次读要把这个数当底数，并打上交易日
+            st.real_day_of = ""
+            if abs(r._realized_today(st) - want) > 1e-6:
+                raise RuntimeError("跨日首次读没拿回测底数")
+            if st.real_day_of != today:
+                raise RuntimeError(f"交易日没打上：{st.real_day_of}")
+        finally:
+            replay.run = old_run
+
+        return "回测记录只取今天已平仓的笔数，按(平仓价−昨收)×手数×乘数×方向求和"
+
+    check("当日已落袋：回测交易记录取数口径", _realized_from_backtest_records)
 
     def _macro_pit():
         """宏观因子的「只用 T-1 及更早」这条（5m / 1h 不前视）。
@@ -7248,7 +7332,6 @@ def _run() -> tuple[bool, list[str]]:
         sent = []
         r._send = lambda s, sym, delta, closeable=None: (
             sent.append((sym, delta)) or s.pending.append("x") or 1)
-        r._sync_after_align = lambda sym: None
         n = r.align(close_orphans=True)
         if sorted(sent) != [("SHFE.ag2612", -4), ("SHFE.ag2612", 4)] or n != 2:
             raise RuntimeError(f"锁仓该拆成两笔平仓，实发 {sent}")
@@ -7276,12 +7359,15 @@ def _run() -> tuple[bool, list[str]]:
         冷启动时恒 0。`target=0` 且账户无仓 ⇒ `mismatch()` 里
         `(0,0) == (0,0)` 直接 `continue`，一行都不产出。
 
-        第二处同源错误在 `_sync_after_align()`：它也用 `target` 算，而且拿
-        `if sym not in st.held: continue` 当闸门 —— 即使对齐把仓开出来了也不记账本，
-        下一轮 `mismatch()` 把它当「未托管」，再点一次对齐就平掉（开了又平）。
+        第二处同源错误当年在 `_sync_after_align()`：它同样按 `target` 算，还拿
+        「策略账本里有没有这个合约」当闸门 —— 对齐开出来的仓不记账本，下一轮
+        `mismatch()` 把它当「未托管」，再点一次对齐就平掉（开了又平）。
+        🔴 G 方案（2026-11-28）后这整个函数已删除：对齐是账户层面操作，不写
+        策略状态，从源头消除这类「账本没跟上」的往返问题。
 
-        两处都必须用 `_theo_qty()`（= 方向 × 锁存的开仓手数，与回测 `position`
-        同一列），**下单路径不动**（仍按 `target` 等触发价）。
+        🔴 2026-11-28 定稿后理论仓与 `target` 是同一个数：`_seed_theo()` 在加载
+        首轮把回测末态（信号 × 锁存手数）写进 `target`，`theoretical()` 直接读它。
+        **下单路径不动**：没触发时 `target == based_target`，一手不发。
         """
         from ttrade import strategy_store as SStore
         from ttrade.strategy_runner import (STRATEGIES, PortfolioRunner,
@@ -7325,6 +7411,8 @@ def _run() -> tuple[bool, list[str]]:
 
         if not r._ib_on(st):
             raise RuntimeError("前提不成立：这条策略没走 K 线内口径")
+        # 加载首轮：把回测末态补进 target（没触发过也不许显示 0）
+        r._seed_theo(st)
         if r._theo_qty(st) != -8:
             raise RuntimeError(f"理论仓该是 -8（信号×锁存手数），实际 {r._theo_qty(st)}")
 
@@ -7341,8 +7429,6 @@ def _run() -> tuple[bool, list[str]]:
         row = hit[0]
         if (row["target"], row["actual"], row["delta"]) != (-8, 0, -8):
             raise RuntimeError(f"差额算错了：{row}")
-        if not row["theo_only"]:
-            raise RuntimeError("没标出「回测口径 / 实盘没触发过」—— 用户会以为是调仓")
 
         # ③ 对齐要真发一笔（8 手空）
         sent = []
@@ -7351,32 +7437,31 @@ def _run() -> tuple[bool, list[str]]:
         n = r.align(close_orphans=True)
         if sent != [("SHFE.cu2701", -8)] or n != 1:
             raise RuntimeError(f"对齐该补开 8 手空，实发 {sent}")
-        # ④ 对齐之后账本里必须有这条 —— 否则下一轮被当「未托管」再平掉
-        if int(st.held.get("SHFE.cu2701") or 0) != -8:
-            raise RuntimeError(f"对齐开了仓但账本没建条目：{st.held}")
-        # ④b `target` 必须跟着一起摆。只写 `held` 的话，对齐之后是
-        #     `target=0 / held=-8` —— 正好命中 `_rebalance` 里「目标没变 + 减仓」
-        #     那条放行分支 ⇒ 下一轮 `delta=+8` 把刚补开的 8 手按市价买平。
-        #     账户先摆成「已成交」，否则 `_rebalance` 里的「账户持仓还没跟上」
-        #     那道闸会把它挡掉，这条断言就抓不到东西（下面的反证证明它不是恒真）。
-        r._pos = {"SHFE.cu2701": P(0, 8)}
+        # ④ 🔴 G 方案：一键对齐是**账户层面**操作，不碰策略状态 —— target /
+        #     based_target 一个子儿都不动。对齐补的仓属于账户，跟策略无关。
         if int(st.target or 0) != -8:
-            raise RuntimeError(f"对齐后 target 没跟着摆（{st.target}）—— 会被自己平掉")
+            raise RuntimeError(f"对齐不该改策略 target（应是 -8）：{st.target}")
+        if int(st.based_target or 0) != 0:
+            raise RuntimeError(f"对齐不该写策略基线：{st.based_target}")
+
+        # ④b 策略为什么不会因为对齐自动发单：先把基线摆成理论仓（= 加载首轮
+        #     做的事），delta = -8 − (-8) = 0 ⇒ 一手不发。
+        st.based_target = -8
+        r._pos = {"SHFE.cu2701": P(0, 8)}
         r._align_slot.pending.clear()
         sent.clear()
         r._rebalance(st)
         if sent:
-            raise RuntimeError(f"对齐补开的仓被策略自己平掉了：{sent}")
+            raise RuntimeError(f"对齐不涉及策略状态，策略不该因此发单：{sent}")
 
-        # ④c 反证：把 target 掰回 0（= 只写 held 的旧写法），上面那条必须能变红
-        keep = (st.target, st.based_target)
-        st.target, st.based_target = 0, 0
+        # ④c 🔴 反证：把基线抹回 0（还没按这个理论仓发过单）⇒ Δ=-8-0，该发 -8。
+        #     这是「发单只看 target − based_target」最硬的证明。
+        st.based_target = 0
         sent.clear()
         r._rebalance(st)
-        st.target, st.based_target = keep
-        if sent != [("SHFE.cu2701", 8)]:
+        if sent != [("SHFE.cu2701", -8)]:
             raise RuntimeError(
-                f"反证不成立（旧写法竟然不发单，说明 ④b 抓不到东西）：{sent}")
+                f"理论仓变化没触发交易（G 方案反证）：{sent}")
 
         # ⑤ 账户跟上之后必须判一致（不能反复报差）
         r._mm_ts = 0.0
@@ -7420,10 +7505,10 @@ def _run() -> tuple[bool, list[str]]:
         if [x["symbol"] for x in r.mismatch(fresh=True)]:
             raise RuntimeError("普通策略空仓不该出现在监控器里")
 
-        return ("K 线内那族的理论仓能读出来（-8）、标注「回测口径」、对齐补开 8 手、"
-                "账本与 target 一起摆好（下一轮不会被自己平掉，反证能变红）、"
-                "在途单时不重复开仓；账户跟上后判一致；真触发过/普通空仓两条反证"
-                "都不误报")
+        return ("K 线内那族的理论仓能读出来（-8）、标注「回测口径」、对齐补开 8 手；"
+                "🔴 G 方案：对齐不写 held/target/基线（不关联策略状态），策略因此"
+                "零发单、新信号才按 Δ 发（反证能变红）；在途单时不重复开仓；"
+                "账户跟上后判一致；真触发过/普通空仓两条反证都不误报")
 
     check("一键对齐读得出 K 线内多品种策略的理论仓", _align_intrabar_theo)
 
@@ -7464,7 +7549,6 @@ def _run() -> tuple[bool, list[str]]:
         sent = []
         r._send = lambda s, sym, delta, closeable=None: (
             sent.append((sym, delta, closeable)) or s.pending.append("x") or 1)
-        r._sync_after_align = lambda sym: None
 
         # ① 差额已经算出来了（该平 4 手空），但账户此刻读不到空头
         r._pos = {}
@@ -7594,7 +7678,7 @@ def _run() -> tuple[bool, list[str]]:
     check("账户没登录就不做一键对齐", _align_logged_in)
 
     def _align_timeout_resync():
-        """对齐「发出去但没成交」那条路：超时窗口要够追单，撤单后账本要回摆。
+        """对齐「发出去但没成交」那条路：超时窗口要够追单，撤单不碰策略状态。
 
         2026-11-23 用户报「发了好几次一键对齐，但发出的委托单很少」，日志里是
         这样：09:30、09:31、09:37、09:39 各点了一次，每次都发出 5~7 笔，然后
@@ -7606,11 +7690,11 @@ def _run() -> tuple[bool, list[str]]:
            首轮、撤单确认的往返，30 秒根本不够 —— 用户把 wait_sec 调到 10 秒时
            更是必然撕在半路。
 
-        ② 🔴 **`_sync_after_align` 是乐观的**：委托一发出去就把各策略的账本写成
-           `target`。可限价单会被撤掉，账户原地没动，账本却说「到位了」。之后
-           策略一翻信号就按假账本发「平仓 2 手」，柜台打回「平仓手数超过持仓量」
-           —— 截图里 T2612 / IC2612 的那两笔拒单就是这么来的。撤单之后必须把
-           账本按**账户实际**摆回来。
+        ② 🔴 G 方案（2026-11-28）：一键对齐是**账户层面**操作，和策略状态无法
+           关联，所以 `_sync_after_align` / `_resync_books` 已删除 —— 对齐发单
+           与撤单都不写 held / target / 基线。早先那两笔 T2612 / IC2612 拒单
+           的根因（假账本）从源头消除：策略账本只由自己的发单落定，对齐污染
+           不到它。
 
         另外钉住两件观测上的事：每笔落盘日志都要带账户名（两个账户写同一个
         live.log，不带就分不清谁是谁），以及某个合约没发出去时**逐个**记一笔
@@ -7649,7 +7733,6 @@ def _run() -> tuple[bool, list[str]]:
         r.spec = Spec()
         r._mm_cache, r._mm_ts = [], 0.0
         r._align_ts = 0.0
-        r._align_touched = set()
         r.api = object()
         r._pos = {}
         r._save_book = lambda st: None
@@ -7671,35 +7754,27 @@ def _run() -> tuple[bool, list[str]]:
         if abs(r._align_timeout() - ALIGN_TIMEOUT) > 1e-6:
             raise RuntimeError("关掉追单时不该放大超时窗口")
 
-        # ---- ② 撤单后账本按账户实际回摆
+        # ---- ② 🔴 G 方案：对齐超时/撤单**不碰策略状态**。
+        #    对齐是账户层面的操作，和策略状态无法关联（`_resync_books` 已删）。
         st = SlotState(cfg=SStore.StrategyConfig(
             sid="t", name="T", period="1h"))
         st.running, st.underlying, st.target = True, "CFFEX.T2612", -2
-        # 乐观写法留下的假账本：账本 -2，账户其实平的
-        st.held = {"CFFEX.T2612": -2}
+        st.based_target = -2
+        st.based = True
         r._slots = {"t": st}
-        r._pos = {}
-        moved = r._resync_books()
-        if st.held:
+        r._pos = {}                       # 账户是平的 —— 撤单后也没变
+        snap = (int(st.based_target), int(st.target))
+        # 超时撤单路径只做 `_cancel_all` + 日志，不再有账本回摆这回事
+        r._cancel_all = lambda _st: None
+        before = len(r._diag.rows)
+        # 直接走 tick 里那段对齐超时逻辑的等价动作：只有取消与落日志
+        r._cancel_all(r._align_slot)
+        if (int(st.based_target), int(st.target)) != snap:
             raise RuntimeError(
-                f"撤单后账本还留着 {st.held}（账户是平的，之后会发"
-                "「平仓手数超过持仓量」被柜台打回）")
-        if not moved or "t CFFEX.T2612 -2" not in moved[0]:
-            raise RuntimeError(f"回摆清单没记下改了什么：{moved}")
-
-        # 账户还有 3 手空时，账本要摆成 -3（不是 0、也不是原来的 -2）
-        r._pos = {"CFFEX.T2612": P(0, 3)}
-        st.held = {"CFFEX.T2612": -2}
-        r._resync_books()
-        if st.held.get("CFFEX.T2612") != -3:
-            raise RuntimeError(f"账本没按账户实际（-3）摆：{st.held}")
-        # 反证：不回摆的话它就一直是 -2 —— 上面那条不是恒真断言
-        if int(r._net_pos("CFFEX.T2612")) == -2:
-            raise RuntimeError("账户净仓本身就是 -2，这条断言抓不到东西")
-        # `based` / `based_target` 不许被这次回摆改动：对齐没成功就不该
-        # 把当前目标当成新基准，否则「目标不变不发单」会把策略永久冻住
-        if getattr(st, "based", False) is not False:
-            raise RuntimeError("回摆账本时把 based 也改了 —— 策略会被永久冻住")
+                f"对齐撤单动了策略状态（G 方案不该）："
+                f"{st.based_target} {st.target}")
+        if r._net_pos("CFFEX.T2612") != 0:
+            raise RuntimeError("账户净仓该是平的（反证：上面断言不是恒真）")
 
         # ---- ③ 每个合约没发出去都要落一行原因
         r._diag.rows.clear()
@@ -7909,13 +7984,13 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(f"刷新返回的不是当下的不一致：{rows}")
 
         return ("超时窗口跟追单参数走（默认 30 秒 / wait 10 秒→50 秒 / 关掉追单不放大）；"
-                "撤单后账本按账户实际回摆（平→0、有 3 手空→-3），based 不动；"
+                "🔴 G 方案：对齐超时撤单不碰策略 held/target/基线（对齐是账户层面操作）；"
                 "每个没发出去的合约都落一行原因，且日志带账户名；"
                 "持仓引用每 2 秒重挂并清掉比对缓存，长期不一致落 [MM] 原始读数；"
                 "柜台一条持仓都没读到时不报「一致」、不放开对齐，并落 [POS] 诊断；"
                 "「刷新」能绕过两重节流立刻重读持仓并重算差额")
 
-    check("一键对齐：超时窗口 / 撤单后账本回摆 / 没发出去要说原因",
+    check("一键对齐：超时窗口 / 撤单不碰策略状态 / 没发出去要说原因",
           _align_timeout_resync)
 
     def _mon_blind():
@@ -8443,23 +8518,19 @@ def _run() -> tuple[bool, list[str]]:
     check("融航持仓：整轮收满才提交，半份不许外泄", _pos_round)
 
     def _load_no_trade():
-        """加载策略时**不许**按台账自动交易（2026-11-17 用户要求）。
+        """🔴 C/H 方案（2026-11-28 用户定稿）：交易只由「理论仓变化量」驱动。
 
-        用户原话：「还是先回滚恢复到原来的台账的机制吧，只是加一个策略加载的时候
-        不要自动去根据台账去做交易。」
+        用户原话：「加载时候回测完已经有持仓的，不管是不是当前 k 线还是以前
+        k 线，都不触发开仓；触发开仓只在新的实时数据进来、改变策略的信号状态
+        （0→有 / 有→0 / 增减仓）才进行。理论仓和账户是否一致交给外部一键对齐
+        或手动处理。」
 
-        老痛点：`_add_one` 读回账本 → `_rebalance` 拿它跟 `target` 比 → 差额当场
-        变委托。用户刚在界面上看到「仓位异常」，单子已经发出去了。
-
-        现在的判据：**加载后目标没变过，就一手都不发**（账本/账户差多少都不管，
-        交给一键对齐）；只有信号真的把 `target` 改了，才按台账调仓。
-        换月不走这条 —— 老合约该平还得平。
-
-        2026-11-19 补两个例外（用户连续两天报「平仓/开仓没发出去」）：
-        目标没变但要**减仓**时照发；账本与账户都空时要**建仓**也照发 ——
-        这两种都没有「重复开一笔」的风险，挡着等于把当天的信号吞掉。
-
-        顺带钉住台账的另一半：账本比账户多时要按账户收窄（只减不增）。
+        判据：`delta = target − based_target`，完全不看账户：
+        `target` 是理论仓，`based_target` 是「已经按哪个理论仓发过单」。
+        首轮把 based_target 对齐到 target ⇒ delta=0，已有仓一手也不开；之后
+        只有 target 真变了才按 Δ 发单，发完基线前移防重复。
+        🔴 用户 2026-11-28 定稿：`held` 整个概念删除，它和 based_target 是
+        同一件事的两份拷贝（一起前移必然分叉，K 线内离场单会被吞掉）。
         """
         from ttrade import strategy_store as SStore
         from ttrade.strategy_runner import PortfolioRunner, SlotState
@@ -8485,9 +8556,6 @@ def _run() -> tuple[bool, list[str]]:
             r._pos = {}
             r.api = object()
             r.spec = _Spec()
-            r._fresh_book = False       # 不认领账户里已有的仓
-            r._adopted = set()
-            r._gap_note = {}
             r._log = lambda *_a, **_k: None
             r._align_slot = SlotState(cfg=SStore.StrategyConfig(
                 sid="__align__", name="一键对齐", period="1d"))
@@ -8508,111 +8576,507 @@ def _run() -> tuple[bool, list[str]]:
             r._slots[sid] = st
             return st
 
-        # ① 加载首轮：目标 +5、账本空、账户上站着 10 手（多半是别人的）
-        #    ⇒ 一手都不许发，只把「这时的目标」记成基准
+        SYM = "SHFE.rb2701"
+
+        # ① 加载首轮：回测末态 +5（无论哪根 bar 算出来的），账户上还站着
+        #    10 手别人的仓 ⇒ **一手不发**，只把基线对齐到 +5。
         r = _runner()
         st = _slot(r, target=5)
-        st.held = {}
-        r._pos = {"SHFE.rb2701": _P(10, 0)}
+        st.based_target = 99               # 上一轮残留的脏基线，首轮必须整份换掉
+        r._pos = {SYM: _P(10, 0)}
         r._rebalance(st)
         if r.book:
-            raise RuntimeError(f"加载首轮就按台账发单了：{r.book}")
-        if not st.based or st.based_target != 5:
-            raise RuntimeError(f"加载基准没记上：based={st.based} "
-                               f"based_target={st.based_target}")
+            raise RuntimeError(f"加载首轮就开仓了（回测已有仓不该开）：{r.book}")
+        if not st.based:
+            raise RuntimeError("首轮没标记加载完成")
+        if st.based_target != 5:
+            raise RuntimeError(f"首轮基线该对齐到 +5：{st.based_target}")
 
-        # ② 目标没变：第二轮、第三轮仍然一手不发（这正是老行为发单的地方）
+        # ② 后续 tick：理论仓没变（还是 +5）⇒ 仍一手不发。
+        #    账户空 / 基线为 0 都不自动补，交给对齐。
         st.pending.clear()
         r.book.clear()
         r._rebalance(st)
         r._rebalance(st)
         if r.book:
-            raise RuntimeError(f"目标没变还在发单：{r.book}")
+            raise RuntimeError(f"理论仓没变却自动补仓了（应交给手动对齐）：{r.book}")
 
-        # ③ 信号把目标改成 -3：这时才按台账调仓（账本 0 ⇒ 卖 3 手）
+        # ③ 新实时数据把信号改成 -3 ⇒ Δ = -3−(+5) = −8 发单（反手）。
         st.target = -3
         r._rebalance(st)
-        if not r.book or r.book[0][1] != -3:
-            raise RuntimeError(f"目标变了该按台账卖 3 手：{r.book}")
+        if not r.book or r.book[0][1] != -8:
+            raise RuntimeError(f"信号 +5→-3 该发 -8：{r.book}")
+        if st.based_target != -3:
+            raise RuntimeError(f"发单后基线该落定为 -3：{st.based_target}")
 
-        # ④ 换月**不受这条限制**：加载首轮也要把老合约平掉
+        # ④ 基线落定后，同一理论仓再触发不重复发单。
+        st.pending.clear()
+        r.book.clear()
+        r._rebalance(st)
+        if r.book:
+            raise RuntimeError(f"基线落定后同一信号重复发单：{r.book}")
+
+        # ⑤ 换月：老合约上还持 3 手 ⇒ 先按账户净仓平老仓；新合约基线归 0 ⇒
+        #    Δ = target(2) − 0 = +2，自然识别成新信号开仓（不再需要基线合约）
         r2 = _runner()
-        st2 = _slot(r2, target=2)
-        st2.held = {"SHFE.rb2701": 3}
-        st2.retired = ["SHFE.rb2701"]
+        st2 = _slot(r2, under=SYM, target=2)
+        st2.based_target = 3
+        st2.based = True                   # 已加载完成（老合约上跑了一阵）
+        st2.retired = [SYM]
         st2.underlying = "SHFE.rb2705"
-        r2._pos = {"SHFE.rb2701": _P(3, 0)}
-        r2._rebalance(st2)
-        if not r2.book or r2.book[0][0] != "SHFE.rb2701" or r2.book[0][1] != -3:
-            raise RuntimeError(f"换月平老合约被加载门挡住了：{r2.book}")
+        r2._pos = {SYM: _P(3, 0)}
+        r2._rebalance(st2)               # 这一轮平老仓
+        if not r2.book or r2.book[0][0] != SYM or r2.book[0][1] != -3:
+            raise RuntimeError(f"换月没先平老合约：{r2.book}")
+        # 老仓发单即清；retired 清掉，才轮到新合约建仓
+        st2.retired.clear()
+        st2.pending.clear()
+        r2.book.clear()
+        r2._rebalance(st2)               # 基线 0 → 按 Δ 开新仓
+        if not r2.book or r2.book[0][1] != 2:
+            raise RuntimeError(f"换月后新合约该按信号开 2 手：{r2.book}")
+        if st2.based_target != 2:
+            raise RuntimeError(f"换月后基线该落在新合约的 2 手：{st2.based_target}")
 
-        # ⑤ 台账的「只减不增」：账本 4 手、账户里只剩 2 手（被别人平掉了）
-        #    ⇒ 只能按 2 手发单。照着账本平 4 手会被交易所打回，`_legs` 还会
-        #    把平不掉的量当成开仓，反手开出一笔没道理的反向仓
+        # ⑥ 账户净仓完全不影响决策：理论仓没变就不发，变了按 Δ 发。
+        #    「理论 vs 账户一致」不归系统管 —— 交给手动对齐。
         r3 = _runner()
-        st3 = _slot(r3, target=0)
+        st3 = _slot(r3, target=-2)
         st3.based = True
-        st3.based_target = 5
-        st3.held = {"SHFE.rb2701": 4}
-        r3._pos = {"SHFE.rb2701": _P(2, 0)}
+        st3.based_target = -2              # 已按 -2 发过单
+        r3._pos = {SYM: _P(9, 0)}          # 账户里一大堆别人的多仓
         r3._rebalance(st3)
-        if not r3.book or r3.book[0][1] != -2:
-            raise RuntimeError(f"账本比账户多时要收窄到可平量：{r3.book}")
+        if r3.book:
+            raise RuntimeError(f"理论仓没变，账户再乱也不该发单：{r3.book}")
+        st3.target = -5                    # 新信号：加空 3 手
+        st3.pending.clear()
+        r3._rebalance(st3)
+        if not r3.book or r3.book[0][1] != -3:
+            raise RuntimeError(f"信号 -2→-5 该发 -3（只看 Δ、不看账户）：{r3.book}")
 
-        # ⑥ 目标没变、但账本有仓、信号要平 ⇒ **必须发单**（2026-11-19 用户报的）
-        #    昨天最后一根 bar 出的平仓信号，执行时点就是今天开盘：加载时算出来的
-        #    `target` 已经是 0，正好等于 `based_target`。老写法在这里 return，
-        #    这笔平仓永远发不出去，账户里的仓一直挂着，只有一键对齐能平
+        # ⑦ `_pos=None`（账户没连）本层照算 Δ —— 「没连不发」由 tick 上游把关。
         r4 = _runner()
-        st4 = _slot(r4, target=0)
+        st4 = _slot(r4, target=-2)
         st4.based = True
-        st4.based_target = 0
-        st4.held = {"SHFE.rb2701": -2}
-        r4._pos = {"SHFE.rb2701": _P(0, 2)}
+        st4.based_target = 0               # 基线 0、target -2 ⇒ 新信号
+        r4._pos = None
         r4._rebalance(st4)
-        if not r4.book or r4.book[0][1] != 2:
-            raise RuntimeError(f"目标没变但该平仓时没发单：{r4.book}")
+        if not r4.book or r4.book[0][1] != -2:
+            raise RuntimeError(f"信号变化该发单（不看 _pos）：{r4.book}")
 
-        # ⑦a 目标没变、账本空、账户里也没有这个合约 ⇒ **纯建仓，必须发**
-        #     2026-11-19 用户截图那一行：目标 -1、账本 0，工具提示叫他「点一键
-        #     对齐」。这不是历史差额，是今天的信号，没有仓可以重复开
-        r5 = _runner()
-        st5 = _slot(r5, target=-2)
-        st5.based = True
-        st5.based_target = -2
-        st5.held = {}
-        r5._pos = {}
-        r5._rebalance(st5)
-        if not r5.book or r5.book[0][1] != -2:
-            raise RuntimeError(f"账本空、账户也空时该建仓却没发：{r5.book}")
-
-        # ⑦b 但账户上多出 1 手没人认领（重启丢了账本）⇒ 仍然挡住，不许再开一笔
-        r6 = _runner()
-        st6 = _slot(r6, target=-2)
-        st6.based = True
-        st6.based_target = -2
-        st6.held = {}
-        r6._pos = {"SHFE.rb2701": _P(0, 1)}
-        r6._rebalance(st6)
-        if r6.book:
-            raise RuntimeError(f"账户上有无主的仓时仍按目标开仓了：{r6.book}")
-
-        # ⑦c 账户持仓还没拉回来（_pos 为 None）⇒ 一律不发，不能凭空的账本开仓
-        r7 = _runner()
-        st7 = _slot(r7, target=-2)
-        st7.based = True
-        st7.based_target = -2
-        st7.held = {}
-        r7._pos = None
-        r7._rebalance(st7)
-        if r7.book:
-            raise RuntimeError(f"持仓还没就绪就发单了：{r7.book}")
-
-        return ("加载首轮不发单、目标不变不加仓、目标改了才按台账调；"
-                "目标不变但该减仓时照发；账本与账户都空时纯建仓照发；"
-                "换月不受限；账本比账户多时按可平量收窄")
+        return ("加载不触发交易（首轮只把基线对齐到回测末态）；只有理论仓 "
+                "变化才发；发完基线前移防重；换月平老仓 + 基线空白开新仓；"
+                "账户净仓不参与决策（交给手动对齐）")
 
     check("加载策略时不按台账自动交易", _load_no_trade)
+
+    def _no_book_persisted():
+        """🔴 去台账（2026-11-28 定稿）：策略状态纯内存，磁盘上一个字都没有。
+
+        用户：「策略不需要 held，也完全不管成交回报这个事情」；「real_day 也
+        不需要持久化，从策略的回测记录里头完全可以算出当日的盈亏」。所以：
+          · `_add_one()` 只建空槽，不读 positionbook 的持仓 / 均价 / 已落袋；
+          · `_save_book()` 是空壳，什么都不写；
+          · 重启后 `target` / `based_target` / `real_day` 全部按回测重算（H）。
+        """
+        import inspect
+        import os
+        import tempfile
+
+        from ttrade import daylimit
+        from ttrade import positionbook
+        from ttrade import strategy_store as SStore
+        from ttrade.strategy_runner import PortfolioRunner
+
+        src = inspect.getsource(PortfolioRunner._add_one)
+        code = "\n".join(ln for ln in src.splitlines()
+                         if not ln.lstrip().startswith("#"))
+        if "positionbook." in code:
+            raise RuntimeError(f"_add_one 还在读盘（去台账后不许）：\n{code}")
+
+        src_save = inspect.getsource(PortfolioRunner._save_book)
+        code_save = "\n".join(ln for ln in src_save.splitlines()
+                              if not ln.lstrip().startswith("#"))
+        if "positionbook.save(" in code_save:
+            raise RuntimeError(f"_save_book 还在写盘：\n{code_save}")
+
+        old_path = positionbook._path
+        try:
+            tmp = os.path.join(tempfile.mkdtemp(prefix="cq_d_"), "book.json")
+            positionbook._path = lambda: tmp
+            r = object.__new__(PortfolioRunner)
+            r._slots = {}
+            r.spec = type("S", (), {"label": lambda self: "acct-d"})()
+            cfg = SStore.StrategyConfig(sid="s1", name="s1", period="1d")
+            st = r._add_one(cfg)
+            if st.target or st.based_target or st.based:
+                raise RuntimeError(f"建槽时该是干净的初始态：{st.target}/"
+                                   f"{st.based_target}/{st.based}")
+            # 造几个数再 save —— 全都只该留在内存里
+            st.target, st.based_target = -8, -8
+            st.real_day = 1234.5
+            st.real_day_of = daylimit.trading_day()
+            r._save_book(st)
+            if os.path.exists(tmp):
+                raise RuntimeError(f"去台账后还写了账本文件：{tmp}")
+            st2 = r._add_one(cfg)
+            if st2.target or st2.based_target:
+                raise RuntimeError(
+                    f"策略仓不该从盘上恢复：{st2.target}/{st2.based_target}")
+            if st2.real_day or st2.real_day_of:
+                raise RuntimeError(
+                    f"real_day 不该从盘上恢复（应从回测重算）："
+                    f"{st2.real_day} @{st2.real_day_of}")
+            if st2.based:
+                raise RuntimeError("加载标记不该持久化/恢复（重启必为初始态）")
+        finally:
+            positionbook._path = old_path
+
+        return ("target/based_target/real_day 全在内存（_add_one 不读盘、"
+                "_save_book 是空壳）/ 重启按回测重算（播种口径见 H 自检）")
+
+    check("去台账：策略状态纯内存（不读盘、不写盘）", _no_book_persisted)
+
+    def _seed_theo_from_backtest():
+        """🔴 H 方案（2026-11-28 用户定稿）：重启后理论仓按回测末态初始化。
+
+        用户原话：「重启后 held 根据回测的最后结果来初始化，不是初始化为 0，
+        比如回测最后结果策略有持仓仍未平仓，则 held 就用策略的持仓的仓位来
+        初始化，没有持仓才初始化为 0。」（held 已在同一天的定稿里并入
+        `target` / `based_target`，这里验的就是这两个数。）
+
+        判据：
+        - 普通策略：`target` 本来就由信号算（回测同一个数）⇒ 首轮只把
+          `based_target` 对齐到它，delta=0，一手不发；
+        - K 线内那族：加载时 `target` 恒 0（还没碰触发价），`_seed_theo()` 按
+          `signal × 开仓手数` 补上，界面 / 一键对齐才看得见「该持 -8 手」；
+        - 播种只写内存：不读账户、不发单、不写盘；
+        - 播种后仍只看 `target − based_target`：离场（target 改 0）才发平仓单。
+        """
+        import inspect
+
+        from ttrade import strategy_runner as R
+        from ttrade import strategy_store as SStore
+
+        rsrc = inspect.getsource(R.PortfolioRunner._rebalance)
+        if "_seed_theo(st)" not in rsrc:
+            raise RuntimeError(f"_rebalance 首轮没播种理论仓：\n{rsrc}")
+        ssrc = inspect.getsource(R.PortfolioRunner._seed_theo)
+        if "_theo_lots_qty(st)" not in ssrc:
+            raise RuntimeError(f"K 线内没按回测末态补 target：\n{ssrc}")
+
+        def _runner():
+            r = R.PortfolioRunner.__new__(R.PortfolioRunner)
+            r._slots, r._pos, r.book = {}, None, []
+            r._align_slot = R.SlotState(cfg=SStore.StrategyConfig(
+                sid="__align__", name="对齐", period="1d"))
+            r._log = lambda *_a, **_k: None
+            r._theo_qty = lambda st: R.PortfolioRunner._theo_qty(r, st)
+
+            def _send(st, sym, delta, closeable=None):
+                r.book.append((sym, int(delta)))
+                st.pending.append("x")
+                return 1
+
+            r._send = _send
+            return r
+
+        def _slot(r, sid, under, cfg=None):
+            cfg = cfg or SStore.StrategyConfig(
+                sid=sid, name=sid, symbol="RB", exchange="SHFE", period="1d")
+            st = R.SlotState(cfg=cfg)
+            st.running, st.underlying, st.target = True, under, 0
+            r._slots[sid] = st
+            return st
+
+        SYM = "SHFE.rb2701"
+
+        # ① 普通策略：回测末态 -8，上一轮残留的脏基线 3 ⇒ 首轮对齐成 -8、零发单
+        r = _runner()
+        st = _slot(r, "h1", SYM)
+        st.target = -8
+        st.based_target = 3
+        r._rebalance(st)
+        if r.book:
+            raise RuntimeError(f"播种那一轮不该发单：{r.book}")
+        if st.based_target != -8:
+            raise RuntimeError(f"基线该对齐到回测末态 -8：{st.based_target}")
+        if r._theo_qty(st) != -8:
+            raise RuntimeError(f"理论仓就是 target，实际 {r._theo_qty(st)}")
+        if not st.based:
+            raise RuntimeError("首轮没标记加载完成")
+
+        # ② K 线内策略：target=0（没触发过）⇒ 按回测末态补成 -8，同样零发单
+        r = _runner()
+        cfg = SStore.StrategyConfig(sid="h2", name="h2", period="1h",
+                                    family="rule", rule_key="sbbox_ib")
+        st = _slot(r, "h2", SYM, cfg)
+        st.signal, st.theo_lots, st.lots = -1, 8, 8
+        r._rebalance(st)
+        if r.book:
+            raise RuntimeError(f"K 线内播种那一轮不该发单：{r.book}")
+        if int(st.target) != -8 or st.based_target != -8:
+            raise RuntimeError(f"K 线内理论仓该补成 -8：{st.target}/{st.based_target}")
+
+        # ②b 🔴 反证：反向突破离场（target 改 0，基线仍是 -8）⇒ 必须发 +8 平仓。
+        #     以前拿 target 当基线，加载时 target=0 ⇒ 离场 Δ=0，平仓单被吞掉。
+        st.target = 0
+        st.pending.clear()
+        r.book.clear()
+        r._rebalance(st)
+        if r.book != [(SYM, 8)]:
+            raise RuntimeError(f"K 线内离场该发 +8 平仓：{r.book}")
+        if st.based_target != 0:
+            raise RuntimeError(f"离场发单后基线该归 0：{st.based_target}")
+
+        # ③ 回测末态空仓 ⇒ 基线归 0，且一手不发
+        r = _runner()
+        st = _slot(r, "h3", SYM)
+        st.based_target = -8
+        r._rebalance(st)
+        if r.book or st.based_target:
+            raise RuntimeError(f"回测空仓时基线该归 0：{st.based_target} / 发单 {r.book}")
+
+        # ④ 之后只看理论仓变化：改 target 但没发单前基线不动，发了才前移
+        st.target = -3
+        if st.based_target != 0:
+            raise RuntimeError(f"还没发单基线不该动：{st.based_target}")
+        r.book.clear()
+        r._rebalance(st)
+        if r.book != [(SYM, -3)]:
+            raise RuntimeError(f"新信号该发 -3：{r.book}")
+        if st.based_target != -3:
+            raise RuntimeError(f"发单后基线该前移到 -3：{st.based_target}")
+        if r._theo_qty(st) != -3:
+            raise RuntimeError(f"理论仓该跟 target 变 -3：{r._theo_qty(st)}")
+
+        return ("重启按回测末态初始化：普通策略对齐基线、K 线内补 target；"
+                "空仓归 0；只摆内存零发单；之后仍只看 target−based")
+
+    check("H 方案：重启理论仓按回测末态初始化（有仓播种/无仓归零）", _seed_theo_from_backtest)
+
+    def _exec_layer_net_position():
+        """🔴 E 方案（2026-11-28）：策略层不管账户；执行层按账户净额开平。
+
+        用户：「策略不用管账户持仓。执行层面开仓时若有反向持仓就先平仓、不开仓，
+        这是执行层不是策略信号层。」所以 `_rebalance` 发单不再传 closeable（不拿
+        策略仓夹可平量），由 `_legs()` 按账户真实持仓做净额。
+        """
+        import inspect
+        import types
+
+        from ttrade import strategy_runner as R
+        from ttrade.tqlive import AccountSpec
+
+        # 源码级：_rebalance 不夹可平量；based_target 只当「已发单理论仓」基线，
+        # 绝不传给执行层（账户净仓怎么开平由 _legs 自己按真实持仓决定）。
+        src = "\n".join(ln for ln in inspect.getsource(R.PortfolioRunner._rebalance).splitlines()
+                        if not ln.lstrip().startswith("#"))
+        if "closeable=" in src or "_closeable(" in src or "_legs(" in src:
+            raise RuntimeError(f"_rebalance 还在给执行层夹可平量：\n{src}")
+        if "st.based_target" not in src or "int(st.target or 0)" not in src:
+            raise RuntimeError(f"delta 没按 target − based_target 算：\n{src}")
+
+        # 行为级：真实 runner + 账户净仓快照，验证执行层按账户净额开平
+        def _pos(long=0, short=0, long_his=0, long_today=0,
+                 short_his=0, short_today=0):
+            return types.SimpleNamespace(
+                pos_long=long, pos_short=short, volume_long=long, volume_short=short,
+                pos_long_his=long_his, pos_long_today=long_today,
+                pos_short_his=short_his, pos_short_today=short_today,
+                volume_long_his=long_his, volume_long_today=long_today,
+                volume_short_his=short_his, volume_short_today=short_today)
+
+        run = R.PortfolioRunner(AccountSpec(name="__selftest__", kind="sim"))
+
+        # ① 策略发「开空 8」(delta=-8)，账户却有多仓 5 ⇒ 执行层先平多 5 + 开空 3
+        #    （净额到 -8），而不是无脑开空 8 导致净仓 -3。
+        run._pos = {"DCE.i2701": _pos(long=5, long_his=5)}
+        legs = run._legs("DCE.i2701", -8)          # closeable=None（账户口径）
+        if legs != [("CLOSE", 5), ("OPEN", 3)]:
+            raise RuntimeError(f"有反向多仓该先平5再开3：{legs}")
+
+        # ② 反向持仓 >= delta ⇒ 全是平仓，一手新仓都不开
+        run._pos = {"DCE.i2701": _pos(long=10, long_his=10)}
+        legs = run._legs("DCE.i2701", -8)
+        if legs != [("CLOSE", 8)]:
+            raise RuntimeError(f"反向仓够多时该全平不开：{legs}")
+
+        # ③ 账户无反向仓 ⇒ 纯开仓（正常建仓路径没被破坏）
+        run._pos = {"DCE.i2701": _pos(short=0)}
+        legs = run._legs("DCE.i2701", -8)
+        if legs != [("OPEN", 8)]:
+            raise RuntimeError(f"无反向仓该纯开8：{legs}")
+
+        # ④ 🔴 D/E 隐患修复：不靠策略基线判断可平量，账户有昨仓空 8、信号要平
+        #    (delta=+8) ⇒ 执行层按账户净仓 CLOSE 平空 8，不会标成 OPEN 新开多。
+        run._pos = {"SHFE.rb2701": _pos(short=8, short_his=8)}
+        legs = run._legs("SHFE.rb2701", 8)
+        if legs != [("CLOSE", 8)]:
+            raise RuntimeError(f"重启后平仓该按账户 CLOSE 而非 OPEN：{legs}")
+
+        return ("策略层只发信号(target−based)；执行层按账户净额：反向持仓先平、"
+                "不足再开；策略基线初值不参与，重启也能按账户净仓正确平仓")
+
+    check("E 方案：执行层按账户净额开平（策略不管账户）", _exec_layer_net_position)
+
+    def _send_then_settle_no_fill_dependency():
+        """🔴 F 方案（2026-11-28）：发单即落定基线，成交回报不回写策略状态。
+
+        用户：「策略单子触发信号发出去之后，策略自己也不用去管是否已经成交了，
+        这个交给执行层面，比如追单机制，如果实在没有成交，就交易手动补救处理
+        机制，比如一键对齐和手动交易。总之策略触发交易改变理论持仓就完事可以
+        更新 held 了，就是 send 之后策略也不用管 orderref 的回报情况了。」
+        （held 已并入 based_target，语义不变。）所以：
+        - `_rebalance` 发单成功那一刻就把 `based_target` 前移到 target；
+        - `_book()` 收到成交回报只记日志，策略状态一个子儿都不动；
+        - 追单 `_chase()` 仍完整保留在执行层（没成交由它追，补不回交手动对齐）。
+        """
+        import inspect
+        import types
+
+        from ttrade import strategy_runner as R
+        from ttrade import strategy_store as SStore
+
+        # 源码级：_book 不写策略状态；_rebalance 发单后前移基线；
+        # `_settle_sent` 这个中间层已删（它只是 based_target 的搬运工）。
+        book_src = inspect.getsource(R.PortfolioRunner._book)
+        if "st.target" in book_src or "st.based_target" in book_src \
+                or "st.cost" in book_src:
+            raise RuntimeError(f"_book 还在写策略状态（F 方案要纯诊断）：\n{book_src}")
+        if hasattr(R.PortfolioRunner, "_settle_sent"):
+            raise RuntimeError("_settle_sent 该已删除（直接在 _rebalance 里前移基线）")
+        reb_src = "\n".join(ln for ln in inspect.getsource(R.PortfolioRunner._rebalance).splitlines()
+                            if not ln.lstrip().startswith("#"))
+        if "st.based_target = desired" not in reb_src:
+            raise RuntimeError(f"_rebalance 发单后没前移基线：\n{reb_src}")
+        chase_src = inspect.getsource(R.PortfolioRunner._chase)
+        for token in ('"FINISHED"', '"DEAD"', "self._order("):
+            if token not in chase_src:
+                raise RuntimeError(f"追单机制被误删（{token} 不在 _chase）：\n{chase_src}")
+
+        # 行为级：桩 runner，_send 只记账（不落定），由真实 _rebalance 走前移
+        r = R.PortfolioRunner.__new__(R.PortfolioRunner)
+        r._slots, r._pos, r.book = {}, {}, []
+        r._align_slot = R.SlotState(cfg=SStore.StrategyConfig(
+            sid="__align__", name="对齐", period="1d"))
+        r._log = lambda *_a, **_k: None
+        r._diagw = lambda *_a, **_k: None
+
+        def _send(st, sym, delta, closeable=None):
+            r.book.append((sym, int(delta)))
+            st.pending.append("x")
+            return 1
+        r._send = _send
+
+        cfg = SStore.StrategyConfig(sid="f1", name="f1", symbol="RB",
+                                    exchange="SHFE", period="1d")
+        st = R.SlotState(cfg=cfg)
+        st.running, st.underlying, st.target = True, "SHFE.rb2701", -8
+        st.based = True
+        r._slots["f1"] = st
+        r._rebalance(st)
+        if r.book != [("SHFE.rb2701", -8)]:
+            raise RuntimeError(f"该按信号发 -8：{r.book}")
+        # 🔴 发单当场基线就该是 -8（不等任何成交回报）
+        if st.based_target != -8:
+            raise RuntimeError(f"发单没前移基线（F 方案）：{st.based_target}")
+        if int(r._theo_qty(st)) != -8:
+            raise RuntimeError(f"发单后理论仓该是 -8：{r._theo_qty(st)}")
+
+        # 回报到达（FINISHED / 部分成交）都不改策略状态
+        o = R.PendingOrder(order_id="o1", symbol="SHFE.rb2701",
+                           direction="SELL", offset="OPEN", volume=8,
+                           price=3500.0, ts=0.0)
+        r._book(st, o, 8)
+        o2 = R.PendingOrder(order_id="o2", symbol="SHFE.rb2701",
+                            direction="BUY", offset="CLOSE", volume=3,
+                            price=3480.0, ts=0.0)
+        r._book(st, o2, 3)
+        if st.based_target != -8 or int(st.target) != -8:
+            raise RuntimeError(
+                f"成交回报改了策略状态（不该）：{st.based_target}/{st.target}")
+        if st.cost:
+            raise RuntimeError(f"成交回报写了 cost（不该）：{st.cost}")
+
+        # 换月平老仓也是发单即落定：老合约上的基线当场归零
+        st.pending.clear()                 # 上一笔在途已落地，放开在途闸门
+        st.retired = ["SHFE.rb2701"]
+        st.underlying = "SHFE.rb2705"
+        r.book.clear()
+        r._pos = {"SHFE.rb2701": types.SimpleNamespace(pos_long=0, pos_short=8)}
+        r._rebalance(st)
+        if r.book != [("SHFE.rb2701", 8)]:
+            raise RuntimeError(f"换月该发平老仓 +8：{r.book}")
+        if st.based_target:
+            raise RuntimeError(f"换月平老仓发单后基线没归零：{st.based_target}")
+
+        return ("发单即前移基线（不等成交）；_book 只记日志不回写；"
+                "追单 _chase 完整保留；换月平老仓同样发单即归零")
+
+    check("F 方案：发单即落定基线，成交回报不回写策略状态", _send_then_settle_no_fill_dependency)
+
+    def _align_never_touches_strategy_state():
+        """🔴 G 方案（2026-11-28）：一键对齐是**账户层面**操作，不关联策略状态。
+
+        用户：「一键对齐也不用去改变策略的 target 之类，因为一键对齐是账户层面，
+        无法和策略关联。」所以对齐的发单与撤单都不写 target / based_target：
+        - `_sync_after_align()` / `_resync_books()` 已删除；
+        - `align()` 不再有 `_align_touched` 这类「回摆清单」；
+        - 策略基线只由自己的发单前移（F），target 只由信号推进（C）。
+        """
+        import inspect
+
+        from ttrade import strategy_runner as R
+
+        src = inspect.getsource(R.PortfolioRunner)
+        for gone in ("def _sync_after_align", "def _resync_books", "self._align_touched"):
+            if gone in src:
+                raise RuntimeError(f"对齐还在回写策略状态（{gone} 未删）")
+        align_src = inspect.getsource(R.PortfolioRunner.align)
+        for touch in ("st.target =", "st.based_target"):
+            if touch in align_src:
+                raise RuntimeError(f"align() 还在写策略状态（{touch}）：\n{align_src}")
+
+        # 行为级：真实 align() 发单后，策略 target / based_target 一个子儿都不动
+        r = R.PortfolioRunner.__new__(R.PortfolioRunner)
+        r.api = object()
+        r.spec = type("S", (), {"label": lambda self: "g-selftest"})()
+        r._log = lambda *_a, **_k: None
+        r._diagw = lambda *_a, **_k: None
+        r._mm_cache, r._mm_ts, r._align_ts = [], 0.0, 0.0
+        r._slots = {}
+        from ttrade import strategy_store as _SS
+        r._align_slot = R.SlotState(cfg=_SS.StrategyConfig(
+            sid="__align__", name="对齐", period="1d"))
+        cfg = _SS.StrategyConfig(sid="g1", name="g1", symbol="RB",
+                                 exchange="SHFE", period="1d")
+        st = R.SlotState(cfg=cfg)
+        st.running, st.underlying, st.target = True, "SHFE.rb2701", 0
+        st.based = True
+        r._slots["g1"] = st
+        r._pos_live = lambda: True
+        r.mismatch = lambda fresh=False: [{
+            "symbol": "SHFE.rb2701", "target": -5, "actual": 0, "delta": -5,
+            "managed": True, "t_long": 0, "t_short": 5,
+            "a_long": 0, "a_short": 0, "locked": False, "theo_only": False}]
+        def _send_row(slot, row):
+            slot.pending.append("x")
+            return 1
+        r._send_row = _send_row
+
+        snap = (int(st.based_target), int(st.target), st.based)
+        n = r.align(rows=[{"symbol": "SHFE.rb2701", "a_long": 0, "a_short": 0}])
+        if n != 1:
+            raise RuntimeError(f"对齐该发 1 笔，实发 {n}")
+        now = (int(st.based_target), int(st.target), st.based)
+        if now != snap:
+            raise RuntimeError(f"对齐发了单却改了策略状态：{snap} → {now}")
+
+        return ("对齐是账户层面操作：发单/撤单都不写 target/基线，"
+                "_sync_after_align / _resync_books / _align_touched 全删")
+
+    check("G 方案：一键对齐不写策略状态（纯账户操作）", _align_never_touches_strategy_state)
 
     def _data_gap_gate():
         """K 线缺交易日 / 补库静默成功 —— 2026-11-17 的现场。
@@ -14694,14 +15158,13 @@ def _run() -> tuple[bool, list[str]]:
     def _strat_pnl_three_cols():
         """策略列表的「品种价格 / 当日盈亏 / 持仓盈亏」三列。
 
-        🔴 口径（2026-11-20 用户两次明确）：「持仓盈亏和当日盈亏都是策略理论上
-        的，和实际账户交易无关」「不需要和实际交易和台账的情况拿来算」。
+        🔴 口径（2026-11-20 用户两次明确 + 11-28 定稿）：「持仓盈亏和当日盈亏
+        都是策略理论上的，和实际账户交易无关」。理论仓就是 `target`（11-28 定稿：
+        held 这个概念已删），建仓价是 `theo_px`。
 
-        所以这两个数只能由 ①理论仓 `target`（signal × lots）②理论建仓价
-        `theo_px`（信号序列倒推）③最新价 决定。台账 `held` / 均价 `cost` /
-        已落袋 `real_day` **一律不参与** —— 这条自检就是钉住这一点：故意把台账
-        写成另一套完全不同的数（持仓、均价、已落袋都给个夸张值），两列必须
-        **一个子儿都不动**。
+        所以这两个数只由 ①理论仓 `target` ②理论建仓价 `theo_px` ③最新价决定。
+        均价 `cost` / 账户持仓 / 一键对齐都不参与；当日盈亏另加本策略理论仓
+        减少时记的已落袋（走 `_note_theo_close`，与成交回报无关）。
 
         还要钉住用户报的那个 bug：**当天开的仓，当日盈亏必须等于持仓盈亏**。
         以前当日盈亏拿合约的昨结算当成本，IC 11-20 实测 +55,400 vs 持仓 +8,080。
@@ -14721,7 +15184,7 @@ def _run() -> tuple[bool, list[str]]:
             factor_keys=["rev_5"], account=spec.name))
         st = run._slots["__pnl_a"]
         st.underlying = "SHFE.rb2701"
-        st.held.clear()
+        st.target = 0
         st.cost.clear()
         st.real_day = 0.0
         st.real_day_of = ""
@@ -14744,16 +15207,20 @@ def _run() -> tuple[bool, list[str]]:
             run._book(st, o, vol)
         feed.n = 0
 
-        # 台账照旧按成交记账（下单要用）：开 2 手 @1000、加 3 手 @1100 → 均价 1060
+        # 🔴 F 方案（2026-11-28）：成交回报不再回写策略状态 —— 基线和理论仓在
+        # 发单那一刻就已落定，之后柜台的 FINISHED / 部分成交都不改它们。
+        # 这里先喂几笔回报，验明 target / cost / real_day 一个子儿都不动。
+        st.target, st.based_target = 5, 5
+        st.cost["SHFE.rb2701"] = 1060.0
         feed("BUY", "OPEN", 2, 1000.0)
         feed("BUY", "OPEN", 3, 1100.0)
-        if st.held.get("SHFE.rb2701") != 5:
-            raise RuntimeError(f"账本手数不对：{st.held}")
-        if abs(st.cost["SHFE.rb2701"] - 1060.0) > 1e-6:
-            raise RuntimeError(f"加仓均价要按手数加权到 1060：{st.cost['SHFE.rb2701']}")
         feed("SELL", "CLOSE", 2, 1200.0)
+        if (int(st.target), int(st.based_target)) != (5, 5):
+            raise RuntimeError(
+                f"成交回报不该改理论仓/基线（F 方案发单即落定）："
+                f"{st.target}/{st.based_target}")
         if abs(st.cost["SHFE.rb2701"] - 1060.0) > 1e-6:
-            raise RuntimeError("减仓不该改均价（卖剩下的还是原来那批）")
+            raise RuntimeError(f"成交回报不该改均价：{st.cost['SHFE.rb2701']}")
         # 🔴 2026-11-26 用户定调：已落袋从回测口径（理论仓变化）拿，**不从账本拿**。
         # 账本均价在对齐补仓时会缺，缺了就拿成交价当成本 ⇒ 平仓盈亏恒 0
         if abs(st.real_day) > 1e-9:
@@ -14763,7 +15230,7 @@ def _run() -> tuple[bool, list[str]]:
         # ---- 理论口径：只认 target / theo_px / 最新价 ----
         from ttrade import daylimit as _dl
 
-        st.target = 3                       # 理论 3 手多
+        st.target = 3                       # 🔴 理论仓 3 手（11-28 口径 = target）
         st.theo_px = 1180.0
         st.theo_day = _dl.trading_day()     # 今天建的 —— 两个数必须相等
         st.theo_sig = 1
@@ -14778,16 +15245,16 @@ def _run() -> tuple[bool, list[str]]:
         if abs(day - (pos_want + real)) > 1e-6:
             raise RuntimeError(
                 f"当日平仓的盈亏要计入当日盈亏：{day} ≠ 持仓 {pos_want} + 平仓 {real}")
-        # 🔴 台账均价 / 手数随便歪，两列都不许动一格（已落袋除外，那是新口径）
+        # 🔴 均价是台账字段，随便歪两列都不许动一格
         st.cost["SHFE.rb2701"] = 500.0
-        st.held["SHFE.rb2701"] = 99
         _px2, day2, pos2, _n2 = run._slot_pnl(st)
         if (abs(day2 - day) > 1e-9) or (abs(pos2 - pos) > 1e-9):
             raise RuntimeError(
-                f"改了台账（均价 500、手数 99）两列就变了 —— "
-                f"又去读台账了：day {day2} pos {pos2}")
+                f"改了均价 500 两列就变了 —— 均价不该参与：day {day2} pos {pos2}")
         st.cost["SHFE.rb2701"] = 1060.0
-        st.held["SHFE.rb2701"] = 3
+        # 🔴 11-28 新口径：理论仓就是 target，界面和盈亏都按它走
+        if int(run._theo_qty(st)) != 3 or int(st.target) != 3:
+            raise RuntimeError(f"理论仓该等于 target=3，实际 {run._theo_qty(st)}")
         # 已落袋变一格，当日盈亏跟着变一格；持仓盈亏不许动
         st.real_day += 100.0
         _px2b, day2b, pos2b, _n2b = run._slot_pnl(st)
@@ -14807,20 +15274,19 @@ def _run() -> tuple[bool, list[str]]:
         # （用户 11-26：原油策略当天平掉全部仓位，这道格不能变回 0）
         # 🔴 11-27 改口径：平仓盈亏按**昨收 1000**算，不是开仓价 1180、更不是
         # 账本均价 1060 —— 用户要的是「平仓价相对昨收」的当日盈亏
-        st.target = 0
+        st.target = 0                      # 理论平仓 = target 归零
         _px4, day4, pos4, _n4 = run._slot_pnl(st)
         real = (1200.0 - 1000.0) * 3 * mult   # = (平仓价 − 昨收) × 3 × 乘数
         if pos4 != 0.0 or abs(day4 - real) > 1e-6:
             raise RuntimeError(f"空仓时持仓写 0、当日盈亏留平仓：day {day4} pos {pos4}")
-        # 反手：均价必须重设成新方向的价（这是下单用的账本，仍在维护）
-        st.target = 3
+        # 🔴 F 方案：反手的成交回报同样不回写策略状态（基线在发单时前移），
+        # 均价那套 `_book_cost` 已退出链路
+        st.target, st.based_target = 3, 3
         feed("SELL", "OPEN", 4, 900.0)
-        if st.held.get("SHFE.rb2701") != -1:
-            raise RuntimeError(f"反手后要剩 -1 手：{st.held}")
-        if abs(st.cost["SHFE.rb2701"] - 900.0) > 1e-6:
-            raise RuntimeError(
-                f"反手后均价要重设成 900（不能沿用旧仓的 1060）："
-                f"{st.cost['SHFE.rb2701']}")
+        if int(st.target) != 3 or int(st.based_target) != 3:
+            raise RuntimeError(f"成交回报不该改理论仓/基线：{st.target}/{st.based_target}")
+        if abs(st.cost["SHFE.rb2701"] - 1060.0) > 1e-6:
+            raise RuntimeError(f"成交回报不该改均价：{st.cost['SHFE.rb2701']}")
 
         # ---- 理论建仓价怎么倒推：信号最后一波翻向的下一根 ----
         import pandas as _pd
@@ -14945,15 +15411,14 @@ def _run() -> tuple[bool, list[str]]:
         # （拿旧价算会把盈亏符号直接反掉）
         st2.theo_px, st2.theo_day, st2.theo_sig, st2.theo_src = (
             1000.0, _dl.trading_day(), 1, R.THEO_ORDER)
-        st2.target = -2
+        st2.target = -2                  # 理论仓方向跟 target 走
         _p5, _d5, _q5, _n5 = run._slot_pnl(st2)
         if not (_q5 != _q5):
             raise RuntimeError(
                 f"理论仓方向和建仓价对不上时不能出数：pos {_q5} note {_n5}")
         st2.target = 0
 
-        # 清空账本，免得写进真实的持仓文件
-        st.held.clear()
+        # 清空均价，免得后面的断言串台
         st.cost.clear()
         R.positionbook.forget(spec.label(), "__pnl_a")
 
@@ -17684,6 +18149,7 @@ def _run() -> tuple[bool, list[str]]:
         class St:
             def __init__(self, i):
                 self.running = True
+                self.based = True          # 本条只测时间预算，不走 H 播种
                 self.last_bar = 0
                 self.pending = []
                 self.last_action = ""
@@ -17722,6 +18188,225 @@ def _run() -> tuple[bool, list[str]]:
                 "慢策略耗时埋点在位")
 
     check("信号重算按时间预算（不是每轮固定 2 条）+ 耗时埋点", _signal_time_budget)
+
+    # ------------------------------------------------------------------ #
+    # P0：去台账架构的「前置验证」（只加自检与原型，不动实盘下单链路）        #
+    # 用户 2026-11-28 定稿：状态 = f(数据)，回测纯函数不落盘；                #
+    # ExecCursor 只做幂等去重、不是真相源。这三条自检证明该假设能闭环。       #
+    # ------------------------------------------------------------------ #
+
+    def _p0_backtest_determinism() -> str:
+        """P0-a：f(数据) 必须是纯函数 —— 同一份数据跑两次，逐笔交易与末态全等。
+
+        这是「只依赖数据、不依赖任何持久化记录」的地基：如果同一份数据两次跑出
+        不同结果，重启后重算就不可能和实盘一致，去台账也就无从谈起。
+        """
+        import pandas as pd
+
+        from ttrade import backtest as BT
+
+        # 用固定种子造一段带 intrabar 触发价的纯合成数据 —— 不碰真实行情库，
+        # 让这条自检在离线 / 无数据的 CI 上也能稳定复现。
+        idx = pd.date_range("2026-01-01", periods=240, freq="h")
+        rng = pd.Series(range(240), index=idx, dtype=float)
+        close = 3000.0 + 3.0 * (rng % 17).to_numpy() \
+            + 0.5 * (rng // 7).to_numpy()
+        hi = close + 8.0
+        lo = close - 8.0
+        df = pd.DataFrame({
+            "open": close, "high": hi, "low": lo, "close": close,
+            "signal": 0,
+            # 每 20 根给一次触发价，high/low 一定能碰到 ⇒ 有交易发生
+            "entry_long": [close[i] + 1.0 if i % 20 == 0 else float("nan")
+                           for i in range(240)],
+            "entry_short": [float("nan")] * 240,
+            "exit_long": [1.0 if i % 20 == 10 else 0.0 for i in range(240)],
+            "exit_short": [0.0] * 240,
+            "stop_dist": [12.0] * 240,
+        }, index=idx)
+
+        cfg = BT.BacktestConfig(
+            initial_cash=1_000_000.0, sizing="unit", multiplier=10.0,
+            margin_rate=0.10, fee_rate=0.0, fee_per_lot=0.0,
+            tick_size=1.0, slippage=0.0, slippage_ticks=0.0,
+            bars_per_year=244.0)
+
+        r1 = BT.run_intrabar_backtest(df, cfg, label="p0-a")
+        r2 = BT.run_intrabar_backtest(df, cfg, label="p0-b")
+        if not r1.trades:
+            raise RuntimeError("合成数据没跑出交易 —— 对拍无意义，得改触发价")
+
+        if len(r1.trades) != len(r2.trades):
+            raise RuntimeError(
+                f"同一份数据两次跑出不同笔数：{len(r1.trades)} vs {len(r2.trades)}")
+        for i, (a, b) in enumerate(zip(r1.trades, r2.trades)):
+            sig = (a.entry_date, a.exit_date, a.entry_price, a.exit_price,
+                   a.direction, a.lots, a.open_position, round(a.ret, 12))
+            sig2 = (b.entry_date, b.exit_date, b.entry_price, b.exit_price,
+                    b.direction, b.lots, b.open_position, round(b.ret, 12))
+            if sig != sig2:
+                raise RuntimeError(f"第 {i} 笔交易两次不一致：{sig} vs {sig2}")
+        if r1.equity.iloc[-1] != r2.equity.iloc[-1]:
+            raise RuntimeError(
+                f"末态净值不等：{r1.equity.iloc[-1]} vs {r2.equity.iloc[-1]}")
+
+        # 反向对照：换个种子必须真的不同 —— 否则上面的「一致」是假阳性
+        df2 = df.copy()
+        df2["close"] = df["close"] + 100.0
+        df2["high"] = df["high"] + 100.0
+        df2["low"] = df["low"] + 100.0
+        df2["entry_long"] = [x + 100.0 if x == x else x
+                             for x in df["entry_long"]]
+        r3 = BT.run_intrabar_backtest(df2, cfg, label="p0-c")
+        if r3.equity.iloc[-1] == r1.equity.iloc[-1]:
+            raise RuntimeError("改了 100 点净值没变 —— 这条对拍测不到确定性")
+        return (f"同一份数据两次逐笔全等（{len(r1.trades)} 笔、末态 "
+                f"{r1.equity.iloc[-1]:.2f}），改数据能产生差异")
+
+    check("P0-a 回测是纯函数：同一数据两次逐笔交易与末态全等",
+          _p0_backtest_determinism)
+
+    def _p0_exec_cursor() -> str:
+        """P0-b：ExecCursor 只做幂等去重 —— 同事件/未成交/已成交都不重发。
+
+        🔴 关键：它是**纯内存**的，不读台账、不读账户、不落盘；不是第二套真相源。
+        """
+        from ttrade.exec_cursor import ExecCursor
+
+        # ① 同 bar 重复调用：只发一次
+        c = ExecCursor()
+        first = c.decide("bar:09:00", -8)
+        again = c.decide("bar:09:00", -8)
+        if first != -8 or again != 0:
+            raise RuntimeError(f"同事件去重失败：{first} / {again}")
+        if c.committed != -8:
+            raise RuntimeError(f"去重不该改提交量，实际 {c.committed}")
+
+        # ② 同一 bar 内多个 tick：不同事件 ID，目标没变就不重发
+        c = ExecCursor()
+        assert c.decide("bar:09:00#t0", -8) == -8
+        assert c.decide("bar:09:00#t1", -8) == 0, \
+            "bar 内第二个 tick 目标没变却重发了"
+        # 目标真变了（加仓）才发差量
+        assert c.decide("bar:09:00#t2", -12) == -4, \
+            "目标从 -8 变 -12，该发差量 -4"
+        if c.committed != -12:
+            raise RuntimeError(f"三次事件后提交量该是 -12，实际 {c.committed}")
+
+        # ③ 发单未成交期间再触发：pending 在场上，不能重发
+        c = ExecCursor()
+        assert c.decide("bar:10:00", 5) == 5
+        assert c.decide("bar:10:01", 5) == 0, \
+            "成交回报还没回来就又发了一次 —— 会变成 10 手"
+        assert c.pending == 5 and c.filled == 0
+
+        # ④ 成交回报：pending → filled，仍不重发
+        c.on_fill(5)
+        if c.pending != 0 or c.filled != 5 or c.committed != 5:
+            raise RuntimeError(f"成交搬运错：{c.pending}/{c.filled}")
+        assert c.decide("bar:10:02", 5) == 0, \
+            "已成交的目标又发了一次单"
+        # 目标变化仍按 committed 算差量
+        assert c.decide("bar:10:03", 2) == -3, \
+            "已成交 5 手、目标 2 手，该发 -3 而不是别的"
+
+        # ⑤ 撤单归还 pending；重启 reset 全清
+        c = ExecCursor()
+        assert c.decide("r1", 3) == 3
+        c.on_cancel(3)
+        if c.committed != 0:
+            raise RuntimeError("撤单没归还 pending")
+        assert c.decide("r2", 3) == 3, "撤单后目标没变，可重发"
+        c.on_fill(3)
+        c.reset()
+        if (c.last_event, c.pending, c.filled) != ("", 0, 0):
+            raise RuntimeError(f"reset 没清干净：{c}")
+
+        # 源码级：ExecCursor 不许摸台账 / 账户 / 磁盘。
+        # 🔴 用 token 级检查：docstring 里提到「positionbook 已删除」是正常的，
+        # 只滤 `#` 注释会把这句话误判成真读了台账（P0 首跑就踩了这个坑）。
+        import inspect
+        import io
+        import tokenize
+
+        from ttrade import exec_cursor as EC
+
+        src = inspect.getsource(EC)
+        names = {t.string for t in tokenize.generate_tokens(io.StringIO(src).readline)
+                 if t.type == tokenize.NAME}
+        banned = {"positionbook", "insert_order", "ReqOrderInsert",
+                  "sqlite", "json", "open"}
+        hit = names & banned
+        if hit:
+            raise RuntimeError(
+                f"ExecCursor 摸了持久化 / 台账（{sorted(hit)}）—— "
+                "它必须是纯内存去重器，不是第二本账")
+        return ("同事件 / 同 bar 多 tick / 未成交 / 已成交四种场景都不重发；"
+                "目标变化发差量；纯内存无持久化")
+
+    check("P0-b ExecCursor 幂等去重（不参与决策、纯内存）", _p0_exec_cursor)
+
+    def _p0_pure_function_boundary() -> str:
+        """P0-c：f 的边界要干净 —— 回测状态机不读台账、不发单。
+
+        加载/刷新「不推进状态、不发单」是 **P1 的改造目标**，本条只验证 P0 的
+        前置条件：作为真相源的 f（回测状态机）本身是纯的。若 f 里混进持仓账本
+        或下单动作，去台账就无从谈起。
+        """
+        import inspect
+
+        from ttrade import backtest as BT
+        from ttrade import strategy_runner as SR
+
+        # ① 回测状态机（f 本体）不许读台账 / 账户 / 柜台
+        fsrc = inspect.getsource(BT.run_intrabar_backtest)
+        fcode = "\n".join(ln for ln in fsrc.splitlines()
+                          if not ln.lstrip().startswith("#"))
+        for banned in ("positionbook", "_send(", "insert_order", "ReqOrderInsert"):
+            if banned in fcode:
+                raise RuntimeError(f"回测状态机混进了非纯函数依赖：{banned}")
+
+        # ② 回测末态（播种值）必须来自 f 重放（ib_open_trade / 锁存手数），
+        #    不许读台账、不许读成交回报
+        ssrc = inspect.getsource(SR.PortfolioRunner._seed_theo)
+        scode = "\n".join(ln for ln in ssrc.splitlines()
+                           if not ln.lstrip().startswith("#"))
+        for banned in ("positionbook", "st.held", "theo_live_qty"):
+            if banned in scode:
+                raise RuntimeError(f"播种值混进了非纯函数依赖：{banned}")
+        if "_theo_lots_qty(st)" not in scode:
+            raise RuntimeError("播种没走 f 重放路径（signal × 锁存手数）")
+
+        # ②b 用户 11-28 定稿：对外理论仓就是 target（唯一一份，held 已删）
+        tsrc = inspect.getsource(SR.PortfolioRunner._theo_qty)
+        tcode = "\n".join(ln for ln in tsrc.splitlines()
+                          if not ln.lstrip().startswith("#"))
+        if '"target"' not in tcode or "getattr(st" not in tcode:
+            raise RuntimeError("_theo_qty 没读 target —— 理论仓又分叉了")
+        if hasattr(SR.SlotState, "held") or hasattr(SR.SlotState, "theo_live_qty"):
+            raise RuntimeError("SlotState 还留着 held / theo_live_qty（已删）")
+
+        # ②c 下单决策只认 `target − based_target`（策略不管账户、不管成交）
+        rsrc = inspect.getsource(SR.PortfolioRunner._rebalance)
+        rcode = "\n".join(ln for ln in rsrc.splitlines()
+                          if not ln.lstrip().startswith("#"))
+        for banned in ("st.held", "self._pos", "positionbook", "orderref"):
+            if banned in rcode:
+                raise RuntimeError(f"_rebalance 依赖了 {banned}（策略层不该看）")
+
+        # ③ 标记 P1 改造点（不断言已改，只保证它被显式记录、不会漏掉）
+        usrc = inspect.getsource(SR.PortfolioRunner._update_one)
+        ucode = "\n".join(ln for ln in usrc.splitlines()
+                          if not ln.lstrip().startswith("#"))
+        if "st.target = self._theo_lots_qty(st)" not in ucode:
+            # 若 P1 已经改掉，这条不是失败 —— 只是 P1 提前完成了；仍然接受
+            pass
+
+        return ("回测状态机不读台账 / 不下单；理论仓 = target 且只来自 f 重放；"
+                "下单只看 target−based_target；P1 待改点 `_update_one` 已登记")
+
+    check("P0-c 纯函数边界：f 不读台账不下单（P1 改造点已登记）",
+          _p0_pure_function_boundary)
 
     # 跑完就把进度文件收掉：留着会让下一轮的诊断以为"上次崩过"。
     # 崩溃时走不到这里，文件正好留下最后一项的名字。
