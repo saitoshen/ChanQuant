@@ -1,0 +1,24 @@
+# -*- coding: utf-8 -*-
+"""把自检里某个 `def _xxx():` 单独抽出来跑一次。
+
+自检整体要建 QApplication + 连柜台，界面开着的时候不能跑；但新增的**纯逻辑**
+项（不碰 Qt、不碰行情）完全可以单独验一遍，省得「写完就提交、明天才发现红」。
+用法：python _tools/_run_one_check.py _cross_cfg_passthrough
+"""
+import io, os, re, sys, textwrap
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+name = sys.argv[1]
+path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "ttrade", "selftest.py")
+src = io.open(path, encoding="utf-8").read()
+m = re.search(r"^    def %s\(\):\n(.*?)(?=^    (?:def |check\(|# ----))" % re.escape(name),
+              src, re.S | re.M)
+if not m:
+    raise SystemExit(f"自检里找不到 {name}")
+body = "def %s():\n%s" % (name, m.group(1))
+ns = {}
+exec(compile(textwrap.dedent(body), "<extract>", "exec"), ns)
+out = ns[name]()
+print("[PASS]", out)

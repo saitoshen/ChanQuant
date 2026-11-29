@@ -1,0 +1,1495 @@
+{
+  "pairs": 78,
+  "periods": {
+    "A_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "AD_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "AG_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "AL_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "AO_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "AP_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "AU_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "B_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "BC_INE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "BR_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "BU_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "BZ_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "C_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "CF_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "CJ_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "CS_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "CU_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "CY_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "EB_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "EC_INE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "EG_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "FG_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "FU_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "HC_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "I_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "IC_CFFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "IF_CFFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "IH_CFFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "IM_CFFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "J_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "JD_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "JM_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "L_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "LC_GFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "LG_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "LH_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "LU_INE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "M_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "MA_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "NI_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "NR_INE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "OI_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "OP_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "P_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PB_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PD_GFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PF_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PG_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PK_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PL_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PP_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PR_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PS_GFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PT_GFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "PX_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "RB_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "RM_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "RR_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "RU_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SA_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SC_INE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SF_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SH_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SI_GFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SM_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SN_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SP_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SR_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "SS_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "T_CFFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "TA_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "TF_CFFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "TL_CFFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "TS_CFFEX": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "UR_CZCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "V_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "Y_DCE": [
+      "1d",
+      "1h",
+      "5m"
+    ],
+    "ZN_SHFE": [
+      "1d",
+      "1h",
+      "5m"
+    ]
+  },
+  "before": {
+    "A_DCE": {
+      "rows": 1661,
+      "first": "2020-01-16",
+      "last": "2026-11-25",
+      "roll_intra": 1648
+    },
+    "AD_SHFE": {
+      "rows": 357,
+      "first": "2025-06-10",
+      "last": "2026-11-25",
+      "roll_intra": 344
+    },
+    "AG_SHFE": {
+      "rows": 1726,
+      "first": "2019-10-16",
+      "last": "2026-11-25",
+      "roll_intra": 1713
+    },
+    "AL_SHFE": {
+      "rows": 1726,
+      "first": "2019-10-16",
+      "last": "2026-11-25",
+      "roll_intra": 1713
+    },
+    "AO_SHFE": {
+      "rows": 833,
+      "first": "2023-06-19",
+      "last": "2026-11-25",
+      "roll_intra": 820
+    },
+    "AP_CZCE": {
+      "rows": 1704,
+      "first": "2019-11-15",
+      "last": "2026-11-25",
+      "roll_intra": 1691
+    },
+    "AU_SHFE": {
+      "rows": 1703,
+      "first": "2019-11-18",
+      "last": "2026-11-25",
+      "roll_intra": 1690
+    },
+    "B_DCE": {
+      "rows": 1654,
+      "first": "2020-02-04",
+      "last": "2026-11-25",
+      "roll_intra": 1641
+    },
+    "BC_INE": {
+      "rows": 1459,
+      "first": "2020-11-19",
+      "last": "2026-11-25",
+      "roll_intra": 1446
+    },
+    "BR_SHFE": {
+      "rows": 806,
+      "first": "2023-07-28",
+      "last": "2026-11-25",
+      "roll_intra": 793
+    },
+    "BU_SHFE": {
+      "rows": 1923,
+      "first": "2018-12-19",
+      "last": "2026-11-25",
+      "roll_intra": 1910
+    },
+    "BZ_DCE": {
+      "rows": 337,
+      "first": "2025-07-08",
+      "last": "2026-11-25",
+      "roll_intra": 324
+    },
+    "C_DCE": {
+      "rows": 1661,
+      "first": "2020-01-16",
+      "last": "2026-11-25",
+      "roll_intra": 1648
+    },
+    "CF_CZCE": {
+      "rows": 2074,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1818
+    },
+    "CJ_CZCE": {
+      "rows": 1661,
+      "first": "2020-01-16",
+      "last": "2026-11-25",
+      "roll_intra": 1648
+    },
+    "CS_DCE": {
+      "rows": 1661,
+      "first": "2020-01-16",
+      "last": "2026-11-25",
+      "roll_intra": 1648
+    },
+    "CU_SHFE": {
+      "rows": 1726,
+      "first": "2019-10-16",
+      "last": "2026-11-25",
+      "roll_intra": 1713
+    },
+    "CY_CZCE": {
+      "rows": 1578,
+      "first": "2020-05-26",
+      "last": "2026-11-25",
+      "roll_intra": 1565
+    },
+    "EB_DCE": {
+      "rows": 1700,
+      "first": "2019-11-08",
+      "last": "2026-11-25",
+      "roll_intra": 1687
+    },
+    "EC_INE": {
+      "rows": 791,
+      "first": "2023-08-18",
+      "last": "2026-11-25",
+      "roll_intra": 778
+    },
+    "EG_DCE": {
+      "rows": 1716,
+      "first": "2019-10-30",
+      "last": "2026-11-25",
+      "roll_intra": 1703
+    },
+    "FG_CZCE": {
+      "rows": 2128,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1899
+    },
+    "FU_SHFE": {
+      "rows": 1706,
+      "first": "2019-11-13",
+      "last": "2026-11-25",
+      "roll_intra": 1693
+    },
+    "HC_SHFE": {
+      "rows": 1726,
+      "first": "2019-10-16",
+      "last": "2026-11-25",
+      "roll_intra": 1713
+    },
+    "I_DCE": {
+      "rows": 1704,
+      "first": "2019-11-15",
+      "last": "2026-11-25",
+      "roll_intra": 1691
+    },
+    "IC_CFFEX": {
+      "rows": 1601,
+      "first": "2020-04-20",
+      "last": "2026-11-25",
+      "roll_intra": 1588
+    },
+    "IF_CFFEX": {
+      "rows": 1601,
+      "first": "2020-04-20",
+      "last": "2026-11-25",
+      "roll_intra": 1588
+    },
+    "IH_CFFEX": {
+      "rows": 1601,
+      "first": "2020-04-20",
+      "last": "2026-11-25",
+      "roll_intra": 1588
+    },
+    "IM_CFFEX": {
+      "rows": 1053,
+      "first": "2022-07-22",
+      "last": "2026-11-25",
+      "roll_intra": 1040
+    },
+    "J_DCE": {
+      "rows": 1703,
+      "first": "2019-11-18",
+      "last": "2026-11-25",
+      "roll_intra": 1690
+    },
+    "JD_DCE": {
+      "rows": 1717,
+      "first": "2019-10-29",
+      "last": "2026-11-25",
+      "roll_intra": 1704
+    },
+    "JM_DCE": {
+      "rows": 1684,
+      "first": "2019-12-13",
+      "last": "2026-11-25",
+      "roll_intra": 1671
+    },
+    "L_DCE": {
+      "rows": 1699,
+      "first": "2019-11-18",
+      "last": "2026-11-25",
+      "roll_intra": 1686
+    },
+    "LC_GFEX": {
+      "rows": 811,
+      "first": "2023-07-21",
+      "last": "2026-11-25",
+      "roll_intra": 681
+    },
+    "LG_DCE": {
+      "rows": 491,
+      "first": "2024-11-18",
+      "last": "2026-11-25",
+      "roll_intra": 478
+    },
+    "LH_DCE": {
+      "rows": 1424,
+      "first": "2021-01-08",
+      "last": "2026-11-25",
+      "roll_intra": 1411
+    },
+    "LU_INE": {
+      "rows": 1559,
+      "first": "2020-06-22",
+      "last": "2026-11-25",
+      "roll_intra": 1546
+    },
+    "M_DCE": {
+      "rows": 1682,
+      "first": "2019-12-17",
+      "last": "2026-11-25",
+      "roll_intra": 1669
+    },
+    "MA_CZCE": {
+      "rows": 2119,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1891
+    },
+    "NI_SHFE": {
+      "rows": 1725,
+      "first": "2019-10-17",
+      "last": "2026-11-25",
+      "roll_intra": 1712
+    },
+    "NR_INE": {
+      "rows": 1661,
+      "first": "2020-01-16",
+      "last": "2026-11-25",
+      "roll_intra": 1648
+    },
+    "OI_CZCE": {
+      "rows": 2029,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1785
+    },
+    "OP_SHFE": {
+      "rows": 291,
+      "first": "2025-09-10",
+      "last": "2026-11-25",
+      "roll_intra": 278
+    },
+    "P_DCE": {
+      "rows": 1702,
+      "first": "2019-11-19",
+      "last": "2026-11-25",
+      "roll_intra": 1689
+    },
+    "PB_SHFE": {
+      "rows": 1726,
+      "first": "2019-10-16",
+      "last": "2026-11-25",
+      "roll_intra": 1713
+    },
+    "PD_GFEX": {
+      "rows": 241,
+      "first": "2025-11-27",
+      "last": "2026-11-25",
+      "roll_intra": 228
+    },
+    "PF_CZCE": {
+      "rows": 1487,
+      "first": "2020-10-12",
+      "last": "2026-11-25",
+      "roll_intra": 1474
+    },
+    "PG_DCE": {
+      "rows": 1615,
+      "first": "2020-03-30",
+      "last": "2026-11-25",
+      "roll_intra": 1452
+    },
+    "PK_CZCE": {
+      "rows": 1408,
+      "first": "2021-02-01",
+      "last": "2026-11-25",
+      "roll_intra": 1395
+    },
+    "PL_CZCE": {
+      "rows": 327,
+      "first": "2025-07-22",
+      "last": "2026-11-25",
+      "roll_intra": 314
+    },
+    "PP_DCE": {
+      "rows": 1680,
+      "first": "2019-12-19",
+      "last": "2026-11-25",
+      "roll_intra": 1630
+    },
+    "PR_CZCE": {
+      "rows": 540,
+      "first": "2024-08-30",
+      "last": "2026-11-25",
+      "roll_intra": 527
+    },
+    "PS_GFEX": {
+      "rows": 463,
+      "first": "2024-12-26",
+      "last": "2026-11-25",
+      "roll_intra": 450
+    },
+    "PT_GFEX": {
+      "rows": 241,
+      "first": "2025-11-27",
+      "last": "2026-11-25",
+      "roll_intra": 228
+    },
+    "PX_CZCE": {
+      "rows": 771,
+      "first": "2023-09-15",
+      "last": "2026-11-25",
+      "roll_intra": 758
+    },
+    "RB_SHFE": {
+      "rows": 1726,
+      "first": "2019-10-16",
+      "last": "2026-11-25",
+      "roll_intra": 1664
+    },
+    "RM_CZCE": {
+      "rows": 2074,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1822
+    },
+    "RR_DCE": {
+      "rows": 1686,
+      "first": "2019-12-11",
+      "last": "2026-11-25",
+      "roll_intra": 1673
+    },
+    "RU_SHFE": {
+      "rows": 1709,
+      "first": "2019-11-08",
+      "last": "2026-11-25",
+      "roll_intra": 1696
+    },
+    "SA_CZCE": {
+      "rows": 1689,
+      "first": "2019-12-06",
+      "last": "2026-11-25",
+      "roll_intra": 1676
+    },
+    "SC_INE": {
+      "rows": 2100,
+      "first": "2018-03-30",
+      "last": "2026-11-25",
+      "roll_intra": 2087
+    },
+    "SF_CZCE": {
+      "rows": 1938,
+      "first": "2016-01-15",
+      "last": "2026-11-25",
+      "roll_intra": 1805
+    },
+    "SH_CZCE": {
+      "rows": 771,
+      "first": "2023-09-15",
+      "last": "2026-11-25",
+      "roll_intra": 758
+    },
+    "SI_GFEX": {
+      "rows": 950,
+      "first": "2022-12-22",
+      "last": "2026-11-25",
+      "roll_intra": 937
+    },
+    "SM_CZCE": {
+      "rows": 1905,
+      "first": "2016-01-08",
+      "last": "2026-11-25",
+      "roll_intra": 1785
+    },
+    "SN_SHFE": {
+      "rows": 1721,
+      "first": "2019-10-23",
+      "last": "2026-11-25",
+      "roll_intra": 1708
+    },
+    "SP_SHFE": {
+      "rows": 1703,
+      "first": "2019-11-18",
+      "last": "2026-11-25",
+      "roll_intra": 1690
+    },
+    "SR_CZCE": {
+      "rows": 2073,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1810
+    },
+    "SS_SHFE": {
+      "rows": 1725,
+      "first": "2019-10-17",
+      "last": "2026-11-25",
+      "roll_intra": 1712
+    },
+    "T_CFFEX": {
+      "rows": 1564,
+      "first": "2020-06-15",
+      "last": "2026-11-25",
+      "roll_intra": 1551
+    },
+    "TA_CZCE": {
+      "rows": 2128,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1899
+    },
+    "TF_CFFEX": {
+      "rows": 1564,
+      "first": "2020-06-15",
+      "last": "2026-11-25",
+      "roll_intra": 1551
+    },
+    "TL_CFFEX": {
+      "rows": 871,
+      "first": "2023-04-21",
+      "last": "2026-11-25",
+      "roll_intra": 858
+    },
+    "TS_CFFEX": {
+      "rows": 1564,
+      "first": "2020-06-15",
+      "last": "2026-11-25",
+      "roll_intra": 1551
+    },
+    "UR_CZCE": {
+      "rows": 1680,
+      "first": "2019-12-19",
+      "last": "2026-11-25",
+      "roll_intra": 1667
+    },
+    "V_DCE": {
+      "rows": 1660,
+      "first": "2020-01-16",
+      "last": "2026-11-25",
+      "roll_intra": 1647
+    },
+    "Y_DCE": {
+      "rows": 1661,
+      "first": "2020-01-16",
+      "last": "2026-11-25",
+      "roll_intra": 1648
+    },
+    "ZN_SHFE": {
+      "rows": 1726,
+      "first": "2019-10-16",
+      "last": "2026-11-25",
+      "roll_intra": 1713
+    }
+  },
+  "after": {
+    "A_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "AD_SHFE": {
+      "rows": 357,
+      "first": "2025-06-10",
+      "last": "2026-11-25",
+      "roll_intra": 344
+    },
+    "AG_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "AL_SHFE": {
+      "rows": 2610,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "AO_SHFE": {
+      "rows": 833,
+      "first": "2023-06-19",
+      "last": "2026-11-25",
+      "roll_intra": 820
+    },
+    "AP_CZCE": {
+      "rows": 2164,
+      "first": "2017-12-22",
+      "last": "2026-11-25",
+      "roll_intra": 1535
+    },
+    "AU_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "B_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "BC_INE": {
+      "rows": 1459,
+      "first": "2020-11-19",
+      "last": "2026-11-25",
+      "roll_intra": 1446
+    },
+    "BR_SHFE": {
+      "rows": 806,
+      "first": "2023-07-28",
+      "last": "2026-11-25",
+      "roll_intra": 793
+    },
+    "BU_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "BZ_DCE": {
+      "rows": 337,
+      "first": "2025-07-08",
+      "last": "2026-11-25",
+      "roll_intra": 324
+    },
+    "C_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "CF_CZCE": {
+      "rows": 2646,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1659
+    },
+    "CJ_CZCE": {
+      "rows": 1837,
+      "first": "2019-04-30",
+      "last": "2026-11-25",
+      "roll_intra": 1494
+    },
+    "CS_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "CU_SHFE": {
+      "rows": 2610,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "CY_CZCE": {
+      "rows": 2063,
+      "first": "2017-08-18",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "EB_DCE": {
+      "rows": 1735,
+      "first": "2019-09-26",
+      "last": "2026-11-25",
+      "roll_intra": 1513
+    },
+    "EC_INE": {
+      "rows": 791,
+      "first": "2023-08-18",
+      "last": "2026-11-25",
+      "roll_intra": 778
+    },
+    "EG_DCE": {
+      "rows": 1930,
+      "first": "2018-12-10",
+      "last": "2026-11-25",
+      "roll_intra": 1517
+    },
+    "FG_CZCE": {
+      "rows": 2646,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1706
+    },
+    "FU_SHFE": {
+      "rows": 2340,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1497
+    },
+    "HC_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "I_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "IC_CFFEX": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "IF_CFFEX": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "IH_CFFEX": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "IM_CFFEX": {
+      "rows": 1053,
+      "first": "2022-07-22",
+      "last": "2026-11-25",
+      "roll_intra": 1040
+    },
+    "J_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "JD_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "JM_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "L_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "LC_GFEX": {
+      "rows": 811,
+      "first": "2023-07-21",
+      "last": "2026-11-25",
+      "roll_intra": 681
+    },
+    "LG_DCE": {
+      "rows": 491,
+      "first": "2024-11-18",
+      "last": "2026-11-25",
+      "roll_intra": 478
+    },
+    "LH_DCE": {
+      "rows": 1424,
+      "first": "2021-01-08",
+      "last": "2026-11-25",
+      "roll_intra": 1411
+    },
+    "LU_INE": {
+      "rows": 1559,
+      "first": "2020-06-22",
+      "last": "2026-11-25",
+      "roll_intra": 1546
+    },
+    "M_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "MA_CZCE": {
+      "rows": 2646,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1694
+    },
+    "NI_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "NR_INE": {
+      "rows": 1767,
+      "first": "2019-08-12",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "OI_CZCE": {
+      "rows": 2646,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1627
+    },
+    "OP_SHFE": {
+      "rows": 291,
+      "first": "2025-09-10",
+      "last": "2026-11-25",
+      "roll_intra": 278
+    },
+    "P_DCE": {
+      "rows": 2600,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "PB_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "PD_GFEX": {
+      "rows": 241,
+      "first": "2025-11-27",
+      "last": "2026-11-25",
+      "roll_intra": 228
+    },
+    "PF_CZCE": {
+      "rows": 1487,
+      "first": "2020-10-12",
+      "last": "2026-11-25",
+      "roll_intra": 1474
+    },
+    "PG_DCE": {
+      "rows": 1615,
+      "first": "2020-03-30",
+      "last": "2026-11-25",
+      "roll_intra": 1452
+    },
+    "PK_CZCE": {
+      "rows": 1408,
+      "first": "2021-02-01",
+      "last": "2026-11-25",
+      "roll_intra": 1395
+    },
+    "PL_CZCE": {
+      "rows": 327,
+      "first": "2025-07-22",
+      "last": "2026-11-25",
+      "roll_intra": 314
+    },
+    "PP_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1452
+    },
+    "PR_CZCE": {
+      "rows": 540,
+      "first": "2024-08-30",
+      "last": "2026-11-25",
+      "roll_intra": 527
+    },
+    "PS_GFEX": {
+      "rows": 463,
+      "first": "2024-12-26",
+      "last": "2026-11-25",
+      "roll_intra": 450
+    },
+    "PT_GFEX": {
+      "rows": 241,
+      "first": "2025-11-27",
+      "last": "2026-11-25",
+      "roll_intra": 228
+    },
+    "PX_CZCE": {
+      "rows": 771,
+      "first": "2023-09-15",
+      "last": "2026-11-25",
+      "roll_intra": 758
+    },
+    "RB_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1463
+    },
+    "RM_CZCE": {
+      "rows": 2646,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1663
+    },
+    "RR_DCE": {
+      "rows": 1763,
+      "first": "2019-08-16",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "RU_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "SA_CZCE": {
+      "rows": 1689,
+      "first": "2019-12-06",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "SC_INE": {
+      "rows": 2104,
+      "first": "2018-03-26",
+      "last": "2026-11-25",
+      "roll_intra": 1497
+    },
+    "SF_CZCE": {
+      "rows": 2564,
+      "first": "2016-01-15",
+      "last": "2026-11-25",
+      "roll_intra": 1649
+    },
+    "SH_CZCE": {
+      "rows": 771,
+      "first": "2023-09-15",
+      "last": "2026-11-25",
+      "roll_intra": 758
+    },
+    "SI_GFEX": {
+      "rows": 950,
+      "first": "2022-12-22",
+      "last": "2026-11-25",
+      "roll_intra": 937
+    },
+    "SM_CZCE": {
+      "rows": 2554,
+      "first": "2016-01-08",
+      "last": "2026-11-25",
+      "roll_intra": 1626
+    },
+    "SN_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "SP_SHFE": {
+      "rows": 1939,
+      "first": "2018-11-27",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "SR_CZCE": {
+      "rows": 2646,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1651
+    },
+    "SS_SHFE": {
+      "rows": 1736,
+      "first": "2019-09-25",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    },
+    "T_CFFEX": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "TA_CZCE": {
+      "rows": 2646,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1701
+    },
+    "TF_CFFEX": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "TL_CFFEX": {
+      "rows": 871,
+      "first": "2023-04-21",
+      "last": "2026-11-25",
+      "roll_intra": 858
+    },
+    "TS_CFFEX": {
+      "rows": 2004,
+      "first": "2018-08-17",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "UR_CZCE": {
+      "rows": 1768,
+      "first": "2019-08-09",
+      "last": "2026-11-25",
+      "roll_intra": 1490
+    },
+    "V_DCE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "Y_DCE": {
+      "rows": 2579,
+      "first": "2016-01-04",
+      "last": "2026-11-25",
+      "roll_intra": 1489
+    },
+    "ZN_SHFE": {
+      "rows": 2546,
+      "first": "2016-06-01",
+      "last": "2026-11-25",
+      "roll_intra": 1512
+    }
+  },
+  "built": {
+    "A_DCE": 2546,
+    "AD_SHFE": 357,
+    "AG_SHFE": 2546,
+    "AL_SHFE": 2610,
+    "AO_SHFE": 833,
+    "AP_CZCE": 2164,
+    "AU_SHFE": 2546,
+    "B_DCE": 2546,
+    "BC_INE": 1459,
+    "BR_SHFE": 806,
+    "BU_SHFE": 2546,
+    "BZ_DCE": 337,
+    "C_DCE": 2546,
+    "CF_CZCE": 2646,
+    "CJ_CZCE": 1837,
+    "CS_DCE": 2546,
+    "CU_SHFE": 2610,
+    "CY_CZCE": 2063,
+    "EB_DCE": 1735,
+    "EC_INE": 791,
+    "EG_DCE": 1930,
+    "FG_CZCE": 2646,
+    "FU_SHFE": 2340,
+    "HC_SHFE": 2546,
+    "I_DCE": 2546,
+    "IC_CFFEX": 2546,
+    "IF_CFFEX": 2546,
+    "IH_CFFEX": 2546,
+    "IM_CFFEX": 1053,
+    "J_DCE": 2546,
+    "JD_DCE": 2546,
+    "JM_DCE": 2546,
+    "L_DCE": 2546,
+    "LC_GFEX": 811,
+    "LG_DCE": 491,
+    "LH_DCE": 1424,
+    "LU_INE": 1559,
+    "M_DCE": 2546,
+    "MA_CZCE": 2646,
+    "NI_SHFE": 2546,
+    "NR_INE": 1767,
+    "OI_CZCE": 2646,
+    "OP_SHFE": 291,
+    "P_DCE": 2600,
+    "PB_SHFE": 2546,
+    "PD_GFEX": 241,
+    "PF_CZCE": 1487,
+    "PG_DCE": 1615,
+    "PK_CZCE": 1408,
+    "PL_CZCE": 327,
+    "PP_DCE": 2546,
+    "PR_CZCE": 540,
+    "PS_GFEX": 463,
+    "PT_GFEX": 241,
+    "PX_CZCE": 771,
+    "RB_SHFE": 2546,
+    "RM_CZCE": 2646,
+    "RR_DCE": 1763,
+    "RU_SHFE": 2546,
+    "SA_CZCE": 1689,
+    "SC_INE": 2104,
+    "SF_CZCE": 2564,
+    "SH_CZCE": 771,
+    "SI_GFEX": 950,
+    "SM_CZCE": 2554,
+    "SN_SHFE": 2546,
+    "SP_SHFE": 1939,
+    "SR_CZCE": 2646,
+    "SS_SHFE": 1736,
+    "T_CFFEX": 2546,
+    "TA_CZCE": 2646,
+    "TF_CFFEX": 2546,
+    "TL_CFFEX": 871,
+    "TS_CFFEX": 2004,
+    "UR_CZCE": 1768,
+    "V_DCE": 2546,
+    "Y_DCE": 2579,
+    "ZN_SHFE": 2546
+  },
+  "notes": {
+    "A_DCE": "2546 个交易日（源 1d）",
+    "AD_SHFE": "357 个交易日（源 1d）",
+    "AG_SHFE": "2546 个交易日（源 1d）",
+    "AL_SHFE": "2610 个交易日（源 1d）",
+    "AO_SHFE": "833 个交易日（源 1d）",
+    "AP_CZCE": "2164 个交易日（源 1d）",
+    "AU_SHFE": "2546 个交易日（源 1d）",
+    "B_DCE": "2546 个交易日（源 1d）",
+    "BC_INE": "1459 个交易日（源 1d）",
+    "BR_SHFE": "806 个交易日（源 1d）",
+    "BU_SHFE": "2546 个交易日（源 1d）",
+    "BZ_DCE": "337 个交易日（源 1d）",
+    "C_DCE": "2546 个交易日（源 1d）",
+    "CF_CZCE": "2646 个交易日（源 1d）",
+    "CJ_CZCE": "1837 个交易日（源 1d）",
+    "CS_DCE": "2546 个交易日（源 1d）",
+    "CU_SHFE": "2610 个交易日（源 1d）",
+    "CY_CZCE": "2063 个交易日（源 1d）",
+    "EB_DCE": "1735 个交易日（源 1d）",
+    "EC_INE": "791 个交易日（源 1d）",
+    "EG_DCE": "1930 个交易日（源 1d）",
+    "FG_CZCE": "2646 个交易日（源 1d）",
+    "FU_SHFE": "2340 个交易日（源 1d）",
+    "HC_SHFE": "2546 个交易日（源 1d）",
+    "I_DCE": "2546 个交易日（源 1d）",
+    "IC_CFFEX": "2546 个交易日（源 1d）",
+    "IF_CFFEX": "2546 个交易日（源 1d）",
+    "IH_CFFEX": "2546 个交易日（源 1d）",
+    "IM_CFFEX": "1053 个交易日（源 1d）",
+    "J_DCE": "2546 个交易日（源 1d）",
+    "JD_DCE": "2546 个交易日（源 1d）",
+    "JM_DCE": "2546 个交易日（源 1d）",
+    "L_DCE": "2546 个交易日（源 1d）",
+    "LC_GFEX": "811 个交易日（源 1d）",
+    "LG_DCE": "491 个交易日（源 1d）",
+    "LH_DCE": "1424 个交易日（源 1d）",
+    "LU_INE": "1559 个交易日（源 1d）",
+    "M_DCE": "2546 个交易日（源 1d）",
+    "MA_CZCE": "2646 个交易日（源 1d）",
+    "NI_SHFE": "2546 个交易日（源 1d）",
+    "NR_INE": "1767 个交易日（源 1d）",
+    "OI_CZCE": "2646 个交易日（源 1d）",
+    "OP_SHFE": "291 个交易日（源 1d）",
+    "P_DCE": "2600 个交易日（源 1d）",
+    "PB_SHFE": "2546 个交易日（源 1d）",
+    "PD_GFEX": "241 个交易日（源 1d）",
+    "PF_CZCE": "1487 个交易日（源 1d）",
+    "PG_DCE": "1615 个交易日（源 1d）",
+    "PK_CZCE": "1408 个交易日（源 1d）",
+    "PL_CZCE": "327 个交易日（源 1d）",
+    "PP_DCE": "2546 个交易日（源 1d）",
+    "PR_CZCE": "540 个交易日（源 1d）",
+    "PS_GFEX": "463 个交易日（源 1d）",
+    "PT_GFEX": "241 个交易日（源 1d）",
+    "PX_CZCE": "771 个交易日（源 1d）",
+    "RB_SHFE": "2546 个交易日（源 1d）",
+    "RM_CZCE": "2646 个交易日（源 1d）",
+    "RR_DCE": "1763 个交易日（源 1d）",
+    "RU_SHFE": "2546 个交易日（源 1d）",
+    "SA_CZCE": "1689 个交易日（源 1d）",
+    "SC_INE": "2104 个交易日（源 1d）",
+    "SF_CZCE": "2564 个交易日（源 1d）",
+    "SH_CZCE": "771 个交易日（源 1d）",
+    "SI_GFEX": "950 个交易日（源 1d）",
+    "SM_CZCE": "2554 个交易日（源 1d）",
+    "SN_SHFE": "2546 个交易日（源 1d）",
+    "SP_SHFE": "1939 个交易日（源 1d）",
+    "SR_CZCE": "2646 个交易日（源 1d）",
+    "SS_SHFE": "1736 个交易日（源 1d）",
+    "T_CFFEX": "2546 个交易日（源 1d）",
+    "TA_CZCE": "2646 个交易日（源 1d）",
+    "TF_CFFEX": "2546 个交易日（源 1d）",
+    "TL_CFFEX": "871 个交易日（源 1d）",
+    "TS_CFFEX": "2004 个交易日（源 1d）",
+    "UR_CZCE": "1768 个交易日（源 1d）",
+    "V_DCE": "2546 个交易日（源 1d）",
+    "Y_DCE": "2579 个交易日（源 1d）",
+    "ZN_SHFE": "2546 个交易日（源 1d）"
+  }
+}
