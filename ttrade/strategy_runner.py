@@ -3274,6 +3274,105 @@ class PortfolioRunner:
                 return v
         return 0.0
 
+    def _live_prev_close(self, st: SlotState, today: str) -> float:
+        """从**实时序列**里取 `today` 之前最后一根的收盘 —— `_pre_px` 的兜底。
+
+        发单那一刻（`_note_order_close`）手上没有回测那份 `df`，只有 `_klines`
+        的原始序列；拼成 bar 之后按同一套规则取昨收。口径注意：这里是**原始价**
+        （没走前复权），和发单价 `px` 同源，正是内存腿需要的那个基准。
+
+        订阅还没回填、序列为空 ⇒ 返回 0，调用方自己想办法。
+        """
+        kl = self._klines.get(self._skey(st.cfg))
+        if kl is None or not len(kl):
+            return 0.0
+
+        def _calc() -> float:
+            live = bars_from_serial(kl, st.cfg.period)
+            n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[1]
+            if n > 1:
+                live = tqdata.resample(live, n)
+            return self._prev_close(live, today)
+
+        return self._pc_cache_get(("live",) + self._pc_key(st, today), _calc)
+
+    def _db_prev_close(self, st: SlotState, today: str) -> float:
+        """从**本地库**取昨收（`adjust="none"`，原始价，和发单价同口径）。
+
+        前两条路（买盘口 `pre_close` / 实时序列）都没了才走这儿 —— 订阅一条都
+        没起来时，昨收只有库里还有。平仓发单一天也就几笔，读一次库几十毫秒
+        不算什么，远小于「退到开仓价算错一整笔账」。
+
+        🔴 **必须按天缓存**：`_slot_pnl` 每秒会被界面刷新调好几次 × 27 条策略，
+        没缓存时只要哪条策略没 quote，就是每秒几十次读 2400 行 —— 界面直接卡住。
+        取到值就一整天不再读；没取到按 60 秒重试（库可能正被下载器锁着）。
+        """
+        def _calc() -> float:
+            df = tqdata.load_main(st.cfg.symbol, st.cfg.exchange,
+                                  st.cfg.period, adjust="none")
+            return self._prev_close(df, today)
+
+        return self._pc_cache_get(("db",) + self._pc_key(st, today), _calc)
+
+    @staticmethod
+    def _pc_key(st: SlotState, today: str) -> tuple:
+        return (st.cfg.symbol, st.cfg.exchange, st.cfg.period, str(today))
+
+    def _pc_cache_get(self, key: tuple, calc) -> float:
+        """昨收小缓存：**取到就不再看**（当天不会变），取不到 60 秒后再试。"""
+        cache = getattr(self, "_pc_cache", None)
+        if cache is None:
+            cache = self._pc_cache = {}
+        now = time.time()
+        hit = cache.get(key)
+        if hit is not None:
+            val, ts = hit
+            if val > 0 or now - ts < 60.0:
+                return val
+        try:
+            val = float(calc() or 0.0)
+        except Exception:  # noqa: BLE001 - 任何异常都当「这次没取到」
+            val = 0.0
+        if not (val == val and val > 0 and math.isfinite(val)):
+            val = 0.0
+        cache[key] = (val, now)
+        if len(cache) > 200:                 # 界面跑几天也不会涨到天上去
+            for k in list(cache)[:-100]:
+                cache.pop(k, None)
+        return val
+
+    @staticmethod
+    def _prev_close(df: pd.DataFrame, today: str) -> float:
+        """这份行情里「`today` 那根之前」最后一根的收盘价 —— **昨收**。
+
+        🔴 当日盈亏的已落袋只能用 `(平仓价 − 昨收)`，**绝不能退到开仓价**。
+        退到开仓价算出来的是「整段持仓盈亏」，不是当日盈亏：白糖 2026-11-29
+        平仓 5221、开仓 5250，行情没订阅上（`_pre_px` 拿不到 `pre_close`）就
+        退成了 `(5221−5250)×7×10 = −2030`，用户当场指出不对。
+
+        为什么从**行情**取而不去查 quote：这份 `df` 就是回测重放用的那一份，
+        它的 `close` 和 `exit_price` 同一个复权口径（`_signal_frame` 给的是
+        前复权），拿它当基准天然对齐 —— quote 的 `pre_close` 是原始价，遇到
+        换月那段反而会差一个复权因子。
+
+        取不到返回 0（调用方再想别的办法，但**不许**用开仓价兜底）。
+        """
+        if df is None or not len(df) or "close" not in df.columns:
+            return 0.0
+        try:
+            # 🔴 `Series` 没有 `.strftime`（只有 `DatetimeIndex` 有），必须走 `.dt`。
+            # 写成 `s.strftime(...)` 会抛 AttributeError，被下面吞掉 ⇒ 恒返回 0
+            # ⇒ 又退到开仓价。2026-11-29 这里就是踩在这个坑上。
+            tds = pd.to_datetime(tqdata.trading_days(df.index)).dt.strftime("%Y-%m-%d")
+            keep = tds.to_numpy() < str(today)
+            if not keep.any():
+                return 0.0       # 这份行情里没有「今天之前」的 bar（很少见）
+            sub = df.loc[keep, "close"]
+            v = float(pd.to_numeric(sub, errors="coerce").dropna().iloc[-1])
+            return v if v > 0 and math.isfinite(v) else 0.0
+        except Exception:  # noqa: BLE001 - 取不到就是 0，别把算账打挂
+            return 0.0
+
     def _ib_open_trade(self, st: SlotState, df: pd.DataFrame,
                        e_long=None, e_short=None, x_long=None, x_short=None,
                        stop_dist=None):
@@ -3891,12 +3990,16 @@ class PortfolioRunner:
         if theo_day and theo_day == td:
             pre = entry
         else:
-            pre = self._pre_px(st.underlying)
+            # 隔夜仓 ⇒ 昨收。四级退路与 `_note_order_close` 完全一致：
+            # 买盘口 → 实时序列 → 本地库 → 建仓价（最后那级会写进 note）。
+            pre = (self._pre_px(st.underlying)
+                   or self._live_prev_close(st, td)
+                   or self._db_prev_close(st, td))
             if pre <= 0:
-                # 刚加载、主连还没推来 underlying 时取不到昨收：退回建仓价兜底，
+                # 三条路全废（刚加载、主连还没推来、库也没有）：退回建仓价兜底，
                 # 绝不因此把这一格写成 0（11-26 那三条「平仓盈亏为 0」的坑）
                 pre = entry
-                note = "拿不到昨收，当日盈亏暂按建仓价算"
+                note = "买盘口/实时/库都拿不到昨收，当日盈亏暂按建仓价算"
             elif not theo_day:
                 note = "理论建仓日未知，当日盈亏按昨收算"
         day = (px - pre) * qty * mult + real
@@ -3943,11 +4046,21 @@ class PortfolioRunner:
         px = float(px or 0)
         if not (px == px and px > 0):
             return
-        # 昨收在**这一刻**定下来（事后结算价一改，这笔数就漂了）。取不到就退回
-        # 理论建仓价 —— 和 `_slot_pnl` 浮动那半的 `_pre_px(...) or entry` 是同一套
-        # 退路，绝不因此记成 0（11-26 那三条「平仓盈亏为 0」的坑）。
-        pre = self._pre_px(st.underlying) or float(getattr(st, "theo_px", 0) or 0)
+        # 昨收在**这一刻**定下来（事后结算价一改，这笔数就漂了）。
+        # 四级退路，一律**原始价**口径（和发单价 `px` 同源）：
+        #   买盘口 `pre_close` → 实时序列「今天那根之前」最后一根 → 本地库
+        #   （`adjust="none"`）→ 理论建仓价。
+        # 🔴 最后那级是「整段持仓盈亏」不是当日盈亏，只在**前三级全废**时才用，
+        # 而且必须留日志（白糖 2026-11-29 的 −2030 就是无提示地退到了它）。
         day = daylimit.trading_day()
+        pre = (self._pre_px(st.underlying)
+               or self._live_prev_close(st, day)
+               or self._db_prev_close(st, day))
+        if pre <= 0:
+            pre = float(getattr(st, "theo_px", 0) or 0)
+            self._log(f"{st.title()}：买盘口、实时序列、本地库都拿不到昨收，"
+                      f"这一笔已落袋暂用理论建仓价 {pre:.2f} 当基准 —— "
+                      "那不是当日盈亏口径，去「数据管理」补一下该品种历史")
         # 记一条**内存腿**（用户 2026-11-29：流水只记在内存里，不落盘）。
         if st.real_day_of != day:
             # 换交易日：上一天那份底数和腿一起作废
@@ -4057,8 +4170,12 @@ class PortfolioRunner:
         except Exception:  # noqa: BLE001 - 真的取不到数才放弃，绝不写 0 进缓存
             return None, ""
 
-        pre = self._pre_px(st.underlying)
         mult = self._volume_multiple(st)
+        # 🔴 基准只能是**昨收**：买盘口给的 `pre_close` > 这份行情里 today 之前
+        # 最后一根的收盘。**绝不退到开仓价** —— 那算的是整段持仓盈亏，不是当日
+        # 盈亏（白糖 2026-11-29：平 5221 / 开 5250 → 被算成 −2030，用户当场纠）。
+        pre = (self._pre_px(st.underlying)
+               or self._prev_close(df, today))
         out = 0.0
         for t in trades:
             if getattr(t, "open_position", False):

@@ -4279,7 +4279,9 @@ def _run() -> tuple[bool, list[str]]:
              同一天的第二笔起正常累加；
           ④ 重启 ⇒ 内存腿没了，底数由拼接帧重算（不靠任何落盘文件）；
           ⑤ 跨交易日 ⇒ 流水过期，重新算；
-          ⑥ 取不到昨收 ⇒ 退回建仓价兜底，绝不记成 0。
+          ⑥ 昨收的四条路（买盘口 / 实时序列 / 本地库 / 建仓价）全废时才退到
+             建仓价兜底，绝不记成 0 —— 而且那一级会写日志（白糖 −2030 就是
+             无提示地退到了它）。
         """
         from ttrade import daylimit
         from ttrade import strategy_runner as R
@@ -4440,10 +4442,15 @@ def _run() -> tuple[bool, list[str]]:
             if run2._day_td(st2) != "2026-12-01":
                 raise RuntimeError(f"当日没跟着帧走：{run2._day_td(st2)}")
 
-            # ⑥ 取不到昨收：退回建仓价，绝不记成 0
+            # ⑥ 昨收四条路全废才退回建仓价，绝不记成 0
+            #    （道路顺序：买盘口 pre_close → 实时序列 → 本地库 → 建仓价。
+            #      `underlying=""` 只堵住第一条，后两条得显式桩掉，否则会去读
+            #      RB 的真历史，用例就变成在测行情数据了）
             run3, st3 = make()
             run3._today_realized_from_backtest = lambda s, t="": (
                 0.0, daylimit.trading_day())
+            run3._live_prev_close = lambda s, t: 0.0
+            run3._db_prev_close = lambda s, t: 0.0
             st3.underlying = ""
             st3.based_target = 2
             st3.target = 2
@@ -4683,6 +4690,79 @@ def _run() -> tuple[bool, list[str]]:
         return "帧末早于当天 ⇒ 提交后台补数(price)；已覆盖当天 ⇒ 一次都不提交"
 
     check("当日已落袋：帧没到当天就叫天勤补历史", _wake_hist_topup)
+
+    def _prev_close_basis():
+        """当日已落袋的基准只能是**昨收**，行情没订阅上也不许退到开仓价。
+
+        用户 2026-11-29 现场：「现在看白糖的当日盈亏是 −2030，这个是用平仓价格−
+        开仓价格了，这个不对，应该是平仓价格−昨日收盘价格来算。」
+        （5221−5250)×7×10 = −2030 —— `_pre_px` 拿不到 `pre_close` 就用了
+        `entry_price`，算出来是整段持仓盈亏，不是当日盈亏。
+        """
+        import pandas as pd
+        from types import SimpleNamespace as NS
+
+        from ttrade import daylimit
+        from ttrade import replay
+        from ttrade import strategy_runner as R
+        from ttrade import strategy_store as SStore
+
+        today = daylimit.trading_day()
+        idx = pd.DatetimeIndex(["2000-01-03 10:00", "2000-01-04 10:00",
+                                f"{today} 10:00"])
+        df = pd.DataFrame({"close": [1000.0, 5217.0, 5225.0]}, index=idx)
+
+        # ① 取「today 那根之前」最后一根
+        got = R.PortfolioRunner._prev_close(df, today)
+        if abs(got - 5217.0) > 1e-9:
+            raise RuntimeError(f"昨收取错：{got} ≠ 5217（该取今天之前那根）")
+        # ② 没有「今天之前」的 bar ⇒ 0（调用方自己想办法，不许编一个）
+        only_today = df.iloc[[2]]
+        if R.PortfolioRunner._prev_close(only_today, today) != 0.0:
+            raise RuntimeError("只有当天一根时不该编出昨收")
+        # ③ 空表 / 没有 close 列 ⇒ 0，不抛
+        if R.PortfolioRunner._prev_close(pd.DataFrame(), today) != 0.0:
+            raise RuntimeError("空表应返回 0")
+
+        # ④ 端到端：`_pre_px` 拿不到时，底数必须按昨收 5217 算，
+        #    不是按开仓价 5251（那会得到 −2100）
+        r = R.PortfolioRunner.__new__(R.PortfolioRunner)
+        r._child_of, r._cross = {}, {}
+        r._log_fn = None
+        r._is_ml = lambda cfg: False
+        r._skey = lambda cfg: "k"
+        r._klines = {}
+        r._with_aux = lambda st, d: d
+        r._period_extra = lambda st, fc: {}
+        r._pre_px = lambda sym: 0.0                  # 行情没订阅上
+        r._volume_multiple = lambda st: 10
+        r._wake_hist_topup = lambda st_, d_, td_: False
+        cfg = SStore.StrategyConfig(sid="pc", name="pc", period="1d",
+                                    family="factor", factor_mode="single",
+                                    factor_keys=["x"])
+        st = R.SlotState(cfg=cfg)
+        st.underlying = "CZCE.SR701"
+        trade = NS(exit_date=pd.Timestamp(f"{today} 10:00"),
+                   exit_price=5230.0, entry_price=5251.0,
+                   lots=2.0, direction=1, open_position=False)
+        old_run, old_load = replay.run, R.tqdata.load_main
+        try:
+            replay.run = lambda cfg_, d, **kw: NS(res=NS(trades=[trade]))
+            R.tqdata.load_main = lambda *a, **k: df
+            base, seen = r._today_realized_from_backtest(st)
+            want = (5230.0 - 5217.0) * 2 * 10        # 按昨收
+            bad = (5230.0 - 5251.0) * 2 * 10         # 按开仓价（错的）
+            if abs(base - want) > 1e-6:
+                raise RuntimeError(
+                    f"底数要按昨收算（{want}），实际 {base}；"
+                    f"按开仓价会是 {bad} —— 用户 11-29 报的就是这个口径")
+        finally:
+            replay.run, R.tqdata.load_main = old_run, old_load
+
+        return ("昨收取「今天那根之前」最后一根 close；没有就不编；"
+                "行情没订阅上时底数按昨收算，绝不退到开仓价")
+
+    check("当日已落袋：基准必须是昨收（不是开仓价）", _prev_close_basis)
 
     def _macro_pit():
         """宏观因子的「只用 T-1 及更早」这条（5m / 1h 不前视）。
