@@ -400,28 +400,55 @@ def _mult_of(contract: str) -> float:
 #: 本地日线最后一根收盘价的缓存：{csv 路径: (mtime, close)}
 _LAST_CLOSE: dict[str, tuple[float, float]] = {}
 
+#: 品种 → 日线 CSV 路径（`exchange` 缺失时按目录扫出来的结果）
+_DAILY_PATH: dict[str, str] = {}
+
+
+def _daily_path_of(vari: str, ex: str) -> str:
+    """品种 → 本地日线 CSV 路径。`ex` 为空时**扫目录**认出来。
+
+    🔴 为什么必须能容错（2026-11-29 用户：「天勤账户的 SR 平仓现在显示为 −，
+    正确应该是可以计算出来的」）：天勤有些回报里的 `instrument_id` 是光秃秃的
+    `SR701`，`contract_product()` 摘出 `("SR", "")` —— 交易所为空，拼出来的
+    路径是 `sr_.csv`（不存在），于是兜底昨收恒 0 ⇒ 平仓盈亏留「—」。
+    仓库里这些日线文件名本身就是 `{品种小写}_{交易所}.csv`，扫一下就精确了。
+    """
+    if ex:
+        return daily_csv_path(vari.lower(), ex)
+    hit = _DAILY_PATH.get(vari)
+    if hit is not None:
+        return hit
+    import glob
+    base = os.path.dirname(daily_csv_path("x", "y"))
+    got = sorted(glob.glob(os.path.join(base, f"{vari.lower()}_*.csv")))
+    path = got[0] if got else ""
+    _DAILY_PATH[vari] = path
+    return path
+
 
 def _last_daily_close(symbol: str, exchange: str = "") -> float:
     """本地日线**最后一根**的收盘价，给平仓盈亏当兜底成本基准。
 
-    用武之地只有一个（2026-11-23 用户：「平仓盈亏可以根据昨日结算价或者收盘
-    价格来计算，如果获取不到历史成交的话」）：成交流拿不到、行情也拿不到时，
-    总不能给一格「—」。
+    用武之地（2026-11-23 用户：「平仓盈亏可以根据昨日结算价或者收盘价格来
+    计算，如果获取不到历史成交的话」）：成交流拿不到、行情也拿不到时，总不能
+    给一格「—」。2026-11-29 起它更常被用到 —— 平仓盈亏的主口径就是**平仓价 −
+    昨收**，`pre_close` 推不下来时就靠这一份。
 
     从文件**尾部**倒着取最后一行 —— 这些 CSV 是十几年的日线（rb 有 4000+ 行），
     在 0.4 秒一刷的账户循环里整份 `read_csv` 会把界面拖死；按 mtime 缓存，
     一天只读一次。
 
-    🔴 这是**品种指数**（`RB.SHF`）的收盘，不是具体月份合约的 —— 所以排在
-    昨结算 / 昨收 / 今收**之后**，只在前三级都拿不到时才用。量级对得上，
-    别当精确值。读不到返回 0。
+    🔴 这是**品种指数**（`RB.SHF`）的收盘，不是具体月份合约的 —— 量级对得上，
+    别当精确值。和前几级比它只差一个基差，比「—」强得多。读不到返回 0。
     """
     vari, ex = symbols_info.contract_product(str(symbol or ""))
     if not vari:
         return 0.0
     ex = ex or str(exchange or "").upper()
+    path = _daily_path_of(vari, ex)
+    if not path:
+        return 0.0
     try:
-        path = daily_csv_path(vari.lower(), ex)
         mtime = os.path.getmtime(path)
     except Exception:  # noqa: BLE001 - 没下过这个品种的日线，就当没有
         return 0.0
@@ -677,16 +704,20 @@ def replay_close_pnl(trades, mult_of=None, now: float = 0.0,
     按时间顺序把开仓堆进 FIFO、平仓从对面取，就能还原「这一笔平的是哪一批开仓、
     成本多少」。同一天开的仓算出来是**精确值**，不是估的。
 
-    **成交流拿不到时按成本基准算**（2026-11-23 用户第二次拍板：「平仓盈亏可以
-    根据昨日结算价或者收盘价格来计算，如果获取不到历史成交的话」）。所以 FIFO
-    凑不齐的手数按 `pre_settle_of(sym)` 给的成本基准折算 —— 结算单的逐日盯市
-    口径就是 `（平仓价 − 昨结算价）× 手数 × 乘数`，所以这不是编数。
+    🔴 **主口径改成「平仓价 − 昨收」**（2026-11-29 用户）：「账户透视和交易页面
+    的成交框，里头平仓盈亏列的计算，应该用**平仓价格 − 昨日收盘价格**来算，
+    修正下目前算法」。所以只要 `pre_settle_of(sym)`（现在给的是**昨收**）拿得到，
+    一律按
+        `(平仓价 − 昨收) × 手数 × 乘数 × 方向`
+    算，**不再**走 FIFO 的「平仓价 − 开仓价」—— 那个是整段持仓盈亏，和策略页的
+    「当日盈亏」不是一个口径，两张表摆在一起永远对不上。
+    FIFO 只在昨收拿不到时当兜底（成交流里同日开平仍比「—」强）。
 
-    优先级（越前越准，都是「这笔平仓」的成本）：
-      1. 当日成交流 FIFO（同日开平）—— 精确；
-      2. `est_close_pnl` 已经写好的估算值（持仓开仓均价，只在还有仓时才有）——
-         **不覆盖**：那一份比昨结算更贴这笔交易；
-      3. 成本基准（昨结算 → 昨收 → 今收 → 本地日线昨收，由调用方给）。
+    优先级：
+      1. **昨收基准**（`pre_settle_of`：`pre_close` → 昨结算 → 今收 → 日线昨收）；
+      2. 当日成交流 FIFO（同日开平）—— 昨收拿不到时才用；
+      3. `est_close_pnl` 的持仓开仓均价 —— 更次一级的估算；
+      4. 都没有 ⇒ 留 `None`，界面画「—」。
 
     调用顺序：`est_close_pnl(...)` 之后再调它 —— 它能算的覆盖估算值。
     """
@@ -711,6 +742,7 @@ def replay_close_pnl(trades, mult_of=None, now: float = 0.0,
         if not _is_close_offset(off):
             book.setdefault((sym, mine), []).append([px, vol])
             continue
+        # FIFO 始终要维护（后面还有平仓单要匹配），但**不拿它当结果**
         lots = book.get((sym, opp)) or []
         need, left, cost = vol, vol, 0.0
         while left > 0 and lots:
@@ -721,25 +753,27 @@ def replay_close_pnl(trades, mult_of=None, now: float = 0.0,
             left -= take
             if lot[1] <= 0:
                 lots.pop(0)
-        if left > 0:
-            # 成交流里缺这部分开仓记录（昨仓，或者整个成交流都查不到）。
-            # ① `est_close_pnl` 已经给了估算值 ⇒ 留着，它比昨结算更贴这笔交易
-            if t.get("close_profit") is not None:
-                continue
-            # ② 退回成本基准（昨结算 / 昨收 / 今收 / 本地日线昨收）
-            ps = 0.0
-            if pre_settle_of is not None:
-                try:
-                    ps = float(pre_settle_of(sym) or 0.0)
-                except Exception:  # noqa: BLE001
-                    ps = 0.0
-            if ps <= 0:
-                continue                 # 连基准都没有，宁可留「—」也不编
-            cost += ps * left            # 凑到的那部分按 FIFO，缺的按基准
+        mult = float(fn(sym) or 1.0)
         # 卖出平多：价越高越赚；买入平空：反过来
         sign = 1.0 if mine == "short" else -1.0
-        t["close_profit"] = sign * (px - cost / need) * need * float(fn(sym) or 1.0)
-        done += 1
+        # ① 主口径：平仓价 − 昨收
+        ps = 0.0
+        if pre_settle_of is not None:
+            try:
+                ps = float(pre_settle_of(sym) or 0.0)
+            except Exception:  # noqa: BLE001
+                ps = 0.0
+        if ps > 0:
+            t["close_profit"] = sign * (px - ps) * vol * mult
+            done += 1
+            continue
+        # ② 昨收拿不到 ⇒ 退回 FIFO（同日开平仍精确）
+        if left <= 0 and need > 0:
+            t["close_profit"] = sign * (px - cost / need) * need * mult
+            done += 1
+            continue
+        # ③ 连开仓记录也没有 ⇒ 留住 `est_close_pnl` 的估算值（有就留着）
+        #    `None` 表示估不出来，界面画「—」，**不编 0**
     return done
 
 
@@ -1562,18 +1596,23 @@ class LiveHub:
         return out
 
     def _pre_settle(self, symbol: str) -> float:
-        """平仓盈亏的**成本基准**：昨结算 → 昨收 → 今收 → 本地日线昨收。
+        """平仓盈亏的**成本基准** = 昨日收盘价。
 
-        `replay_close_pnl` 在「成交流凑不齐这笔平仓的开仓记录」时拿它当成本
-        （2026-11-23 用户：「平仓盈亏可以根据昨日结算价或者收盘价格来计算，
-        如果获取不到历史成交的话」）。
+        🔴 口径（2026-11-29 用户定）：「平仓盈亏列的计算，应该用**平仓价格 −
+        昨日收盘价格**来算」。所以 `pre_close` 排第一，**不是** `pre_settlement`：
+        昨结算是「逐日盯市的结算基准」（结算单那个 `CloseProfit`），而用户要的
+        是「今天这一笔赚了多少」，基准得是昨天收盘 —— 和策略页「当日盈亏」
+        同一个口径，两张表才能一眼对上。
 
-        🔴 顺序按**口径正确性**排：`pre_settlement`（昨结算，结算单的逐日盯市
-        基准）→ `pre_close`（昨收）→ `close`（今收，收市后才有值，盘中是 NaN）。
-        盯着的表里没有这个合约时退回主连 quote —— 同品种不同月份的量级一定对得
-        上，比留一个「—」有用；再不行读本地日线的最后一根收盘。
+        退路顺序：
+        1. `pre_close`（昨收，用户要的那个）；
+        2. `pre_settlement`（昨结算）—— 收市后某些源不推 `pre_close` 时才用；
+        3. `close`（今收，收市后才有值，盘中是 NaN）；
+        4. 本地日线最后一根的收盘（`_last_daily_close`）。
 
-        拿不到返回 0（调用方据此不写这一笔），**绝不拿 0 当成本**。
+        天勤盯着表里没有这个合约时退回主连 quote —— 同品种不同月份量级一定对
+        得上，比留一个「—」有用。拿不到返回 0（调用方据此不写这一笔），
+        **绝不拿 0 当成本**。
         """
         q = self._watch.get(symbol)
         if q is None:
@@ -1584,7 +1623,7 @@ class LiveHub:
                 if symbol in (inst, und):
                     q = mq
         if q is not None:
-            for key in ("pre_settlement", "pre_close", "close"):
+            for key in ("pre_close", "pre_settlement", "close"):
                 try:
                     v = float(_qnum(q, key) or 0.0)
                 except Exception:  # noqa: BLE001

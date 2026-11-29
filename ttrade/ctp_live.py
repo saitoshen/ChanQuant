@@ -1068,24 +1068,27 @@ class CtpHub:
         return variety_exchange("".join(ch for ch in ins if ch.isalpha()))
 
     def _pre_settle(self, instrument: str) -> float:
-        """平仓盈亏的**成本基准**：昨结算价 → 昨收 → 当日收盘价 → 本地日线昨收。
+        """平仓盈亏的**成本基准** = 昨日收盘价。
+
+        🔴 口径（2026-11-29 用户）：「平仓盈亏列的计算，应该用**平仓价格 − 昨日
+        收盘价格**来算」。所以 `pre_close` 排第一，**不是** `pre_settle`：
+        昨结算是「逐日盯市的结算基准」，而用户要的是「今天这一笔赚了多少」，
+        基准得是昨天收盘 —— 和策略页「当日盈亏」同一个口径。
 
         `replay_close_pnl` 在「成交流凑不齐这笔平仓的开仓记录」时拿它当成本
         （2026-11-23 用户：「平仓盈亏可以根据昨日结算价或者收盘价格来计算，
-        如果获取不到历史成交的话」）。
+        如果获取不到历史成交的话」）；2026-11-29 之后它是**主口径**，不再只是
+        兜底。
 
-        🔴 顺序按**口径正确性**排，不是按好拿排：
-        1. `pre_settle`（CTP 的 `PreSettlementPrice`）—— 结算单的逐日盯市基准；
-        2. `pre_close`（`PreClosePrice`）—— 昨收，用户说的「收盘价格」；
-        3. `close`（`ClosePrice`）—— 当日收盘价，**只有收市后才有值**，盘中是 0；
-        4. 本地日线最后一根的收盘 —— 行情没订上/柜台不推行情时的最后兜底。
+        退路：`pre_close`（昨收）→ `pre_settle`（昨结算）→ `close`（今收，收市后
+        才有值，盘中是 0）→ 本地日线最后一根的收盘。
 
         拿不到返回 0（调用方据此不写这一笔），**绝不拿 0 当成本**。
         """
         ins = ctp_instrument(instrument)
         if not ins:
             return 0.0
-        for key in ("pre_settle", "pre_close", "close"):
+        for key in ("pre_close", "pre_settle", "close"):
             if self.md is None:
                 break
             try:

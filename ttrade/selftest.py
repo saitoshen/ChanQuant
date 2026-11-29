@@ -16593,15 +16593,19 @@ def _run() -> tuple[bool, list[str]]:
           _trade_pnl_quote)
 
     def _close_pnl_replay():
-        """重新登录后「平仓盈亏」不许整列变 0/—（2026-11-23 用户）。
+        """成交框的「平仓盈亏」列：主口径 **平仓价 − 昨收**。
 
-        `est_close_pnl` 靠持仓的开仓均价倒推，而那份缓存只在内存里：程序一重启
-        就空，**已经平掉的仓**在持仓表里也没有均价 ⇒ 那一列全变 `None`（画「—」），
-        界面看着像「平仓盈亏归 0」。真正的数据在当日成交流里（CTP 走
-        `ReqQryTrade`），按时间 FIFO 就能还原。
+        2026-11-23 用户报「重新登录后平仓盈亏全归 0/—」时，做法是拿当日成交流
+        按 FIFO 还原「这一笔平的是哪批开仓」（`est_close_pnl` 靠持仓均价，重启后
+        缓存是空的，已经平掉的仓连均价都没有）。
+
+        2026-11-29 用户改口径：「账户透视和交易页面的成交框，里头平仓盈亏列的
+        计算，应该用**平仓价格 − 昨日收盘价格**来算，修正下目前算法」。FIFO 给的
+        是「平仓价 − 开仓价」＝整段持仓盈亏，和策略页的「当日盈亏」不是一个口径。
+        所以现在：**昨收拿得到就一律按昨收**，FIFO 只在昨收拿不到时兜底。
 
         这些断言全是「算错了也不会报错、只会显示一个看着合理的数」的：
-        方向符号、部分平仓的加权成本、跨零点排序、平昨的盯市基准。
+        方向符号、加权成本、跨零点排序、平昨的盯市基准、裸合约能不能认出来。
         """
         from ttrade.ctp_live import CtpHub
         from ttrade.tqlive import (_last_daily_close, _trade_time_key,
@@ -16668,9 +16672,10 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(f"平昨的盯市口径算错：{trs[0]['close_profit']}"
                                "（应 (3550−3500)×1×10 = 500）")
 
-        # ---- ⑥ 成交流凑不齐（只开到 1 手却平 2 手）⇒ 缺的那手按基准价补，
-        #         凑到的那手仍按 FIFO。用户 2026-11-23：「平仓盈亏可以根据昨日
-        #         结算价或者收盘价格来计算，如果获取不到历史成交的话」
+        # ---- ⑥ 🔴 给了昨收就**一律按昨收**，不再混 FIFO
+        #         2026-11-29 用户：「平仓盈亏列的计算，应该用平仓价格−昨日收盘
+        #         价格来算，修正下目前算法」。以前是「凑到的手数按 FIFO、缺的按
+        #         基准」混着算，算出来的数既不是当日盈亏也不是整段盈亏。
         trs = [{"trade_id": "1", "symbol": "SHFE.rb2601", "direction": "SELL",
                 "offset": "CLOSETODAY", "price": 3550.0, "volume": 2,
                 "time": "10:00:00", "close_profit": None},
@@ -16678,19 +16683,28 @@ def _run() -> tuple[bool, list[str]]:
                 "offset": "OPEN", "price": 3400.0, "volume": 1,
                 "time": "09:01:00", "close_profit": 0.0}]
         replay_close_pnl(trs, mult, pre_settle_of=lambda _s: 3500.0)
-        # 成本 = 3400×1（FIFO）+ 3500×1（基准）= 6900 ⇒ (3550 − 3450)×2×10
-        if trs[0]["close_profit"] is None or abs(trs[0]["close_profit"] - 2000.0) > 1e-6:
-            raise RuntimeError(f"成交流缺一块时没按基准价补齐：{trs[0]['close_profit']}"
-                               "（应 3400 那手按 FIFO、缺的手按 3500，得 2000）")
+        want6 = (3550.0 - 3500.0) * 2 * 10       # 全按昨收，不管成交流凑不齐
+        if trs[0]["close_profit"] is None or abs(trs[0]["close_profit"] - want6) > 1e-6:
+            raise RuntimeError(
+                f"给了昨收就该全按昨收算（{want6}），实际 {trs[0]['close_profit']}"
+                "（不许再混 FIFO 的 3400）")
 
-        # ---- ⑦ `est_close_pnl` 已经估出来的值**不许被覆盖**（持仓开仓均价
-        #         比昨结算更贴这笔交易，只有在还有仓时才拿得到）
+        # ---- ⑦ 昨收口径**覆盖** est 的持仓开仓均价（那是开仓价口径，不是当日）
         trs = [{"trade_id": "1", "symbol": "SHFE.rb2601", "direction": "SELL",
                 "offset": "CLOSE", "price": 3550.0, "volume": 2,
                 "time": "10:00:00", "close_profit": 250.0}]
         replay_close_pnl(trs, mult, pre_settle_of=lambda _s: 3500.0)
+        if abs(trs[0]["close_profit"] - 1000.0) > 1e-6:
+            raise RuntimeError(
+                f"昨收口径没覆盖 est 的开仓均价：{trs[0]['close_profit']}"
+                "（应 (3550−3500)×2×10 = 1000）")
+        # ⑦b 昨收拿不到 ⇒ 才留住 est 那个数（比「—」强）
+        trs = [{"trade_id": "1", "symbol": "SHFE.rb2601", "direction": "SELL",
+                "offset": "CLOSE", "price": 3550.0, "volume": 2,
+                "time": "10:00:00", "close_profit": 250.0}]
+        replay_close_pnl(trs, mult, pre_settle_of=lambda _s: 0.0)
         if abs(trs[0]["close_profit"] - 250.0) > 1e-6:
-            raise RuntimeError(f"把 est 的估算值盖掉了：{trs[0]['close_profit']}")
+            raise RuntimeError(f"昨收拿不到时把 est 的值弄丢了：{trs[0]['close_profit']}")
 
         # ---- ⑧ 连基准都没有 ⇒ 宁可留「—」，不许按 0 价成本编一个
         trs = [{"trade_id": "1", "symbol": "SHFE.rb2601", "direction": "SELL",
@@ -16738,6 +16752,17 @@ def _run() -> tuple[bool, list[str]]:
                     f"本地日线昨收读错了：{lc}（库里最后一根是 {_want}）")
         if _last_daily_close("SHFE.zzzz9999") != 0.0:
             raise RuntimeError("没有日线文件的品种该返回 0，不许瞎猜")
+        # ⑩b 🔴 裸合约（不带交易所）也要认出来。天勤有些回报的 `instrument_id`
+        #      是光秃秃的 `SR701`，`contract_product()` 摘出 `("SR","")` ⇒ 拼成
+        #      `sr_.csv`（不存在）⇒ 昨收恒 0 ⇒ 平仓盈亏全变「—」。
+        #      2026-11-29 用户：「天勤账户的 SR 平仓现在显示为 −，正确应该是
+        #      可以计算出来的」。
+        _bare = _last_daily_close("rb2601")
+        _full2 = _last_daily_close("SHFE.rb2601")
+        if _full2 > 0 and abs(_bare - _full2) > 1e-9:
+            raise RuntimeError(
+                f"裸合约拿不到同一份日线收盘：rb2601 → {_bare}，"
+                f"SHFE.rb2601 → {_full2}（SR 显示「—」就是这么来的）")
 
         # ---- ⑧ CTP 的成交表**不许**在 replay 之前截断到 200 笔
         src = {}
@@ -16761,11 +16786,12 @@ def _run() -> tuple[bool, list[str]]:
                                f"{one[0]['offset'] if one else '—'}")
 
         return ("平仓盈亏倒推：同日开→平 1000 元、分批开仓按 FIFO 加权、平空符号 +、"
-                "缺开仓记录按基准价补齐（3400/FIFO + 3500/基准 ⇒ 2000）、平昨盯市 500、"
-                "est 的估算值不被覆盖、没基准宁可留「—」、本地日线昨收兜底、"
-                "夜盘跨零点 21:05 的仓先平（1000），CTP 成交倒推前不截断")
+                "给了昨收就全按 (平仓价−昨收) 算（覆盖 FIFO 与 est）且昨收拿不到时"
+                "留住 est、平昨盯市 500、没基准宁可留「—」、本地日线昨收兜底"
+                "（裸合约 SR701 也认）、夜盘跨零点 21:05 的仓先平（1000）、"
+                "CTP 成交倒推前不截断")
 
-    check("重新登录后的平仓盈亏（成交流 FIFO + 昨结算/昨收兜底）", _close_pnl_replay)
+    check("重新登录后的平仓盈亏（主口径：平仓价 − 昨收）", _close_pnl_replay)
 
     def _one_session() -> str:
         """一个账户一条会话（2026-11-23 融航「两块功能脱节」的彻底解法）。
