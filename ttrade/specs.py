@@ -27,17 +27,51 @@ _INDEX = ("IF", "IH", "IC", "IM")
 
 _mult_cache: dict[str, float] = {}
 
+#: 品种 → 交易所（`exchange` 缺失时按目录扫出来的结果）
+_ex_cache: dict[str, str] = {}
+
+
+def _exchange_of(symbol: str, root: str) -> str:
+    """品种 → 交易所。**`exchange` 传空时**从 `{SYMBOL}_{EXCHANGE}.csv` 的文件名认。
+
+    🔴 为什么必须能容错（2026-11-29 用户：「白糖的平仓盈亏显示 28，不对，是不是
+    少算了乘数?」）：28 = (5221−5217)×7×**1**，正是乘数退成了 1 的样子。
+    天勤有些回报里的 `instrument_id` 是光秃秃的 `SR701`，拆出来品种 `SR`、
+    交易所 `""`，文件名拼成 `SR_.csv`（不存在）⇒ 乘数兜底 1.0 ⇒ 手数×价格
+    整整少算一个数量级（白糖 10 吨/手）。
+
+    仓库里这些文件的命名本身就是「品种_交易所」，扫一眼就精确了；认不出来
+    返回空串，调用方照旧兜底。
+    """
+    if symbol in _ex_cache:
+        return _ex_cache[symbol]
+    import glob
+
+    got = sorted(glob.glob(os.path.join(root, f"{symbol}_*.csv")))
+    ex = ""
+    if got:
+        tail = os.path.basename(got[0])[len(symbol) + 1:-4]
+        if tail and tail.replace("_", "").isalpha():
+            ex = tail.upper()
+    _ex_cache[symbol] = ex
+    return ex
+
 
 def multiplier(symbol: str, exchange: str, root: str | None = None) -> float:
     """合约乘数（每手多少单位）。查不到时返回 1.0。
 
     取最近 500 根的中位数：单根会被停板、结算价、成交额单位误差影响，中位数
     不受个别异常值干扰。成交额单位是**万元**（Tushare `fut_daily` 口径）。
+
+    `exchange` 为空时按**目录里的文件名**认交易所，见 `_exchange_of` ——
+    天勤 / CTP 有些回报只给裸合约代码（`SR701`），不认这一步乘数会退成 1.0。
     """
+    root = root or data_dir("cn")
+    if not exchange:
+        exchange = _exchange_of(symbol, root)
     key = f"{symbol}_{exchange}"
     if key in _mult_cache:
         return _mult_cache[key]
-    root = root or data_dir("cn")
     path = os.path.join(root, f"{key}.csv")
     if not os.path.exists(path):
         return 1.0
@@ -79,3 +113,4 @@ def per_lot_margin(symbol: str, exchange: str, price: float, mult: float = 0.0) 
 
 def clear_cache() -> None:
     _mult_cache.clear()
+    _ex_cache.clear()

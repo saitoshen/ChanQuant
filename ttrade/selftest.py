@@ -16608,7 +16608,7 @@ def _run() -> tuple[bool, list[str]]:
         方向符号、加权成本、跨零点排序、平昨的盯市基准、裸合约能不能认出来。
         """
         from ttrade.ctp_live import CtpHub
-        from ttrade.tqlive import (_last_daily_close, _trade_time_key,
+        from ttrade.tqlive import (_last_daily_close, _mult_of, _trade_time_key,
                                    replay_close_pnl)
 
         def mult(_s):
@@ -16764,6 +16764,17 @@ def _run() -> tuple[bool, list[str]]:
                 f"裸合约拿不到同一份日线收盘：rb2601 → {_bare}，"
                 f"SHFE.rb2601 → {_full2}（SR 显示「—」就是这么来的）")
 
+        # ⑩c 🔴 裸合约的**乘数**也要认出来。用户 2026-11-29：「白糖的平仓盈亏
+        #      显示 28，不对，是不是少算了乘数?」—— 28 = (5221−5217)×7×**1**，
+        #      正是乘数退成 1 的样子（白糖 10 吨/手，该是 280）。
+        _m_full = _mult_of("CZCE.SR701")
+        for _s in ("SR701", "SR"):
+            _m = _mult_of(_s)
+            if abs(_m - _m_full) > 1e-9:
+                raise RuntimeError(
+                    f"裸合约乘数退成了 {_m}（{_s}），带交易所是 {_m_full} —— "
+                    "平仓盈亏会整整小一个数量级（白糖 28 而不是 280）")
+
         # ---- ⑧ CTP 的成交表**不许**在 replay 之前截断到 200 笔
         src = {}
         for i in range(205):
@@ -16788,7 +16799,7 @@ def _run() -> tuple[bool, list[str]]:
         return ("平仓盈亏倒推：同日开→平 1000 元、分批开仓按 FIFO 加权、平空符号 +、"
                 "给了昨收就全按 (平仓价−昨收) 算（覆盖 FIFO 与 est）且昨收拿不到时"
                 "留住 est、平昨盯市 500、没基准宁可留「—」、本地日线昨收兜底"
-                "（裸合约 SR701 也认）、夜盘跨零点 21:05 的仓先平（1000）、"
+                "（裸合约 SR701 也认、乘数不退化）、夜盘跨零点 21:05 的仓先平（1000）、"
                 "CTP 成交倒推前不截断")
 
     check("重新登录后的平仓盈亏（主口径：平仓价 − 昨收）", _close_pnl_replay)
