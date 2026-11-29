@@ -1610,6 +1610,7 @@ def _run() -> tuple[bool, list[str]]:
         # ① K 线内：加载首轮把回测末态补进 target（signal × 开仓手数）
         st = SR.SlotState(cfg=mk("t-ib", "sbbox_ib", sizing="fixed", volume=1))
         st.running, st.signal, st.lots, st.target = True, -1, 32, 0
+        st.sig_ok = True                   # signal 已由数据算出（否则不落定基线）
         f._seed_theo(st)                   # 盘中还没碰到触发价，target 本来是 0
         got = f._theo_qty(st)
         if got != -32 or int(st.target) != -32:
@@ -1723,6 +1724,7 @@ def _run() -> tuple[bool, list[str]]:
         st.running, st.underlying = True, "SHFE.rb2701"
         st.signal, st.lots, st.theo_lots = -1, 8, 8
         st.ib_armed, st.ib_entry_short, st.ib_stop_dist = True, 3300.0, 20.0
+        st.sig_ok = True                   # 信号已由数据算出（否则不落定基线）
 
         f = _Fake(px=3290.0)               # 跌破空头触发价
         # 加载首轮：target 还是 0（没触发过），按回测末态补成 -8
@@ -4246,16 +4248,38 @@ def _run() -> tuple[bool, list[str]]:
     check("账户配置 .cqa 往返", _account_bundle)
 
     def _theory_realized_persist():
-        """当日已落袋：跨日从**回测交易记录**重算，日内增量，不落盘。
+        """当日已落袋：**回测底数 + 内存里的当日流水**（2026-11-29 定稿）。
 
         用户 11-26 反馈：碳酸锂两条 + 原油一条，当天都平过仓，三格仍全是 +0；
-        11-28 进一步定稿：「real_day 也不需要持久化，从策略的回测记录里头
-        完全可以算出当日的盈亏」。
+        11-28 定过「从回测记录里完全算得出来」；11-29 又一步步收紧：
 
-        钉三件事：
-          ① 跨日首次读 → `_today_realized_from_backtest()` 给的底数；
-          ② 本进程新平仓 → 在底数上增量（按昨收 1000，不是开仓价 1100）；
-          ③ 磁盘上不再写 `_realized`，重启只重算底数，不会重复累加。
+        - 「策略实盘加载后实时的当日开仓平仓要记录下来，以供显示当日盈亏？」
+        - 「不然的话，还需要重跑一遍回测太慢了」
+        - 「不要用 json 这种持久化设计 …… 每次重启加载都会读取到正确的理论流水」
+        - 「就是只用管理论的，不用管实际的成交情况」
+        - 「只管理论的，设计也比较简单些，不需要那么多降级等设计」
+
+        于是只剩两份东西相加，**纯内存、磁盘上一份都没有**：
+
+        | 什么时候 | 谁给 |
+        |---|---|
+        | 加载后第一次读 / 换交易日 | `_today_realized_from_backtest` 跑一次拼接帧 |
+        | 本进程新发出的平仓 | `_note_order_close` 用发单价记一条内存腿 |
+
+        原来的「日内增量」那套（目标一变就按**最新价**记一笔）删掉了 —— 白糖
+        那一笔就是这么记成 0 的（目标 20:42 翻平，21:00 才成交在 5221）；连带
+        `theo_book_qty` / `close_pend` 那套「待结算」交接也删了，旧仓只认
+        `based_target`。
+
+        钉六件事：
+          ① 没流水 ⇒ 回测底数，且这条兜底只跑一次（同一份帧不重跑）；
+          ② 目标翻平但**没发单** ⇒ 已落袋一个数都不许动；
+          ③ 发单出口 `_note_order_close` ⇒ 按发单价记一条内存腿；若帧里已经有
+             这一天，回测那份底数里**就是这一笔** ⇒ 作废底数、改记腿（不重复计），
+             同一天的第二笔起正常累加；
+          ④ 重启 ⇒ 内存腿没了，底数由拼接帧重算（不靠任何落盘文件）；
+          ⑤ 跨交易日 ⇒ 流水过期，重新算；
+          ⑥ 取不到昨收 ⇒ 退回建仓价兜底，绝不记成 0。
         """
         from ttrade import daylimit
         from ttrade import strategy_runner as R
@@ -4293,6 +4317,9 @@ def _run() -> tuple[bool, list[str]]:
             def forget(self, account, sid):
                 self.data.get(account, {}).pop(sid, None)
 
+        def boom(*a, **k):
+            raise RuntimeError("回测兜底又跑了一遍（用户 11-29：太慢）")
+
         try:
             R.positionbook = _PB()
             R.positionbook.data.clear()
@@ -4316,76 +4343,129 @@ def _run() -> tuple[bool, list[str]]:
             run, st = make()
             # 桩掉回测取数：底数由回测交易记录给，这里只验「拿它当初值」
             bt_base = 777.0
-            run._today_realized_from_backtest = lambda s: bt_base
+            # 底数取数现在返回 `(数值, 数据到哪天)`：这里连「到哪天」一起桩掉 ——
+            # 给今天 ⇒ 这份底数算「已覆盖当天」，`_note_order_close` 才会按
+            # 「帧里已经有这一笔」把底数作废（③ 那条断言就是这么来的）
+            run._today_realized_from_backtest = lambda s, t="": (
+                bt_base, daylimit.trading_day())
             st.underlying = "SHFE.rb2701"       # 让昨收走 _Q.pre_close=1000
             mult = run._volume_multiple(st)
             if mult <= 0:
                 raise RuntimeError("RB 乘数读不到")
 
-            # 今天开 2 手多 @1100，再一把全平 @1200 —— 账本均价故意是空的
-            # 昨收 1000 ≠ 开仓 1100 ⇒ 期望值按昨收算，退回开仓价就会被这条抓到
             st.cost.clear()
+            st.based_target = 2             # 已经按 +2 手发过单（加载首轮播种的结果）
             st.target = 2
             st.theo_px, st.theo_sig = 1100.0, 1
             st.theo_day = daylimit.trading_day()
             run._slot_pnl(st)               # 首次读：取回测底数 + 起基准
             if abs(st.real_day - bt_base) > 1e-6:
                 raise RuntimeError(f"没拿回测交易记录当底数：{st.real_day}")
+            # ① 兜底只跑一次：同一份帧再读一次不许再去碰回测
+            run._today_realized_from_backtest = boom
+            run._slot_pnl(st)
+            if abs(st.real_day - bt_base) > 1e-6:
+                raise RuntimeError(f"同一份帧又跑了一遍回测：{st.real_day}")
 
+            # ② 目标翻平但没发单 ⇒ 已落袋不动（平仓价还不知道）
             st.target = 0
-            run._slot_pnl(st)               # 全平 ⇒ 在底数上按昨收记一笔
-            want = (1200.0 - 1000.0) * 2 * mult
-            if abs(st.real_day - (bt_base + want)) > 1e-6:
+            run._slot_pnl(st)
+            if abs(st.real_day - bt_base) > 1e-6:
                 raise RuntimeError(
-                    f"平仓盈亏要按昨收记（不是开仓价）：{st.real_day} ≠ {bt_base + want}")
+                    f"目标翻平不等于成交，不许按最新价记已落袋：{st.real_day}")
             if st.cost:
                 raise RuntimeError("读账本均价了 —— 已落袋必须是理论口径")
             if R.positionbook.data:
-                raise RuntimeError(f"real_day 又写到盘上了：{R.positionbook.data}")
+                raise RuntimeError(f"real_day 又写到 positionbook 上了：{R.positionbook.data}")
 
-            # 重启：磁盘上没有底数，新 runner 只会重新从回测拿一次，不重复累加
+            # ③ 发单出口：按**发单价**记一条内存腿，且**不许和底数重复计**
+            #    （帧已经长到这一天 ⇒ 回测那份底数里就是这一笔 ⇒ 作废底数、改记腿）
+            want = (1200.0 - 1000.0) * 2 * mult
+            run._note_order_close(st, -2, 1200.0)
+            closes = [x for x in st.real_legs if x.get("kind") == "close"]
+            if len(closes) != 1 or abs(closes[0]["px"] - 1200.0) > 1e-9:
+                raise RuntimeError(f"没按发单价记成一条平仓腿：{st.real_legs}")
+            if st.real_base:
+                raise RuntimeError(
+                    f"帧里已经有这一天了，底数必须作废（否则同一笔算两遍）："
+                    f"{st.real_base}")
+            if abs(st.real_day - want) > 1e-6:
+                raise RuntimeError(
+                    f"已落袋要按发单价算（昨收 1000，不叠回测底数）："
+                    f"{st.real_day} ≠ {want}")
+            if st.day_extra != daylimit.trading_day():
+                raise RuntimeError(f"平仓成交的交易日没记上：{st.day_extra}")
+
+            # ③b 同一天再平一笔：只累加，不许再作废一次
+            #     （作废只针对「帧里那一笔」= 本日第一笔，之后的都是新账）
+            st.based_target, st.target = -2, 0
+            run._note_order_close(st, 2, 1180.0)
+            want2 = want + (1180.0 - 1000.0) * 2 * mult * -1
+            if abs(st.real_day - want2) > 1e-6:
+                raise RuntimeError(
+                    f"同日第二笔没累加（空头方向别搞反）：{st.real_day} ≠ {want2}")
+
+            # ④ 重启：当日流水只在内存里、磁盘上一份都没有 ⇒ 由拼接帧回测重算底数
             run2, st2 = make()
-            run2._today_realized_from_backtest = lambda s: bt_base
+            run2._today_realized_from_backtest = lambda s, t="": (
+                want, daylimit.trading_day())
             st2.underlying = "SHFE.rb2701"
-            st2.target = 2
-            st2.theo_px, st2.theo_sig = 1100.0, 1
-            st2.theo_day = daylimit.trading_day()
-            run2._slot_pnl(st2)
-            if abs(st2.real_day - bt_base) > 1e-6:
-                raise RuntimeError(f"重启后重复累加了：{st2.real_day} ≠ {bt_base}")
-            if st2.real_day_of != daylimit.trading_day():
-                raise RuntimeError(f"交易日没打上：{st2.real_day_of}")
-
-            # 跨交易日：底数按新的一天重算（这里桩成 0），昨天那笔不带来
-            st2.real_day_of = "2000-01-01"
-            run2._today_realized_from_backtest = lambda s: 0.0
             st2.target = 0
             run2._slot_pnl(st2)
             if abs(st2.real_day - want) > 1e-6:
-                raise RuntimeError(f"跨交易日没重算底数：{st2.real_day} ≠ {want}")
+                raise RuntimeError(
+                    f"重启后没从拼接帧重算底数：{st2.real_day} ≠ {want}")
+            if st2.real_legs:
+                raise RuntimeError(
+                    f"重启后内存腿该是空的（当日流水不落盘）：{st2.real_legs}")
+            if st2.real_day_of != daylimit.trading_day():
+                raise RuntimeError(f"交易日没打上：{st2.real_day_of}")
 
-            # 兜底：刚加载、underlying 还没推来时取不到昨收，退回开仓价，
-            # 绝不能记成 0（11-26 那三条「平仓盈亏为 0」的坑）
-            R.positionbook.data.clear()      # 内存账本按 sid 共享，先清掉上一场景
+            # ⑤ 跨交易日：帧前进了一天，昨天那些流水必须自动失效
+            import pandas as _pd2
+
+            run2._klines[run2._skey(st2.cfg)] = _pd2.DataFrame({
+                "datetime": [int(_pd2.Timestamp("2026-12-01 00:00",
+                                                tz="Asia/Shanghai").value)],
+            })
+            getattr(run2, "_asof_cache", {}).clear()
+            st2.day_extra = ""
+            st2.real_day_of = ""
+            run2._today_realized_from_backtest = lambda s, t="": (
+                0.0, daylimit.trading_day())
+            run2._slot_pnl(st2)
+            if abs(st2.real_day) > 1e-9:
+                raise RuntimeError(
+                    f"换交易日后旧流水没失效（该 0）：{st2.real_day}")
+            if run2._day_td(st2) != "2026-12-01":
+                raise RuntimeError(f"当日没跟着帧走：{run2._day_td(st2)}")
+
+            # ⑥ 取不到昨收：退回建仓价，绝不记成 0
             run3, st3 = make()
-            run3._today_realized_from_backtest = lambda s: 0.0
+            run3._today_realized_from_backtest = lambda s, t="": (
+                0.0, daylimit.trading_day())
             st3.underlying = ""
+            st3.based_target = 2
             st3.target = 2
             st3.theo_px, st3.theo_sig = 1100.0, 1
             st3.theo_day = daylimit.trading_day()
             run3._slot_pnl(st3)
             st3.target = 0
-            run3._slot_pnl(st3)
+            run3._slot_pnl(st3)             # 目标翻平但没发单 ⇒ 已落袋一个数都不许动
+            if abs(st3.real_day) > 1e-9:
+                raise RuntimeError(
+                    f"目标翻平不等于成交，没发单就不许记：{st3.real_day}")
+            run3._note_order_close(st3, -2, 1200.0)
             fallback = (1200.0 - 1100.0) * 2 * mult
             if abs(st3.real_day - fallback) > 1e-6:
                 raise RuntimeError(f"没昨收时的兜底丢了：{st3.real_day} ≠ {fallback}")
         finally:
             R.positionbook = old_pb
 
-    check("当日已落袋：回测记录重算 + 日内增量 + 不落盘", _theory_realized_persist)
+    check("当日已落袋：回测底数（只跑一次） + 内存当日流水", _theory_realized_persist)
 
     def _realized_from_backtest_records():
-        """真跑一遍 `_today_realized_from_backtest`：只认今天的已平仓记录。"""
+        """真跑一遍 `_today_realized_from_backtest`：三块数据源按顺序退。"""
         import pandas as pd
         from types import SimpleNamespace as NS
 
@@ -4407,42 +4487,202 @@ def _run() -> tuple[bool, list[str]]:
 
         r = R.PortfolioRunner.__new__(R.PortfolioRunner)
         r._child_of, r._cross = {}, {}
+        r._log_fn = None                      # `_log` 要它；最小构造别忘
         r._is_ml = lambda cfg: False
         r._skey = lambda cfg: "k"
         r._klines = {"k": [1]}
-        r._signal_frame = lambda st, kl: pd.DataFrame({"close": [1.0]})
+
+        def _frame(*a, **k):
+            # 「本地库 + 天勤补的 + 实时」三块拼出来的帧：末根就是今天那根
+            return pd.DataFrame({"close": [1.0, 1.0]},
+                                index=pd.DatetimeIndex([f"{today} 09:00",
+                                                        f"{today} 10:00"]))
+
+        r._signal_frame = _frame
         r._with_aux = lambda st, df: df
         r._period_extra = lambda st, fc: {}
         r._pre_px = lambda sym: 1000.0
         r._volume_multiple = lambda st: 10
+        # 补数是副作用、会联网，这里一律桩掉；`_wake_hist_topup` 单独有 check
+        r._wake_hist_topup = lambda st_, df_, td_: False
 
         cfg = SStore.StrategyConfig(sid="bt", name="bt", period="1d",
                                     family="factor", factor_mode="single",
                                     factor_keys=["x"])
         st = R.SlotState(cfg=cfg)
         st.underlying = "SHFE.rb2701"
+        # 「订阅上了」的标志：`_signal_frame` 正常算完一轮会置真。这里桩掉了
+        # 那个函数，得手工给 —— 否则 `_live_frame_ok` 恒假，日志措辞会跑偏。
+        st.frame_ok = True
 
         old_run = replay.run
+        old_load = R.tqdata.load_main
+        today_ts = pd.Timestamp(f"{today} 10:00")
+
+        def _load_fresh(*a, **k):
+            # 「天勤补进库的历史，已经补到最新状态」—— 库尾就是今天那根
+            return pd.DataFrame({"close": [1.0, 1.0]},
+                                index=pd.DatetimeIndex([today_ts - pd.Timedelta("1h"),
+                                                        today_ts]))
+
+        def _load_stale(*a, **k):
+            # 库尾还停在上一交易日（后台补数没跑完 / 网络不通）。
+            # 🔴 用一个**明确早于今天**的日期，别拿 `today - 2d` 推 —— 周末那段
+            # `daylimit.trading_day` 会把它归到下一个工作日，用例自己就飘了。
+            return pd.DataFrame({"close": [1.0, 1.0]},
+                                index=pd.DatetimeIndex(["2000-01-03 10:00",
+                                                        "2000-01-04 10:00"]))
+
         try:
             replay.run = lambda cfg_, df, **kw: NS(
                 res=NS(trades=[t_today, t_old, t_open]))
             want = (1200.0 - 1000.0) * 2 * 10
-            got = r._today_realized_from_backtest(st)
+
+            # ① 实时帧在 ⇒ 三块齐全，末根就是今天 ⇒ 底数可信、照常缓存
+            got, seen = r._today_realized_from_backtest(st)
             if abs(got - want) > 1e-6:
                 raise RuntimeError(
                     f"只该算今天那笔已平仓（{want}），实际 {got}")
-            # 跨日第一次读要把这个数当底数，并打上交易日
+            if seen != today:
+                raise RuntimeError(f"帧末交易日判错：{seen!r} ≠ {today!r}")
             st.real_day_of = ""
             if abs(r._realized_today(st) - want) > 1e-6:
                 raise RuntimeError("跨日首次读没拿回测底数")
             if st.real_day_of != today:
                 raise RuntimeError(f"交易日没打上：{st.real_day_of}")
+            if st.real_base_td != today:
+                raise RuntimeError(
+                    f"有实时帧却没打帧末交易日（{st.real_base_td!r}）—— "
+                    "下一轮会白重算一遍")
+
+            # ② 🔴 行情没订阅上 ⇒ 退到「天勤补进库的历史」，**照样算得出**。
+            #    用户 2026-11-29：「行情没有订阅上，但是从天勤补历史行情就可以
+            #    算出要平仓，所以没订阅上或者帧降级不能直接退成 0，还是可以算上的。
+            #    补历史行情和订阅也是两种情况。」
+            r._klines = {}
+            st.real_day_of = ""
+            st.real_base = 0.0
+            st.real_base_td = ""
+            st.real_base_at = 0.0
+            R.tqdata.load_main = _load_fresh
+            if abs(r._realized_today(st) - want) > 1e-6:
+                raise RuntimeError("帧没就绪、但历史读得到 —— 这时也必须算得出来")
+            if st.real_day_of != today:
+                raise RuntimeError(f"历史兜底算出了数却没记交易日：{st.real_day_of}")
+            # ②a 天勤把库补到了「最新状态」（库尾就是今天）⇒ 这份底数跟实时帧
+            #     那份等价，**该缓存**。用户原话：「天勤能补历史也可以补充到最新
+            #     状态，所以天勤能补历史，数据就已经比较完整了，应该算。」
+            if st.real_base_td != today:
+                raise RuntimeError(
+                    f"天勤补的库已经到了 {today}，底数却不肯缓存"
+                    f"（{st.real_base_td!r}）—— 会每 {R.BASE_RECHECK:g} 秒白重算")
+
+            # ②b 库尾还停在上一交易日 ⇒ 算得出历史部分，但这天有没有平仓还看不见，
+            #     **不许**打帧末交易日（留着让 `BASE_RECHECK` 之后重算 + 催补数）
+            R.tqdata.load_main = _load_stale
+            st.real_day_of = ""
+            st.real_base = 0.0
+            st.real_base_td = ""
+            st.real_base_at = 0.0
+            r._realized_today(st)
+            if st.real_base_td:
+                raise RuntimeError(
+                    f"库尾没到当天却打了帧末交易日（{st.real_base_td!r}）—— "
+                    "这一天再也不会重算了")
+
+            # ③ 库也读不到 ⇒ 才允许返回 None，且**不许**写 `real_day_of`
+            #    （2026-11-29 白糖「当日盈亏还是 0」：加载那一刻 `_klines` 还没有
+            #     这条策略的帧，底数被当成 0 缓存下来，一整天再也不重算）
+            def _boom(*a, **k):
+                raise FileNotFoundError("没有 SHFE.rb2701 的 1d 数据")
+
+            R.tqdata.load_main = _boom
+            st.real_day_of = ""
+            st.real_base = 0.0
+            st.real_base_td = ""
+            st.real_base_at = 0.0
+            r._realized_today(st)
+            if st.real_day_of:
+                raise RuntimeError(
+                    f"行情和历史都拿不到也把交易日打上了（{st.real_day_of}）—— "
+                    "这一整天就钉死在 0 了")
+            _none, _ = r._today_realized_from_backtest(st)
+            if _none is not None:
+                raise RuntimeError("算不出来时必须返回 None，不能返回 0")
+
+            # ④ 帧回来了 ⇒ 下一轮就能自己补上，不用重启
+            R.tqdata.load_main = _load_fresh
+            r._klines = {"k": [1]}
+            if abs(r._realized_today(st) - want) > 1e-6:
+                raise RuntimeError("行情回来后没自动把底数补上")
+            if st.real_day_of != today:
+                raise RuntimeError(f"补上之后交易日没打上：{st.real_day_of}")
+            if st.real_base_td != today:
+                raise RuntimeError(
+                    f"帧回来后底数仍未拿到帧背书（{st.real_base_td!r}）—— "
+                    "会一直按时间重算")
         finally:
             replay.run = old_run
+            R.tqdata.load_main = old_load
 
-        return "回测记录只取今天已平仓的笔数，按(平仓价−昨收)×手数×乘数×方向求和"
+        return ("三块数据源按序退：实时帧 > 天勤补进库的历史 > 无（None）；"
+                "按「数据长到哪天」判能不能缓存，不看有没有实时帧")
 
     check("当日已落袋：回测交易记录取数口径", _realized_from_backtest_records)
+
+    def _wake_hist_topup():
+        """帧没长到当天 ⇒ 叫一次后台补数；已经覆盖当天 ⇒ 一次都不叫。"""
+        import pandas as pd
+        from types import SimpleNamespace as NS
+
+        from ttrade import daylimit
+        from ttrade import live_data
+        from ttrade import strategy_runner as R
+
+        today = daylimit.trading_day()
+        r = R.PortfolioRunner.__new__(R.PortfolioRunner)
+        r._child_of, r._cross = {}, {}
+        r._log_fn = None
+        r._skey = lambda cfg: "k"
+        cfg = NS(sid="bt", name="bt", symbol="SR", exchange="CZCE",
+                 period="1d")
+        st = R.SlotState(cfg=cfg)
+        st.title = lambda: "白糖"          # 真的 `SlotState.title()` 要别的东西
+
+        calls = []
+
+        class _FakeThread:
+            def submit(self, sym, ex, need, log=None):
+                calls.append((sym, ex, dict(need)))
+                return True
+
+        old_get = live_data.SupplementThread.get
+        try:
+            live_data.SupplementThread.get = classmethod(
+                lambda cls: _FakeThread())
+
+            # ① 帧只到上一交易日 ⇒ 必须叫补数
+            prev = pd.DataFrame({"close": [1.0]},
+                                index=pd.DatetimeIndex(["2000-01-03"]))
+            if not r._wake_hist_topup(st, prev, today):
+                raise RuntimeError("帧没长到当天却没叫补数")
+            if not calls or calls[0][2].get("price") is not True:
+                raise RuntimeError(f"补数请求不对：{calls}")
+
+            # ② 已经覆盖当天 ⇒ 不该再叫
+            calls.clear()
+            ok = pd.DataFrame({"close": [1.0]},
+                              index=pd.DatetimeIndex([f"{today} 10:00"]))
+            if r._wake_hist_topup(st, ok, today):
+                raise RuntimeError("帧已经覆盖当天，不该叫补数")
+            if calls:
+                raise RuntimeError(f"帧已覆盖当天还在叫补数：{calls}")
+        finally:
+            live_data.SupplementThread.get = old_get
+
+        return "帧末早于当天 ⇒ 提交后台补数(price)；已覆盖当天 ⇒ 一次都不提交"
+
+    check("当日已落袋：帧没到当天就叫天勤补历史", _wake_hist_topup)
 
     def _macro_pit():
         """宏观因子的「只用 T-1 及更早」这条（5m / 1h 不前视）。
@@ -7415,6 +7655,7 @@ def _run() -> tuple[bool, list[str]]:
         # 但这一轮从没触发入场 ⇒ 下单目标 `target` 还是 0
         st.signal, st.theo_lots, st.lots = -1, 8, 8
         st.target = 0
+        st.sig_ok = True                       # 信号已由数据算出（否则不落定基线）
         r._slots = {"t": st}
         r._align_slot = SlotState(cfg=SStore.StrategyConfig(
             sid="__align__", name="一键对齐", period="1d"))
@@ -8584,6 +8825,9 @@ def _run() -> tuple[bool, list[str]]:
             st = SlotState(cfg=SStore.StrategyConfig(
                 sid=sid, name=sid, symbol="RB", exchange="SHFE", period="1d"))
             st.running, st.underlying, st.target = True, under, int(target)
+            # 「信号已由数据算出」——真实流程里 `_refresh_signal` 写过 target 才置
+            # 这个标记；没算出来的那种在 H 方案那条用例的 ⑤ 里单独验
+            st.sig_ok = True
             r._slots[sid] = st
             return st
 
@@ -8797,6 +9041,9 @@ def _run() -> tuple[bool, list[str]]:
                 sid=sid, name=sid, symbol="RB", exchange="SHFE", period="1d")
             st = R.SlotState(cfg=cfg)
             st.running, st.underlying, st.target = True, under, 0
+            # 这里模拟的是「信号已经算出来」的槽位（真实流程里 `_refresh_signal`
+            # 写过 target 才会置这个标记）；没算出来的那种在 ⑤ 单独验
+            st.sig_ok = True
             r._slots[sid] = st
             return st
 
@@ -8868,8 +9115,33 @@ def _run() -> tuple[bool, list[str]]:
         if r._theo_qty(st) != -3:
             raise RuntimeError(f"理论仓该跟 target 变 -3：{r._theo_qty(st)}")
 
+        # ⑤ 🔴 2026-11-29：这一轮**还没算出信号**（帧降级 / 行情未就绪 /
+        #    历史不够）时，`target` 是初始 0 —— 那是「还不知道」，不是「策略
+        #    认为该空仓」。不许拿它落定基线：否则等帧恢复、算出 −1 时
+        #    `delta = −1 − 0` 会**再发一笔同向开仓**。周日的现场就是这样：
+        #    NR 30m / 2h 显示「理论 +0」、账户里周五那 1 手空还在，周一开盘
+        #    却会各自再卖一手。
+        r = _runner()
+        st = _slot(r, "h5", SYM)
+        st.target, st.based_target, st.sig_ok = 0, 0, False
+        r._rebalance(st)
+        if st.based:
+            raise RuntimeError("没算出信号就落定了基线 —— 下一根真信号会重复开仓")
+        if r.book:
+            raise RuntimeError(f"没算出信号时不许发单：{r.book}")
+        # 帧恢复、真的算出 −1 ⇒ 这时才落定，基线跟着变成 −1（**不是** 0）
+        st.target, st.sig_ok = -1, True
+        r._rebalance(st)
+        if not st.based or int(st.based_target) != -1:
+            raise RuntimeError(
+                f"算出信号后该把基线落定到 −1：based={st.based} "
+                f"based_target={st.based_target}")
+        if r.book:
+            raise RuntimeError(f"落定基线那一轮不该发单（会和账户那手重复）：{r.book}")
+
         return ("重启按回测末态初始化：普通策略对齐基线、K 线内补 target；"
-                "空仓归 0；只摆内存零发单；之后仍只看 target−based")
+                "空仓归 0；只摆内存零发单；之后仍只看 target−based；"
+                "信号没算出来时不落定基线")
 
     check("H 方案：重启理论仓按回测末态初始化（有仓播种/无仓归零）", _seed_theo_from_backtest)
 
@@ -9295,8 +9567,66 @@ def _run() -> tuple[bool, list[str]]:
         if pd.Timestamp("2026-11-19 14:55") < e - step:
             raise RuntimeError("当根就被判成落后，会误伤正常信号")
 
+        # ⑥ 🔴 **周末 / 开盘前不许给出周末时刻**（2026-11-29 用户报的现场）。
+        #    以前只往前看「今天 / 昨天」两个自然日：周日上午 10:39 ⇒ 期望值是
+        #    11-29 09:30，而帧尾停在 11-27 22:55（周五夜盘）⇒ 判「库没补上」
+        #    ⇒ `_signal_frame` 整帧降级 ⇒ `target` 一次不写 ⇒ 界面「理论」列
+        #    全是 +0，而账户里周五开的仓还在。NR 实际收 23:00（不是 01:00），
+        #    时段表错一格也会「多算一根」，所以这里连期望值一起钉死。
+        for ts, sym, per, want in (
+            ("2026-11-29 10:39", "NR", "30m", "2026-11-27 22:30"),  # 周日：周五夜盘末
+            ("2026-11-29 10:39", "NR", "2h", "2026-11-27 21:00"),
+            ("2026-11-29 10:39", "NR", "5m", "2026-11-27 22:55"),   # 精确等于真实库尾
+            ("2026-11-30 09:05", "NR", "30m", "2026-11-27 22:30"),  # 周一一根还没走完
+        ):
+            got = exp(sym, "INE", per, ts)
+            if got != pd.Timestamp(want):
+                raise RuntimeError(
+                    f"周末/盘前期望帧尾算错（{sym} {per} @ {ts}）：{got}，"
+                    f"应当 {want} —— 落到周末时刻就会把所有分钟策略判成降级")
+        # 周六凌晨：周五夜盘还在跑（午夜后那截属于周五夜里）
+        got = exp("CU", "SHFE", "30m", "2026-11-28 00:30")
+        if got != pd.Timestamp("2026-11-28 00:00"):
+            raise RuntimeError(f"周六凌晨该落到 00:00：{got}")
+        # 周日凌晨：没有夜盘（周六 21:00 不开）
+        got = exp("CU", "SHFE", "30m", "2026-11-29 00:30")
+        if got != pd.Timestamp("2026-11-28 00:30"):
+            raise RuntimeError(f"周日凌晨该落到周五夜盘末尾 00:30：{got}")
+
+        # ⑦ 🔴 **广期所整所无夜盘**（2026-11-29 用户报「lc-sbbox 波段 5m 有 1 手空、
+        #    理论显示 0」）。以前 GFEX 落到 `return S_NIGHT23` 的兜底里 ⇒ 收盘后和
+        #    整个周末的期望值都是 22:55，而库里 LC 的末根**永远**是 14:55（GFEX 从
+        #    上市第一天起就没有夜盘 bar）⇒ 每一帧都被判「本地库没补上」⇒ 整帧降级
+        #    ⇒ `target` 一次不写、`sig_ok` 永不置位 ⇒ 理论列恒 0，而账户里周五开的
+        #    那手空还在。离线回放 f(data) 明确是 −1 手（2026-09-04 14:20 开、仍持有）。
+        for ts, ex, sym, per, want in (
+            ("2026-11-29 11:33", "GFEX", "LC", "5m", "2026-11-27 14:55"),
+            ("2026-11-29 11:33", "GFEX", "LC", "30m", "2026-11-27 14:30"),
+            # 工作日 20:30（夜盘时段之前）：不许等到 22:55
+            ("2026-11-27 20:30", "GFEX", "LC", "5m", "2026-11-27 14:55"),
+            # 盘中还是要照常往前推，别把「无夜盘」写成「不判」
+            ("2026-11-27 10:39", "GFEX", "LC", "5m", "2026-11-27 10:30"),
+            ("2026-11-29 11:33", "GFEX", "SI", "5m", "2026-11-27 14:55"),
+            # 周一第一根 30m 还没走完 ⇒ 仍是上周五日盘末
+            ("2026-11-30 09:05", "GFEX", "LC", "30m", "2026-11-27 14:30"),
+            # 集运指数 EC 也是真无夜盘（INE），别被 21:00 兜底吃掉
+            ("2026-11-29 11:33", "INE", "EC", "5m", "2026-11-27 14:55"),
+        ):
+            got = exp(sym, ex, per, ts)
+            if got != pd.Timestamp(want):
+                raise RuntimeError(
+                    f"无夜盘品种的期望帧尾算错（{sym}.{ex} {per} @ {ts}）：{got}，"
+                    f"应当 {want} —— 给到夜盘时刻就会把全天所有帧判成降级")
+        # 反证：有夜盘的品种在同一时刻必须还是 22:55，否则上面那组会被
+        # 「所有品种都退成日盘末根」蒙混过去
+        got = exp("RB", "SHFE", "5m", "2026-11-29 11:33")
+        if got != pd.Timestamp("2026-11-27 22:55"):
+            raise RuntimeError(f"有夜盘的品种不该退成日盘末根：{got}")
+
         return ("帧尾按交易时段判落后：收盘后要 14:55、午休要 11:25、"
-                "跨零点/无夜盘都对；日线与 A 股不判；停两天拦住、当根不误伤")
+                "跨零点/无夜盘都对；周末与盘前落到上一个交易日；"
+                "广期所与集运指数按无夜盘；日线与 A 股不判；"
+                "停两天拦住、当根不误伤")
 
     check("行情帧尾部落后（本地库没补上）", _stale_tail_gate)
 
@@ -15182,10 +15512,19 @@ def _run() -> tuple[bool, list[str]]:
 
         所以这两个数只由 ①理论仓 `target` ②理论建仓价 `theo_px` ③最新价决定。
         均价 `cost` / 账户持仓 / 一键对齐都不参与；当日盈亏另加本策略理论仓
-        减少时记的已落袋（走 `_note_theo_close`，与成交回报无关）。
+        减少时记的已落袋（走 `_note_order_close`：**发单价** − 昨收，
+        与成交回报无关）。
 
-        还要钉住用户报的那个 bug：**当天开的仓，当日盈亏必须等于持仓盈亏**。
-        以前当日盈亏拿合约的昨结算当成本，IC 11-20 实测 +55,400 vs 持仓 +8,080。
+        🔴 2026-11-29 用户改口径（当天两轮，第二轮把第一轮按住了）：当日盈亏 =
+        **当个交易日**的盯市盈亏（夜盘归下一个交易日，不是自然日），基准**分两档**：
+          · **当日建的仓** ⇒ 基准 = 理论建仓价 ⇒ `当日盈亏 ≡ 持仓盈亏`（同式）；
+          · **隔夜仓**　　 ⇒ 基准 = 昨交易日收盘（含昨收→开仓那段跳空）。
+        第一轮曾改成「今仓也用昨收」，结果 IC / IM 这类**日内策略**周五开仓、周日
+        看界面时，当日盈亏比持仓盈亏凭空多出一段跳空 —— 用户现场指出「应该一样」。
+
+        🔴 配套的第二个坑：那个「当日」= 策略**最后一根 K 线**所属的交易日，**不是
+        此刻的日期**（`_asof_td()`）。`daylimit.trading_day()` 给的是「此刻」的交易日
+        —— 周日打开界面它会说下周一，于是周五建的仓被判成隔夜仓。IC / IM 没有夜盘。
 
         另外两件事一起钉：均价按成交逐笔累计（同向加权 / 减仓不动 / 反手重设，
         那是**下单**用的账本，仍在维护）、表头三列在「状态」右边。
@@ -15206,6 +15545,10 @@ def _run() -> tuple[bool, list[str]]:
         st.cost.clear()
         st.real_day = 0.0
         st.real_day_of = ""
+        # 这条用例只验「三列口径」，不验取数：把底数桩成「今天还没有理论平仓」。
+        # 🔴 不桩的话，`_klines` 为空会去 `load_main` 读 RB 的历史真跑一遍回测，
+        # 这个用例就变成在测 RB 的行情数据了（用户 11-29 定的「没帧也要算」之后）。
+        run._today_realized_from_backtest = lambda s, t="": (0.0, "")
 
         class _Q:
             last_price = 1200.0
@@ -15250,7 +15593,7 @@ def _run() -> tuple[bool, list[str]]:
 
         st.target = 3                       # 🔴 理论仓 3 手（11-28 口径 = target）
         st.theo_px = 1180.0
-        st.theo_day = _dl.trading_day()     # 今天建的 —— 两个数必须相等
+        st.theo_day = _dl.trading_day()     # 今天建的
         st.theo_sig = 1
         px, day, pos, _note = run._slot_pnl(st)
         if abs(px - 1200.0) > 1e-9:
@@ -15258,11 +15601,15 @@ def _run() -> tuple[bool, list[str]]:
         pos_want = (1200.0 - 1180.0) * 3 * mult
         if abs(pos - pos_want) > 1e-6:
             raise RuntimeError(f"持仓盈亏要按理论建仓价算：{pos} ≠ {pos_want}")
-        # 2026-11-26 用户改口径：当日盈亏 = 持仓浮动 + 本策略当日已落袋。
-        # 上面 feed 平了 2 手，real 已经落袋 ⇒ 当日盈亏必须含这一块
-        if abs(day - (pos_want + real)) > 1e-6:
+        # 🔴 当日建的仓 ⇒ 基准 = 建仓价 ⇒ 当日盈亏 **和持仓盈亏相等**。
+        # 这一条是用户 11-29 第二轮盯的现场：IC / IM 都是日内策略，周五开仓还没平，
+        # 两个数必须一样。`theo_day` 写 `_dl.trading_day()` 而 `_klines` 是空的
+        # ⇒ `_asof_td()` 退回 `trading_day()` ⇒ 判成「当日建的仓」。
+        if abs(day - pos) > 1e-6:
             raise RuntimeError(
-                f"当日平仓的盈亏要计入当日盈亏：{day} ≠ 持仓 {pos_want} + 平仓 {real}")
+                f"当日建的仓，当日盈亏必须等于持仓盈亏：day {day} vs pos {pos}")
+        if abs(day - pos_want) > 1e-6:
+            raise RuntimeError(f"今仓的当日盈亏该 = (1200−1180)×3×乘数：{day}")
         # 🔴 均价是台账字段，随便歪两列都不许动一格
         st.cost["SHFE.rb2701"] = 500.0
         _px2, day2, pos2, _n2 = run._slot_pnl(st)
@@ -15273,26 +15620,69 @@ def _run() -> tuple[bool, list[str]]:
         # 🔴 11-28 新口径：理论仓就是 target，界面和盈亏都按它走
         if int(run._theo_qty(st)) != 3 or int(st.target) != 3:
             raise RuntimeError(f"理论仓该等于 target=3，实际 {run._theo_qty(st)}")
-        # 已落袋变一格，当日盈亏跟着变一格；持仓盈亏不许动
-        st.real_day += 100.0
+        # 已落袋变一格，当日盈亏跟着变一格；持仓盈亏不许动。
+        # 🔴 只能通过**流水腿**改：`real_day` 是 `base + legs` 算出来的结果，
+        # 直接写它等于写一个下一轮就被覆盖的缓存（这正是「不落盘」的代价与
+        # 好处 —— 唯一真源只有 `real_base` + `real_legs` 两份）。
+        st.real_legs.append({"t": _dl.trading_day(), "kind": "close",
+                             "px": 1000.0 + 100.0 / mult, "pre": 1000.0,
+                             "lots": 1, "dir": 1})
         _px2b, day2b, pos2b, _n2b = run._slot_pnl(st)
         if (abs(day2b - (day2 + 100.0)) > 1e-9) or (abs(pos2b - pos) > 1e-9):
             raise RuntimeError(
                 f"已落袋盈亏没进当日盈亏：{day2b} ≠ {day2}+100；持仓 {pos2b}")
-        st.real_day -= 100.0
-        # 隔夜仓：当日基准换成昨结算（1000），持仓仍按建仓价 1180
+        st.real_legs.pop()
+        # 隔夜仓：基准换成**昨交易日收盘 1000**（持仓仍按建仓价 1180）。
+        # 这一档才是「当日盈亏 ≠ 持仓盈亏」的那一半。
         st.theo_day = "2000-01-03"
         _px3, day3, pos3, _n3 = run._slot_pnl(st)
         if abs(pos3 - pos_want) > 1e-6:
             raise RuntimeError(f"隔夜仓的持仓盈亏仍按建仓价：{pos3} ≠ {pos_want}")
         day3_want = (1200.0 - 1000.0) * 3 * mult + real
         if abs(day3 - day3_want) > 1e-6:
-            raise RuntimeError(f"隔夜仓的当日盈亏要按昨结算 + 已落袋：{day3} ≠ {day3_want}")
+            raise RuntimeError(
+                f"隔夜仓的当日盈亏要按昨收盯市：{day3} ≠ {day3_want}")
+        if abs(day3 - pos3) < 1e-6:
+            raise RuntimeError("隔夜仓的当日盈亏又退回了建仓价基准")
+        # ---- 🔴「当日」= 最后一根 K 线的交易日，不是此刻（用户 11-29 现场）----
+        # 桩：K 线末根 = 周五 15:00，`theo_day` 也是周五 ⇒ 必须判成「当日建的仓」。
+        # 这一格在任何「真实今天是星期几」下都得成立 —— 周日跑自检时
+        # `daylimit.trading_day()` 给的是下周一，正是 IC / IM 那条 bug 的复现条件。
+        import pandas as _pd0
+        _key = run._skey(st.cfg)
+        run._klines[_key] = _pd0.DataFrame({
+            "datetime": [int(_pd0.Timestamp("2026-11-27 14:55",
+                                            tz="Asia/Shanghai").value),
+                         int(_pd0.Timestamp("2026-11-27 15:00",
+                                            tz="Asia/Shanghai").value)],
+        })
+        td_asof = run._asof_td(st)
+        if td_asof != "2026-11-27":
+            raise RuntimeError(
+                f"「当日」要按**末根 K 线**取交易日，不是此刻：{td_asof}"
+                "（应 2026-11-27，周日跑自检时此刻是下周一）")
+        st.theo_day = "2026-11-27"
+        _pxA, dayA, posA, _nA = run._slot_pnl(st)
+        if abs(dayA - posA) > 1e-6:
+            raise RuntimeError(
+                f"周五开的仓、周日看界面，当日盈亏必须等于持仓盈亏："
+                f"day {dayA} vs pos {posA}")
+        # 收尾：把桩撤掉，别污染后面的用例（`_pre_px` / 空仓那几段还要用）
+        run._klines.pop(_key, None)
+        getattr(run, "_asof_cache", {}).clear()
+        st.theo_day = "2000-01-03"
         # 理论空仓：持仓盈亏写 0，**当日盈亏仍保留当天已平仓那一半**
         # （用户 11-26：原油策略当天平掉全部仓位，这道格不能变回 0）
         # 🔴 11-27 改口径：平仓盈亏按**昨收 1000**算，不是开仓价 1180、更不是
-        # 账本均价 1060 —— 用户要的是「平仓价相对昨收」的当日盈亏
+        # 账本均价 1060；🔴 11-29 再改来源：已落袋由**发单出口**记（内存腿，
+        # 见 `_note_order_close`），不再在「目标变那一刻」按最新价记 ——
+        # 这里直接往内存流水里补一笔，等价于「这一笔真的发出去了」
+        st.real_legs = [{"t": _dl.trading_day(), "kind": "close", "px": 1200.0,
+                         "pre": 1000.0, "lots": 3, "dir": 1}]
+        st.real_base = 0.0
         st.target = 0                      # 理论平仓 = target 归零
+        st.day_extra = _dl.trading_day()   # 这一笔的成交日
+        st.real_day_of = _dl.trading_day()  # 这份流水就属于这一天（别清：清了连腿一起清）
         _px4, day4, pos4, _n4 = run._slot_pnl(st)
         real = (1200.0 - 1000.0) * 3 * mult   # = (平仓价 − 昨收) × 3 × 乘数
         if pos4 != 0.0 or abs(day4 - real) > 1e-6:
@@ -15481,6 +15871,165 @@ def _run() -> tuple[bool, list[str]]:
 
     check("策略列表：品种价格 / 当日盈亏 / 持仓盈亏", _strat_pnl_three_cols)
 
+    def _strat_day_realized_ledger():
+        """当日已落袋：**策略自己发出的那一笔平仓单**就是依据（2026-11-29 用户）。
+
+        现场：白糖日线反转策略1，11-27 20:42 目标翻平（那一刻最新价 = 日盘收盘
+        5217），21:00 夜盘开盘才发单、成交在 5221，昨结算 5217 ⇒ 当日盈亏该是
+        `(5221 − 5217) × 7 × 10 = 280`，界面显示 **0**。两条链同时失效：
+
+        ① 旧代码在「目标变那一刻」用 `_last_px` 记已落袋 ⇒ 280 记成 0；
+        ② `_today_realized_from_backtest` 的「今天」当时用 `_asof_td` 单独判，
+           而 `_slot_pnl` 用的是另一个「当天」，同一个页面两个口径（#221 同款
+           串台）⇒ 这一格永远对不上。
+
+        🔴 别再写「日线那根要等次日上午才长出来」——**错**。有夜盘数据时，21:00
+        一开，次日那根日线就在帧里了；`_refresh_signal` 算信号时会把「还在走」的
+        末根 `iloc[:-1]` 切掉，所以 `[TGT]` 日志里的「末根」看起来还停在昨天，
+        但 `_signal_frame` 拿到的帧是**有**那根的（2026-11-29 用库里的根数反证：
+        PB 日线 2024-11-20→11-27 共 491 根，日志里「合并后 492 根」，多的就是
+        11-30 那根）。后果不是「底数为 0」，而是**底数里已经有这一笔**，再补一条
+        内存腿就把 280 记成 560 —— 这就是 `real_base_td` 唯一的用途。
+
+        用户定的做法：「策略实盘加载后实时的当日开仓平仓要记录下来，以供显示当日
+        盈亏？」「不然的话，还需要重跑一遍回测太慢了」「就是只用管理论的，不用管
+        实际的成交情况」—— 所以当日已落袋 = **拼接帧回测底数 + 内存里的当日流水**
+        （`SlotState.real_base` + `SlotState.real_legs`），纯内存、不落盘；两者
+        **二选一不叠加**（`real_base_td` 判定帧是否已经覆盖这一天）；`_note_theo_close`
+        那套「待结算」交接已删，旧仓只认 `based_target`。
+
+        钉七条：
+        ① 已落袋按**发单价**（不是目标变那一刻的最新价）；
+        ② 「当日」抬到**平仓成交**那个交易日（夜盘归下一工作日）；
+        ③ 重启后内存腿清空，底数由拼接帧重算（不靠落盘文件）；
+        ④ 换交易日后自动失效，不把 11-30 的数挂到 12-01；
+        ⑤ 反手只记平掉的旧仓，新仓另起建仓价；
+        ⑥ 加仓不记已落袋；
+        ⑦ 同日再平一笔是**累加**，不是覆盖。
+        """
+        import pandas as _pd
+        from ttrade import daylimit as _dl
+        from ttrade import strategy_runner as R
+        from ttrade import strategy_store as SStore
+        from ttrade.tqlive import AccountSpec
+
+        spec = AccountSpec(name="__selftest_daypnl__", kind="sim")
+
+        class _Q:
+            last_price = 5221.0     # 夜盘开盘那一刻的价（发单价）
+            pre_close = 5217.0      # 11-27 结算价
+
+        def build(sid, name):
+            run = R.PortfolioRunner(spec)
+            run.add(SStore.StrategyConfig(
+                sid=sid, name=name, symbol="SR", exchange="CZCE",
+                period="1d_tq", family="factor", factor_mode="multi",
+                account=spec.name))
+            st = run._slots[sid]
+            st.underlying = "CZCE.SR701"
+            run._contract_quote = lambda sym: _Q()      # noqa: ARG005
+            return run, st
+
+        def stub(run, st, ts):
+            """桩：日线实时序列末根 = ts（**夜盘那根不在**，正是 bug 现场）。"""
+            run._klines[run._skey(st.cfg)] = _pd.DataFrame({
+                "datetime": [int(_pd.Timestamp(ts, tz="Asia/Shanghai").value)],
+            })
+            getattr(run, "_asof_cache", {}).clear()
+
+        run, st = build("__pnl_led", "流水盈亏")
+        stub(run, st, "2026-11-27 00:00")
+        mult = run._volume_multiple(st)
+        if abs(mult - 10) > 1e-9:
+            raise RuntimeError(f"白糖乘数该是 10（品种信息表）：{mult}")
+        want = (5221.0 - 5217.0) * 7 * mult
+        if want <= 0:
+            raise RuntimeError("用例本身算错了")
+
+        # ---- 现场：理论 +7 → 目标 0，夜盘 21:00 发单卖出 7 手 @5221 ----
+        st.based_target, st.target = 7, 0
+        st.theo_px, st.theo_sig, st.theo_day = 5195.0, 1, "2026-11-02"
+        run._note_order_close(st, -7, 5221.0)
+        if abs(st.real_day - want) > 1e-6:
+            raise RuntimeError(
+                f"已落袋要按**发单价**算 (5221−5217)×7×{mult:g}={want:g}，"
+                f"实际 {st.real_day}（用最新价/建仓价都会算错）")
+        # ② 「当日」= 平仓成交那天（此刻交易日 11-30），不是帧末的 11-27
+        if run._day_td(st) != _dl.trading_day():
+            raise RuntimeError(
+                f"当日要抬到平仓成交那天 {_dl.trading_day()}，"
+                f"实际 {run._day_td(st)}（帧末是 2026-11-27）")
+        _px, day, pos, _nt = run._slot_pnl(st)
+        if abs(day - want) > 1e-6:
+            raise RuntimeError(f"当日盈亏该是 {want:g}（理论空仓只有已落袋）：{day}")
+        if abs(pos) > 1e-9:
+            raise RuntimeError(f"理论空仓持仓盈亏该是 0：{pos}")
+
+        # ---- ③ 重启：内存腿没了，底数由拼接帧回测重算 ----
+        run2, st2 = build("__pnl_led", "流水盈亏")
+        stub(run2, st2, "2026-11-27 00:00")
+        run2._today_realized_from_backtest = lambda s, t="": (
+            want, _dl.trading_day())
+        _px2, day2, pos2, _nt2 = run2._slot_pnl(st2)
+        if abs(day2 - want) > 1e-6:
+            raise RuntimeError(f"重启后该由拼接帧重算底数：{day2} ≠ {want}")
+        if st2.real_legs:
+            raise RuntimeError(
+                f"重启后内存腿该是空的（当日流水不落盘）：{st2.real_legs}")
+        if abs(pos2) > 1e-9:
+            raise RuntimeError(f"重启后理论空仓，持仓盈亏该是 0：{pos2}")
+
+        # ---- ④ 换交易日：旧流水自动失效，同一份帧不再重跑回测 ----
+        stub(run2, st2, "2026-12-01 00:00")
+        # 桩里的「数据到哪天」要给 12-01：给今天(11-30) 的话，12-01 这份底数会被
+        # 判成「缺料」，紧接着 `_boom` 那一轮又去重跑回测了
+        run2._today_realized_from_backtest = lambda s, t="": (0.0, "2026-12-01")
+        st2.real_day_of = ""
+        _px3, day3, _pos3, _nt3 = run2._slot_pnl(st2)
+        if abs(day3) > 1e-9:
+            raise RuntimeError(
+                f"换到 12-01 之后不该再挂 11-30 的已落袋：{day3}（该 0）")
+        if st2.real_day_of != "2026-12-01":
+            raise RuntimeError(f"当日没跟着帧走：{st2.real_day_of}")
+
+        def _boom(*a, **k):
+            raise RuntimeError("同一份帧又跑了一遍回测（用户 11-29：太慢）")
+
+        run2._today_realized_from_backtest = _boom
+        run2._slot_pnl(st2)             # 同一交易日同一份帧：不许再碰回测
+
+        # ---- ⑤ 反手：只记平掉的旧仓，新仓另起建仓价 ----
+        run3, st3 = build("__pnl_led_rev", "反手盈亏")
+        stub(run3, st3, "2026-11-27 00:00")
+        st3.based_target, st3.target = 7, -3
+        run3._note_order_close(st3, -10, 5221.0)
+        run3._note_order_entry(st3, -10, 5221.0)
+        if abs(st3.real_day - want) > 1e-6:
+            raise RuntimeError(f"反手只记平掉的 7 手：{st3.real_day}")
+        if abs(st3.theo_px - 5221.0) > 1e-9:
+            raise RuntimeError(f"反手后新仓的建仓价要用这一笔的发单价：{st3.theo_px}")
+
+        # ---- ⑥ 加仓不记已落袋 ----
+        st3.based_target, st3.target = -3, -6
+        run3._note_order_close(st3, -3, 5200.0)
+        if abs(st3.real_day - want) > 1e-6:
+            raise RuntimeError(f"加仓不该记已落袋：{st3.real_day}")
+
+        # ---- ⑦ 同日再平一笔：累加 ----
+        st3.based_target, st3.target = -6, 0
+        run3._note_order_close(st3, 6, 5210.0)
+        want2 = want + (5210.0 - 5217.0) * 6 * mult * -1
+        if abs(st3.real_day - want2) > 1e-6:
+            raise RuntimeError(
+                f"同日再平一笔要累加：{st3.real_day} ≠ {want2}（空头方向别搞反）")
+
+        return ("当日已落袋按发单价记（(5221−5217)×7×10=280）；「当日」抬到平仓"
+                "成交那天；重启由拼接帧重算底数（不落盘）；换交易日失效；反手只"
+                "记旧仓、加仓不记；同日多笔累加；回测同一份帧只跑一次")
+
+    check("策略列表：当日已落袋（当日走势流水 / 夜盘平仓）",
+          _strat_day_realized_ledger)
+
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
 
@@ -15491,6 +16040,10 @@ def _run() -> tuple[bool, list[str]]:
           算了两遍（这是这类汇总行最容易犯的错）；
         - 有策略算不出来（`None`）时，合计只加算得出来的那部分，并标一个 `*`
           —— 写「—」会让整行失去意义，按 0 算又是在撒谎。
+        - 🔴 **当日盈亏只合计一个交易日**：夜盘品种的末根属于下一个交易日、
+          无夜盘品种的属于当天，混着加就是两天的行情（2026-11-29 用户）。
+          以最晚那天为准，更早的不计入当日合计，但**持仓盈亏照加**，
+          它们自己那一行也不受影响。
         """
         from PySide6.QtWidgets import QApplication
 
@@ -15580,13 +16133,208 @@ def _run() -> tuple[bool, list[str]]:
                     f"{t.item(last, 8).text()} / {t.item(last, 9).text()}")
             if not t.item(last, 0).text().endswith("1 条策略）"):
                 raise RuntimeError(f"合计行数错了：{t.item(last, 0).text()}")
+
+            # 🔴 当日盈亏**只合计一个交易日**（2026-11-29 用户现场）：夜盘品种
+            # 周五夜盘的末根属于**下周一**，无夜盘品种的末根属于**周五** ——
+            # 一起加就是两天的钱。所以以最晚那天为准，更早那条不进当日合计
+            # （它自己那行照旧显示；持仓盈亏没有「哪一天」，仍全员相加）。
+            def _stub(day, pos, td, px=1200.0):
+                return {"price": px, "day_pnl": day, "pos_pnl": pos, "day_td": td,
+                        "target": 1, "lots": 1, "multi": 0, "running": True,
+                        "underlying": "SHFE.rb2701"}
+
+            page._items = [c1, c2]
+            page._slot_multi = {}
+            page._expanded = set()
+            page._rows = []
+            page._slot_view = {
+                "__tot_a": _stub(100.0, 100.0, "2026-11-30"),   # 有夜盘：末根归下周一
+                "__tot_b": _stub(-40.0, 60.0, "2026-11-27"),    # 无夜盘：末根归周五
+            }
+            page._fill_strategies()
+            page._render()
+            t = page.tbl_strat
+            last = t.rowCount() - 1
+            if t.item(last, 8).text() != "+100*":
+                raise RuntimeError(
+                    f"当日合计该只算 11-30 那条（+100*，早一天的要标星）："
+                    f"{t.item(last, 8).text()}")
+            if t.item(last, 9).text() != "+160":
+                raise RuntimeError(
+                    f"持仓合计该全员相加（100+60=+160，不该跟着当日筛）："
+                    f"{t.item(last, 9).text()}")
+            # 被排除的那条**自己那行**不许被改：它的当日盈亏照常显示
+            if t.item(1, 8).text() != "-40":
+                raise RuntimeError(
+                    f"未计入合计的那条策略自己那行被改了：{t.item(1, 8).text()}")
+            # 同一套规则也管多账户：只加最晚那天的当日盈亏，持仓照旧相加
+            _m = page._merge_pnl({
+                "x": _stub(10.0, 5.0, "2026-11-30"),
+                "y": _stub(99.0, 7.0, "2026-11-27"),
+            })
+            if abs(_m["day_pnl"] - 10.0) > 1e-9 or abs(_m["pos_pnl"] - 12.0) > 1e-9:
+                raise RuntimeError(
+                    f"多账户合并没按交易日筛：day {_m['day_pnl']} pos {_m['pos_pnl']}"
+                    "（应 10 / 12）")
         finally:
             page.deleteLater()
         return ("合计行在最后一行：甲 +1,234/−567 与 乙 −234/+100 相加得 "
                 "+1,000/−467；有策略算不出来时标 *；单行数字不受影响；"
-                "多品种展开后子行不加进合计（只有 1 条策略的量）")
+                "多品种展开后子行不加进合计（只有 1 条策略的量）；"
+                "当日盈亏只合计最晚那个交易日（+100*）、持仓仍全员相加（+160），"
+                "多账户合并同一套规则")
 
-    check("策略列表：最后一行「合计」", _strat_total_row)
+    check("策略列表：最后一行「合计」（当日只合计一个交易日）", _strat_total_row)
+
+    def _syminfo_dialog_layout():
+        """「品种信息」弹窗：说明文字不许把表格挤小（2026-11-29 用户）。
+
+        用户原话：「方框里面的文字说明占用空间太大，导致品种信息的框太小，
+        把文字说明的空间缩小，用滚动框来处理，让品种信息列表占用大部分空间」。
+
+        钉三件事：
+        ① 说明文字在 `QScrollArea` 里，且高度固定成一个小框（≤ 120px）；
+        ② 说明框 stretch=0、表格 stretch=1（剩下的空间全给表格）；
+        ③ **一个字都没删**：内容高度远大于框高 ⇒ 一定有滚动条。
+           删文字是最省事的做法，但下次又会有人问「保证金填哪个口径」。
+        """
+        from PySide6.QtCore import Qt as _Qt
+        from PySide6.QtWidgets import QApplication, QScrollArea
+
+        app = QApplication.instance() or QApplication([])      # noqa: F841
+        from gui.info_dialogs import SymbolInfoDialog
+
+        items = [{"symbol": s, "exchange": e, "name": ""}
+                 for s, e in (("RB", "SHFE"), ("LC", "GFEX"), ("IF", "CFFEX"))]
+        dlg = SymbolInfoDialog(items, "")
+        try:
+            dlg.setAttribute(_Qt.WA_DontShowOnScreen, True)
+            dlg.show()
+            app.processEvents()
+            box = getattr(dlg, "tip_box", None)
+            if not isinstance(box, QScrollArea):
+                raise RuntimeError("说明文字没有放进 QScrollArea —— 它会把表格挤小")
+            h = box.height()
+            if h > 120:
+                raise RuntimeError(f"说明框还是太高（{h}px），表格式样会被挤")
+            inner = box.widget()
+            ih = int(inner.height()) if inner is not None else 0
+            if ih <= h:
+                raise RuntimeError(
+                    f"说明内容高 {ih}px 不大于框高 {h}px —— 要么文字被删了，"
+                    "要么滚动条形同虚设")
+            lay = dlg.layout()
+            if lay is None:
+                raise RuntimeError("弹窗没有布局")
+            s_tip, s_tbl = lay.stretch(lay.indexOf(box)), lay.stretch(lay.indexOf(dlg.tbl))
+            if s_tbl <= s_tip:
+                raise RuntimeError(
+                    f"表格 stretch={s_tbl} 不大于说明框 {s_tip} —— 剩余空间不会给它")
+            th = dlg.tbl.height()
+            if th <= h:
+                raise RuntimeError(f"表格 {th}px 还没说明框 {h}px 高，列表没占到地方")
+        finally:
+            dlg.deleteLater()
+        return (f"说明文字进滚动框（固定 {h}px，内容 {ih}px 可滚、一字未删），"
+                f"表格 stretch=1 高 {th}px")
+
+    check("品种信息弹窗：说明进滚动框、表格占大部分", _syminfo_dialog_layout)
+
+    def _view_uses_live_bars():
+        """「查看回测」必须用**实时段 + 本地历史**重跑（2026-11-29 用户）。
+
+        用户原话两句：
+        「实盘这边的新触发的交易信息要反向更新查看回测的相应的回测显示或者
+          统计信息」
+        「查看回测的其中一个目的是为了检验用实时数据回测的效果和实盘效果是否
+          一致，用实时数据重跑一遍回测才是最合理的」
+
+        现场（白糖日线反转策略1）：11-27 夜盘 21:00 实盘平了仓，而本地库止于
+        11-27 日盘 ⇒ 回测最后一笔还写着「样本结束，仍持仓」，和账户对不上。
+        夜盘那根 bar 属于**下一个交易日**，它一进帧，回测口径
+        （`position(t)=signal(t-1)` ⇒ 上一根的信号在这一根**开盘**成交）就正好
+        把平仓落在 21:00 那一笔上 —— 所以正确做法是拼数据重跑，不是去改成交记录。
+
+        钉三件事：
+        ① `_prepare` 交出去的行情**含实时段**（最后一根就是引擎推来的那根）；
+        ② 没有实时段时原样返回（不许凭空多一根）；
+        ③ 拼的时候中间缺交易日就**不拼**（断口会算出假跳空）。
+        """
+        import pandas as pd
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])      # noqa: F841
+        from gui.portfolio_page import PortfolioPage
+        from ttrade import strategy_store as SStore
+
+        idx = pd.DatetimeIndex([pd.Timestamp(f"2026-11-{d} 00:00")
+                                for d in (24, 25, 26, 27)])
+        base = pd.DataFrame({"open": [100.0] * 4, "high": [101.0] * 4,
+                             "low": [99.0] * 4, "close": [100.5] * 4,
+                             "volume": [1000.0] * 4}, index=idx)
+        live = pd.DataFrame({"open": [103.0], "high": [104.0], "low": [102.0],
+                             "close": [103.5], "volume": [800.0]},
+                            index=pd.DatetimeIndex([pd.Timestamp("2026-11-30 00:00")]))
+
+        cfg = SStore.StrategyConfig(
+            sid="__live_view", name="白糖桩", symbol="SR", exchange="CZCE",
+            period="1d_tq", family="rule", rule_key="ria_break_day",
+            account="__selftest_live__")
+
+        page = PortfolioPage(loader=lambda _mk, _k, _p: base.copy())
+        try:
+            logs = []
+            page._on_log = logs.append
+            # ① 引擎推过实时段 ⇒ 交出去的行情要含那一根
+            page._snaps = {"__selftest_live__": {
+                "bars": {"__live_view": live.copy()}}}
+            kind, payload, why = page._prepare(cfg)
+            if kind != "single" or payload is None:
+                raise RuntimeError(f"_prepare 没给出单品种行情：{kind} {why}")
+            got = payload[0]
+            if got.index[-1] != pd.Timestamp("2026-11-30 00:00"):
+                raise RuntimeError(
+                    f"回测行情没拼上实时段：末根 {got.index[-1]}，"
+                    "应当 2026-11-30（实盘那笔平仓就在这根的开盘）")
+            if len(got) != 5:
+                raise RuntimeError(f"拼出来的根数不对：{len(got)}（应 4+1）")
+            # ② 没有实时段 ⇒ 原样，不许凭空多一根
+            page._snaps = {}
+            kind, payload, why = page._prepare(cfg)
+            if payload is None or len(payload[0]) != 4:
+                raise RuntimeError("没有实时段时不该改动本地历史")
+            # ③ 中间缺交易日 ⇒ 不拼（断开的两截拼起来是假走势）。
+            # 断口要落在**日历范围内**才测得出来：`hole_days` 的上限卡在
+            # 「全库日线最后一根」，未来的日子它判不了（那里本来就没有日历）
+            page._snaps = {"__selftest_live__": {"bars": {"__live_view": pd.DataFrame(
+                {"open": [103.0], "high": [104.0], "low": [102.0],
+                 "close": [103.5], "volume": [800.0]},
+                index=pd.DatetimeIndex([pd.Timestamp("2026-11-26 00:00")]))}}}
+            page._snaps["__selftest_live__"]["bars"]["__live_view"] = pd.DataFrame(
+                {"open": [103.0], "high": [104.0], "low": [102.0],
+                 "close": [103.5], "volume": [800.0]},
+                index=pd.DatetimeIndex([pd.Timestamp("2026-11-26 00:00")]))
+            # 库里只到 11-19/11-20，实时接 11-26 ⇒ 中间 11-23~11-25 是真缺
+            page._loader = lambda _mk, _k, _p: pd.DataFrame(
+                {"open": [100.0] * 2, "high": [101.0] * 2, "low": [99.0] * 2,
+                 "close": [100.5] * 2, "volume": [1000.0] * 2},
+                index=pd.DatetimeIndex([pd.Timestamp("2026-11-19 00:00"),
+                                        pd.Timestamp("2026-11-20 00:00")]))
+            page._live_seam = None
+            logs.clear()
+            kind, payload, why = page._prepare(cfg)
+            if payload is not None and len(payload[0]) != 2:
+                raise RuntimeError(
+                    "中间缺 3 个交易日还把实时段拼上了 —— 会算出假跳空："
+                    f"{payload[0].index.tolist()}")
+            if not any("缺" in str(x) for x in logs):
+                raise RuntimeError(f"缺交易日没写进日志：{logs}")
+        finally:
+            page.deleteLater()
+        return ("回测行情含实时段（4 根历史 + 1 根实时，末根 11-30）；"
+                "没实时段时原样；中间缺交易日不拼")
+
+    check("查看回测：用实时段重跑（拼数据，不改成交记录）", _view_uses_live_bars)
 
     def _lib_scroll_and_tick():
         """策略库对话框记住滚动位置 + 价格框步长 = 合约的最小变动价位。
@@ -17977,12 +18725,15 @@ def _run() -> tuple[bool, list[str]]:
     check("HL point 复现：新因子 + 资金分配范围（多空各半仓 / 合并）", _hl_point)
 
     def _start_workspace_scope():
-        """「启动工作区」只跑当前分页：别的工作区的策略停掉、账户连接不动。
+        """「启动工作区」只启动当前分页：**别的分页一概不动**，账户连接也不动。
 
-        用户 2026-11-27 在「启动全部」要等十几二十分钟之后要求加这个按钮。
-        判据不是「少启动几条」这么笼统：必须真的**停掉**其他分页正在跑的
-        槽位（否则当前工作区只是增量补充，一点没省），又不能关账户连接
-        （否则等于「停止全部」，切回来还得重连柜台）。
+        用户 2026-11-27 在「启动全部」要等十几二十分钟之后要求加这个按钮；
+        2026-11-29 又纠正了一次：「启动工作区的功能就是启动当前工作区 …… 不需要
+        停止原来的或者别的工作区」。所以判据是两条硬线：
+        ① 当前工作区的策略被 `enable(True)`；
+        ② **任何** `enable(False)` 都不许出现 —— 「先起 A、再起 B」时 A 必须还
+           在跑（多开几个分页各跑一组是常规用法）；
+        再加一条老线：不许 `ctl.stop()`（那等于「停止全部」，还会断柜台连接）。
         """
         import inspect
         from types import SimpleNamespace
@@ -17998,8 +18749,8 @@ def _run() -> tuple[bool, list[str]]:
         assert "only_current" in inspect.getsource(cls._live_plan), \
             "计划还是全工作区合并的，按钮等于没用"
         body = inspect.getsource(cls._start_workspace)
-        assert "enable(acct, sid, False)" in body, \
-            "没按策略停掉别的工作区的槽位"
+        assert "enable(acct, sid, False)" not in body, \
+            "又去停别的工作区了 —— 用户 2026-11-29：不需要停原来的或别的工作区"
         assert "self.ctl.stop()" not in body, \
             "别把账户连接一起停了 —— 那不是「只启动工作区」"
 
@@ -18062,16 +18813,26 @@ def _run() -> tuple[bool, list[str]]:
         p._refresh_conn_label = lambda: None
         cls._start_workspace(p)
 
-        assert ("enable", "sim", "b", False) in calls, \
-            f"别的工作区的策略没停：{calls}"
+        assert not any(c[0] == "enable" and c[3] is False for c in calls), \
+            f"启动工作区停掉了别的分页的策略：{calls}"
         assert ("enable", "sim", "a", True) in calls, \
             f"当前工作区的策略没启：{calls}"
         assert not any(c[0] == "start" for c in calls), \
             f"账户连接不该重建：{calls}"
-        return ("「启动工作区」只跑当前分页：A 启动 / B 停止，"
-                "账户连接不动（不重建、不停止）")
 
-    check("启动工作区：只跑当前分页，其他分页停策略不停账户", _start_workspace_scope)
+        # 反证：用户报的那个现场 —— 起完 A 再起 B，A 必须一点都不动
+        calls.clear()
+        p._ws = w2
+        cls._start_workspace(p)
+        assert not any(c[0] == "enable" and c[3] is False for c in calls), \
+            f"「先起 A 再起 B」把 A 停了：{calls}"
+        assert ("enable", "sim", "b", True) in calls, \
+            f"第二个工作区没启动：{calls}"
+
+        return ("「启动工作区」只启动当前分页：A 启动 / B 不动、"
+                "起完 A 再起 B 也不影响 A；账户连接不动（不重建、不停止）")
+
+    check("启动工作区：只启动当前分页，其他分页一概不动", _start_workspace_scope)
 
     def _stop_workspace_scope():
         """「停止工作区」只停当前分页：别页继续跑、账户连接不动。

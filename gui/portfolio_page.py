@@ -163,6 +163,7 @@ from gui.pickers import SymbolPicker
 from gui.result_view import PERIOD_LABEL, ResultView, ViewCtx, set_tab_visible
 from gui.workspace_bar import AllocDialog, WorkspaceBar
 from ttrade import replay
+from ttrade import barclock
 from ttrade import cross as cross_engine
 from ttrade import portfolio_plan as PL
 from ttrade import strategy_store as SStore
@@ -1003,6 +1004,17 @@ class LibraryDialog(QDialog):
         box.accepted.connect(self.accept)
         box.rejected.connect(self.reject)
         lay.addWidget(box)
+
+        # 🔴 打开时多大（2026-11-29 用户）：「加载策略的弹出框太小了，高度增加为
+        # 目前的 2.5 倍，宽度增加为目前的 2 倍」。
+        # 改之前实测 520 × 286 —— 宽被 `setMinimumWidth(520)` 撑住，高是
+        # `sizeHint`（列表控件不会因为条目多而变高）。所以目标 1040 × 715。
+        # 基准不写死：换字体 / 换 DPI 时两个基准数会一起变，跟着缩放才对。
+        # 用 `resize` 而不是抬 `minimumSize`：库有九百多条时用户还会自己拖大，
+        # 这里只定「打开那一刻多大」。
+        _hint = self.sizeHint()
+        self.resize(max(self.minimumWidth(), _hint.width()) * 2,
+                    max(240, _hint.height()) * 5 // 2)
 
         # 恢复滚动位置。**必须等窗口显示、列表排完版再滚**：`__init__` 里
         # viewport 还没有真实高度，`scrollToItem` 算出来的位置会被随后的
@@ -2157,6 +2169,10 @@ class PortfolioPage(QWidget):
         self._live_kind = "single"      # single / multi / cross
         self._live_syms: dict[str, str] = {}
         self._live_sid_sym: dict[str, str] = {}
+        # 屏上此刻画到哪一根 bar。`_apply_live` 用它判「是不是来了新 bar」：
+        # 新 bar 才把回测**整份重跑**（交易记录 / 因子 / 阶段 / 绩效一起更新），
+        # 同一根 bar 内的价格跳动仍然只重画 K 线
+        self._live_last_bar = None
         # 图上缺交易日时的提示键（(首日, 末日)），同一条只提示一次
         self._live_seam = None
         self._live_timer = QTimer(self)
@@ -2287,8 +2303,8 @@ class PortfolioPage(QWidget):
 
         self.btn_start_ws = QPushButton("启动工作区")
         self.btn_start_ws.setToolTip(
-            "只启动当前分页这个工作区：其他工作区正在跑的策略停掉"
-            "（撤在途单、保留理论仓），账户连接不动")
+            "只启动当前分页这个工作区：**其他工作区不动**"
+            "（正在跑的原样继续，不会因为点了这里被停掉）；账户连接不动")
         self.btn_start_ws.clicked.connect(self._start_workspace)
         lay.addWidget(self.btn_start_ws)
 
@@ -2482,12 +2498,20 @@ class PortfolioPage(QWidget):
             "「品种价格 / 当日盈亏 / 持仓盈亏」跟着策略实时刷新（约 1 秒一次），"
             "三个数**全按理论仓算**（理论仓 = 方向 × **开仓那根定的手数**，与账户"
             "成交、台账无关；波动变了只会影响下一笔，不会改这一笔的手数）：\n"
-            "    持仓盈亏 = (最新价 − 理论建仓价) × 理论手数 × 乘数；"
-            "当日盈亏 的基准「今天开的仓用建仓价、隔夜仓用昨结算」。\n"
-            "    理论建仓价由**策略自己给出**（下单价 / K 线内触发价），"
-            "所以当天开的仓（没有隔夜仓）两个数必然相等。\n"
+            "    持仓盈亏 = (最新价 − 理论建仓价) × 理论手数 × 乘数；\n"
+            "    当日盈亏 = 本**交易日**的盯市盈亏，基准分两档：\n"
+            "　　　· **当日建的仓** ⇒ 基准 = 建仓价（和持仓盈亏同一个式子，两数相等）；\n"
+            "　　　· **隔夜仓**　　 ⇒ 基准 = 昨交易日收盘。\n"
+            "　　　再加上本交易日已平仓的 Σ(平仓价 − 昨收) × 手数 × 乘数 × 方向。\n"
+            "    「当日」= 策略**最后一根 K 线**所属的交易日（夜盘归下一个交易日），"
+            "不是此刻的日期 —— 周末打开界面时 IC / IM 仍按**周五**算。\n"
+            "    理论建仓价由**策略自己给出**（下单价 / K 线内触发价）。\n"
             "最后一行「合计」= 上面所有策略的这两个数相加（展开出来的品种行不重复计）；"
             "有策略暂时算不出来时，合计只加算得出来的部分，并在数字后面标 `*`。\n"
+            "🔴 合计的**当日盈亏只合计一个交易日**：有夜盘品种的末根属于**下一个**"
+            "交易日、无夜盘品种的属于当天，混着加就是两天的行情。所以以最晚那天"
+            "（有夜盘的）为准，最后交易日更早的那些品种当日盈亏**不计入合计**"
+            "（它们自己那行照常显示；持仓盈亏没有这个问题，仍全部相加）。\n"
             "多品种 / 截面策略的名称前有 ▸：点一下名称（或者双击名称）展开成"
             "「一个品种一行」，再点名称收起 —— 支行的价格和盈亏是那个品种自己的，"
             "父行显示各品种的合计（价格没有合计，写「—」）。"
@@ -3365,6 +3389,69 @@ class PortfolioPage(QWidget):
             return None, f"{key} 没有 {cfg.period} 的行情数据"
         return df, ""
 
+    # ---- 把**实时段**拼进来再回测（2026-11-29 用户）----
+    #
+    # 用户原话：「查看回测的其中一个目的是为了检验用实时数据回测的效果和实盘效果
+    # 是否一致，用实时数据重跑一遍回测才是最合理的」。
+    #
+    # 之前的毛病：`_prepare` 只读本地库，而库里那一根 bar 还没落（白糖 11-27
+    # 夜盘 21:00 平了仓，库里止于 11-27 日盘）⇒ 回测停在「仍持仓」，和账户对不上。
+    # 引擎每份快照都会推**实时段**（就是策略自己算信号用的那几根），把它拼到库
+    # 历史后面再跑，回测和实盘就是同一份输入 —— 这才是「检验一致性」该有的样子。
+
+    def _live_seg(self, sid: str):
+        """引擎推过来的实时段（这个槽位的）。没启动 / 没推过就 None。"""
+        sid = str(sid or "")
+        if not sid:
+            return None
+        for snap in (self._snaps or {}).values():
+            one = (snap.get("bars") or {}).get(sid)
+            if one is not None and len(one):
+                return one
+        return None
+
+    def _merge_seg(self, base, live, title: str = ""):
+        """把实时段拼到本地历史后面。拼不上就**原样退回**，绝不硬拼。"""
+        if live is None or base is None or not len(base) or not len(live):
+            return base
+        try:
+            merged = merge_live(base, live)
+        except Exception as exc:      # noqa: BLE001
+            self._on_log(f"{title}：实时段拼不上（{type(exc).__name__}: {exc}），"
+                         "回测只用本地历史")
+            return base
+        if merged is None or merged.empty:
+            return base
+        # 中间缺交易日就**不许拼**：断口处会出现假跳空，算出来的信号是假的。
+        # 和策略侧 `_signal_frame()` 用同一条判据（`hole_days`），
+        # 否则「回测赚钱、实盘亏钱」永远说不清是策略不行还是数据断了
+        try:
+            miss = hole_days(merged)
+        except Exception:             # noqa: BLE001
+            miss = []
+        if miss:
+            self._on_log(
+                f"{title}：本地历史缺 {len(miss)} 个交易日"
+                f"（{miss[0]:%m-%d}~{miss[-1]:%m-%d}），实时段不拼进来 —— "
+                "先把历史补齐，否则回测是两截数据拼出来的假走势")
+            return base
+        return merged
+
+    def _with_live(self, cfg, df):
+        """单品种：库里那份 + 这个 sid 的实时段。"""
+        return self._merge_seg(df, self._live_seg(getattr(cfg, "sid", "")),
+                               cfg.title())
+
+    def _with_live_frames(self, cfg, frames):
+        """多品种 / 截面：逐品种拼。子槽位 sid 规则和 `children_of` 一致。"""
+        parent = str(getattr(cfg, "sid", "") or "")
+        out = {}
+        for key, one in (frames or {}).items():
+            sid = f"{parent}#{key}" if parent else ""
+            out[key] = self._merge_seg(one, self._live_seg(sid),
+                                       f"{cfg.title()} {key}")
+        return out
+
     def _load_frames(self, cfg, need: int = 0) -> tuple[dict, str]:
         """一批品种的行情。返回 (frames, 出错原因)。
 
@@ -3461,6 +3548,10 @@ class PortfolioPage(QWidget):
             frames, why = self._load_frames(cfg)
             if not frames:
                 return ("cross", None, why)
+            # 🔴 先拼实时段再算后面那两份（`_extra_periods_multi` /
+            # `_step_period_frames` 都按 frames 的索引去切周期，必须在拼好的
+            # 那份上切，否则跨周期因子和筛池周期都少最后一根）
+            frames = self._with_live_frames(cfg, frames)
             # 三元组：行情、跨周期因子行情、第一步/第二步专用周期的行情。
             # 第三项以前**根本没取**，于是「第一步用日线成交额筛池」的 5 分钟
             # 策略在组合页里悄悄按 5 分钟算 —— 和研究页两条曲线（#216）
@@ -3472,11 +3563,22 @@ class PortfolioPage(QWidget):
             frames, why = self._load_frames(cfg, need=2)
             if not frames:
                 return ("multi", None, why)
+            frames = self._with_live_frames(cfg, frames)
             return ("multi", (frames, self._extra_periods_multi(cfg, frames)), why)
         df, why = self._load(cfg)
         if df is None:
             return ("single", None, why)
-        return ("single", (df, self._extra_periods(cfg)), why)
+        # 有实时段就拼上去 —— 「用实时数据重跑一遍回测」才谈得上和实盘对账
+        merged = self._with_live(cfg, df)
+        if merged is not df:
+            step = barclock.rt_sec(cfg.period) or 0
+            self._on_log(
+                f"{cfg.title()}：回测拼上实时段 "
+                f"（库里止于 {df.index[-1]:%m-%d %H:%M}，"
+                f"实时到 {merged.index[-1]:%m-%d %H:%M}"
+                + (f"，多 {int((merged.index[-1] - df.index[-1]).total_seconds() // step)} 根"
+                   if step else "") + "）")
+        return ("single", (merged, self._extra_periods(cfg)), why)
 
     def _step_period_frames(self, cfg) -> tuple[dict | None, dict | None]:
         """截面两步各自的**专用周期**行情：`(step1_frames, step2_frames)`。
@@ -3862,6 +3964,7 @@ class PortfolioPage(QWidget):
         self._live_kind = "single"
         self._live_syms = {}
         self._live_sid_sym = {}
+        self._live_last_bar = None
 
     def _start_live(self, cfg, kind: str, base, payload=None) -> None:
         """给「查看回测」的结果页挂上实时数据。
@@ -3878,6 +3981,11 @@ class PortfolioPage(QWidget):
         if kind == "single":
             self._live_base = base[0] if isinstance(base, tuple) else base
             self._live_sid = str(getattr(cfg, "sid", "") or "")
+            # 屏上此刻画到哪一根 —— `_apply_live` 拿它判「是不是来了新 bar」，
+            # 新 bar 才整份重跑（见那里的注释）
+            self._live_last_bar = (self._live_base.index[-1]
+                                  if getattr(self._live_base, "index", None)
+                                  is not None and len(self._live_base) else None)
         else:
             frames = payload[0] if isinstance(payload, tuple) else payload
             self._live_base = dict(frames or {})
@@ -3971,9 +4079,33 @@ class PortfolioPage(QWidget):
         if not rp.ok:
             return
         _tabs, view = self._ensure_view("single")
-        # **只重画 K 线**。走 `show_result` 会把绩效、阶段表、交易记录全部重建，
-        # 三万点的净值曲线一次几百毫秒；用户切到「交易记录」页签看一眼，也在
-        # 每 5 秒被拖住一次，Windows 直接标成「未响应」
+        # 🔴 来了**新 bar** ⇒ 整份重跑（2026-11-29 用户）。
+        #
+        # 用户原话：「查看回测的其中一个目的是为了检验用实时数据回测的效果和实盘
+        # 效果是否一致，用实时数据重跑一遍回测才是最合理的」。
+        #
+        # 只重画 K 线的话，交易记录 / 因子分析 / 阶段分析 / 绩效全停在打开那一刻
+        # 的旧结论上：实盘在夜盘那根 bar 的**开盘**平了仓（回测口径本来也是
+        # `position(t)=signal(t-1)` ⇒ 上一根的信号在这一根开盘成交），可页面还写着
+        # 「样本结束，仍持仓」。把多出来的这根 bar 一起跑，平仓记录、K 线上的
+        # 平仓标记、四个统计页就一起对上了 —— 同一份输入，才谈得上「对账」。
+        #
+        # 同一根 bar 内的价格跳动仍然只重画 K 线：一根一次的全量重建可以接受，
+        # 每 5 秒一次会把主线程拖成「未响应」（三万点的净值曲线一次几百毫秒）。
+        last = df.index[-1]
+        if self._live_last_bar is not None and last != self._live_last_bar:
+            step = barclock.rt_sec(cfg.period) or 0
+            self._live_last_bar = last
+            self._live_base = df
+            self._present_single(
+                cfg, rp, "含实时段",
+                raw=(df, self._extra_periods(cfg)))
+            self._on_log(
+                f"{cfg.title()}：新 bar {last:%m-%d %H:%M}"
+                + (f"（{cfg.period}）" if step else "")
+                + "，回测**整份重跑** —— 交易记录 / 因子分析 / 阶段分析 / 绩效"
+                  "都按这份含实时段的行情更新")
+            return
         view.update_kline(rp.df)
 
     def _apply_live_multi(self, bars: dict) -> None:
@@ -4210,22 +4342,32 @@ class PortfolioPage(QWidget):
         金额可加（每个账户已经按自己的手数 × 乘数折成元），所以合计有意义；
         价格不可加，也不需要 —— 同一条策略在各账户上盯的是同一个品种。
         任何一个账户算不出来就整体写 `None`：半个和比「—」更容易被误读。
+
+        🔴 当日盈亏**只加同一个交易日**的（2026-11-29 用户）：夜盘品种周五夜里
+        那根属于下周一、无夜盘品种那根属于周五，混在一起加就是两天的钱。基准取
+        最晚那天（`day_td`），更早的账户不计入当日（持仓盈亏照加）。
         """
-        day = pos = 0.0
         px = None
         note = ""
+        days = []
         for one in (slots or {}).values():
             d, p = one.get("day_pnl"), one.get("pos_pnl")
             if d is None or p is None:
-                day = pos = None
-                note = note or str(one.get("pnl_note") or "")
-                break
-            day += float(d)
-            pos += float(p)
+                return {"price": px, "day_pnl": None, "pos_pnl": None,
+                        "day_td": "", "pnl_note": note
+                        or str(one.get("pnl_note") or ""),
+                        "underlying": next(
+                            (v.get("underlying") for v in (slots or {}).values()
+                             if v.get("underlying")), "")}
+            days.append((str(one.get("day_td") or ""), float(d), float(p)))
             if px is None and one.get("price") is not None:
                 px = one["price"]
             note = note or str(one.get("pnl_note") or "")
-        return {"price": px, "day_pnl": day, "pos_pnl": pos, "pnl_note": note,
+        day_td = max((t for t, _d, _p in days), default="")
+        day = sum(d for t, d, _p in days if not day_td or not t or t == day_td)
+        pos = sum(p for _t, _d, p in days)
+        return {"price": px, "day_pnl": day, "pos_pnl": pos, "day_td": day_td,
+                "pnl_note": note,
                 "underlying": next((v.get("underlying") for v in (slots or {}).values()
                                     if v.get("underlying")), "")}
 
@@ -4271,9 +4413,14 @@ class PortfolioPage(QWidget):
             if it is None:
                 continue
             if why == "day":
-                tip = ("当日盈亏 = (最新价 − 当日基准) × 理论手数 × 乘数。\n"
-                       "当日基准：理论仓**今天**建的 ⇒ 理论建仓价（于是和持仓盈亏相等）；\n"
-                       "隔夜仓 ⇒ 昨结算（只算今天这一天的波动）。\n"
+                tip = ("当日盈亏 = 本**交易日**的盯市盈亏（夜盘归下一个交易日，不是自然日）：\n"
+                       "　· 持仓浮动　 = (最新价 − 基准) × 理论手数 × 乘数；\n"
+                       "　　　　基准分两档：**当日建的仓取建仓价**（于是和持仓盈亏相等）；\n"
+                       "　　　　　　　　　**隔夜仓取昨交易日收盘**。\n"
+                       "　· 已平仓　　 = Σ(平仓价 − 昨收) × 手数 × 乘数 × 方向，\n"
+                       "　　　　　　 取回测交易记录里**本交易日**平掉的那几笔。\n"
+                       "🔴「当日」= 策略**最后一根 K 线**所属的交易日，不是此刻的日期：\n"
+                       "　周五开仓、周日打开界面，当日仍是**周五**（两数相等）。\n"
                        "🔴 两个数都是**策略理论上的** —— 理论仓 = 方向 × 开仓手数\n"
                        "（开仓那根定下来就锁死，不随当前 K 线的波动重算），\n"
                        "不读台账、不读账户成交。实际下没下、成交价多少都不影响它。")
@@ -4320,11 +4467,18 @@ class PortfolioPage(QWidget):
         🔴 有策略算不出来（`None`：没行情 / 乘数没维护）时，合计只加算得出来
         的那部分，并在这两格后面打一个 `*`、tooltip 里写清「N 条未计入」。
         写「—」会让整行失去意义，按 0 算又是在撒谎。
+
+        🔴 **当日盈亏只能合计一个交易日**（2026-11-29 用户）：有夜盘品种周五夜盘
+        的末根属于**下周一**（`day_td`），无夜盘品种的末根属于**周五** —— 一起加
+        就是「周五的钱 + 下周一第一段」两天的行情。所以以**最晚**那个交易日为准
+        （有夜盘那条腿的那天），更早的腿不计入当日合计，它们自己那行照旧显示；
+        持仓盈亏不受影响（没有「哪一天」这回事）。
         """
         if i < 0 or i >= t.rowCount() or i != t.rowCount() - 1:
             return
-        day = pos = 0.0
+        pos = 0.0
         n = missing = 0
+        picks = []
         for row in rows:
             if row.get("kind") != "parent":
                 continue
@@ -4337,13 +4491,26 @@ class PortfolioPage(QWidget):
             if d is None or p is None:
                 missing += 1
                 continue
-            day += float(d)
-            pos += float(p)
-        star = "*" if missing else ""
+            picks.append(slot)
+        # 以最晚的 as-of 交易日为准，只合计那一天
+        day_td = max((str(s.get("day_td") or "") for s in picks), default="")
+        day = 0.0
+        off = []
+        for s in picks:
+            pos += float(s["pos_pnl"])
+            td = str(s.get("day_td") or "")
+            if not day_td or not td or td == day_td:
+                day += float(s["day_pnl"])
+            else:
+                off.append(f"{s.get('title') or s.get('sid')}（{td}）")
+        star = "*" if (missing or off) else ""
         for j, v in ((8, day), (9, pos)):
             f = float(v)
             color = C_UP if f > 0 else (C_DOWN if f < 0 else C_MUTED)
-            self._set_cell(t, i, j, self._money_text(v) + star, color)
+            # 只有「当日」那格需要为「按天筛过」打星；持仓是全员相加
+            self._set_cell(t, i, j, self._money_text(v) + (star if j == 8 else
+                                                          ("*" if missing else "")),
+                           color)
             it = t.item(i, j)
             if it is not None:
                 fnt = it.font()
@@ -4356,6 +4523,13 @@ class PortfolioPage(QWidget):
                        "不是额外的钱。\n"
                        + (f"⚠ 有 {missing} 条算不出来（没行情 / 乘数没维护），"
                           "未计入，所以标了 *。\n" if missing else "")
+                       + ((f"⚠ 当日盈亏只合计**一个交易日**（{day_td}）——"
+                           "有夜盘品种的末根属于下一个交易日，无夜盘品种的属于"
+                           f"当天，混加就是两天的钱。下面 {len(off)} 条的最后交易日"
+                           "更早，当日盈亏未计入（各自那行照常显示，持仓盈亏"
+                           "仍计入合计）：\n　　" + "、".join(off[:8])
+                           + ("…\n" if len(off) > 8 else "\n"))
+                          if (j == 8 and off) else "")
                        + "口径和上面每一行完全一样：理论仓 × 价格差 × 乘数，\n"
                          "不读台账、不读账户成交。")
                 if it.toolTip() != tip:
@@ -4820,13 +4994,17 @@ class PortfolioPage(QWidget):
         self._apply_plan(groups)
 
     def _start_workspace(self) -> None:
-        """只启动当前工作区：其他工作区正在跑的策略**停信号与下单**。
+        """只启动当前工作区：**别的分页一概不动**（不停，也不启动）。
 
-        和「启动全部」的区别就在计划范围（当前分页 vs 所有分页）。用户 2026-11-27
+        和「启动全部」的区别只在计划范围（当前分页 vs 所有分页）。用户 2026-11-27
         报「启动全部要十几二十分钟」—— 114 条策略里往往只想先看当前这一个工作区，
-        全量排队首屏要等很久。这里把不在本工作区的槽位 `enable(False)`（引擎会
-        撤掉它的在途单、保留理论仓与账本），不关账户连接，切回来点「启动全部」
-        就能原样补齐。停的是**策略**不是账户，别用 `ctl.stop()`。
+        全量排队首屏要等很久。
+
+        🔴 2026-11-29 用户纠正：**不许顺手停掉其他工作区**。原话「启动工作区的功能
+        就是启动当前工作区 …… 不需要停止原来的或者别的工作区」。以前这里把不在本
+        工作区的槽位 `enable(False)`，于是「先起 A、再起 B」会把 A 掐掉 —— 多开几个
+        分页各跑一组（A 只跑股指、B 只跑化工）根本用不了。要停哪一页，用户自己点
+        那一页的「停止工作区」。
         """
         if not self._pool:
             self._on_failed("还没有策略，先在某个工作区里「从策略库添加」")
@@ -4839,35 +5017,10 @@ class PortfolioPage(QWidget):
         if not self._check_plan(groups, warn, f"工作区「{title}」里没有启用的策略"):
             return
 
-        # 保留集按「账户 + 策略 sid」记。子槽位的 `group` 是父 sid，所以一条
-        # 多品种 / 截面策略只要停一次父 sid，全部腿一起停（引擎 enable 会展开）
-        keep = {(name, str(c.sid)) for name, cfgs in groups.items() for c in cfgs}
-        drop: set[tuple[str, str]] = set()
-        # 先按配置算：刚启动、第一份快照还没推过来时 `_slot_multi` 是空的，
-        # 光看快照会把别的工作区的策略漏掉（按钮看着点了其实没切换）
-        all_groups, _ = self._live_plan()
-        for name, cfgs in all_groups.items():
-            for c in cfgs:
-                if (name, str(c.sid)) not in keep:
-                    drop.add((name, str(c.sid)))
-        # 再按快照补：用户单独启动过、但已不在任何工作区里的策略也要停
-        for sid, by in list(self._slot_multi.items()):
-            for acct, slot in list(by.items()):
-                parent = str(slot.get("group") or "")
-                if (acct, parent or sid) not in keep:
-                    drop.add((acct, parent or sid))
-        dropped = 0
-        for acct, sid in sorted(drop):
-            if self.ctl.enable(acct, sid, False):
-                dropped += 1
-        if dropped:
-            self._on_log(f"工作区「{title}」：已停止 {dropped} 条其他工作区的策略"
-                         "（撤在途单，理论仓与账本保留）")
-
         self._apply_plan(groups)
         n = sum(len(v) for v in groups.values())
-        self._on_log(f"工作区「{title}」：只启动本工作区的 {n} 条策略"
-                     "（其他分页点「启动全部」可补齐）")
+        self._on_log(f"工作区「{title}」：启动本工作区的 {n} 条策略"
+                     "（其他工作区照原样继续跑，不受影响）")
 
     def _stop_workspace(self) -> None:
         """只停当前工作区：其他工作区继续跑、账户连接也不动。

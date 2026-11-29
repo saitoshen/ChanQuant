@@ -181,6 +181,16 @@ ORD_ACK_SEC = 8.0
 # 一秒十几次；每次都把 3000 行转一遍 DataFrame 纯属白烧。
 TOP_RETRY = 2.0
 
+# 「只用历史兜底」算出来的当日已落袋底数，多久自己重算一次。
+#
+# 🔴 这种底数缺当天那根（`real_base_td == ""`）：当时手上那份数据只到上一个已
+# 收盘交易日，「今天有没有平仓」根本看不见，所以那一轮的数字只是暂定值。
+# 之后要等两件事之一发生才知道准数：①订阅回填、实时帧长到当天（`live_ok` 一变真
+# 就重算）；②后台补数把当天那根补进库（**没有任何事件会通知我们**）。第②种
+# 只能靠时间戳轮询，否则「补完了界面还是 0」会挂一整天。
+# 60 秒：一条策略重跑一遍回测在秒级，27 条策略也不会顶住主循环。
+BASE_RECHECK = 60.0
+
 # 仓位比对多久重算一次。比对要把所有策略的理论净仓和整个账户的持仓对一遍，
 # 账户里合约一多就是几百次属性读取；而快照是 0.4 秒推一次的 —— 每推一次都
 # 重算，等于为了一个「秒级才变一次」的数字空转。5 秒一次够看，也够用户点
@@ -455,17 +465,59 @@ class SlotState:
     #: 自检里「改均价不许影响两列盈亏」那条护栏（它正是当年跟错账的证据）。
     cost: dict = field(default_factory=dict)
     #: 本交易日**已经落袋**的平仓盈亏（元）。当日盈亏 = 这个 + 持仓盈亏。
-    #: 🔴 2026-11-28 用户定稿：**不持久化**。跨交易日第一次读时从 f(data)
-    #: 的回测交易记录算出当天已平仓那几笔（`_today_realized_from_backtest`），
-    #: 之后本进程里新触发的平仓由 `_note_theo_close` 增量累加。重启直接重算，
-    #: 磁盘上不再有一份会过期的数字。
+    #: 🔴 2026-11-29 用户定稿口径（三轮）：
+    #:   「当日平仓盈亏不是应该就看实时和历史数据拼接的回测记录就好了吗？」
+    #:   「策略实盘加载后实时的当日开仓平仓要记录下来，以供显示当日盈亏？」
+    #:   「不要用 json 这种持久化设计 …… 每次重启加载都会读取到正确的理论流水」
+    #: ⇒ **纯内存**两份东西相加，磁盘上不留任何一份会过期的数：
+    #:   · `real_base`：加载时（以及每换一个交易日）从**拼接帧回测**取一次的底数
+    #:     —— 就是「历史 + 补历史 + 实时」那份帧重跑一遍的当日已平仓；
+    #:   · `real_legs`：本进程新发出去的平仓（`_note_order_close` 用**发单价**记），
+    #:     只在「帧还看不见这一笔」时才有用 —— 帧一旦长出那根 bar，回测就按
+    #:     那根的开盘价把同一笔结掉了，再加一条腿就是两遍（见 `real_base_td`）。
+    #: 重启 ⇒ `real_base` 当场按同一份帧重算，`real_legs` 清空 ⇒ 拿到的永远是
+    #: 「这份帧对应的理论流水」，不会有一份旧 json 挂着。
     #: 口径：平仓那半按 **(平仓价 − 昨收)**，和持仓浮动的隔夜基准同源。
     real_day: float = 0.0
     real_day_of: str = ""
-    #: 上次记账用的理论仓 / 那一仓的理论建仓价。只在 `_slot_pnl` 里随理论仓
-    #: 变化推进，不落盘 —— 落盘的是算出来的 `real_day`，不是这个中间状态。
-    theo_book_qty: int = 0
-    theo_book_px: float = 0.0
+    #: 当日已落袋的**回测底数**（`real_day_of` 那一天，加载 / 换日时算一次）。
+    real_base: float = 0.0
+    #: `real_base` 用的那份数据**长到了哪一天**（df 末根的交易日）。
+    #:
+    #: 🔴 这是「底数 + 内存腿」不重复计数的唯一判据，别删：底数一旦是照「数据已经
+    #: 长到这一天」的那份算的，那这一天的平仓回测**自己就算进去了**（回测按当天那根
+    #: bar 的开盘价结仓，而它的开盘价正是我们这一刻的成交价）。此时再记一条内存腿，
+    #: 同一笔就有了两份 —— 白糖 2026-11-27 的 `(5221−5217)×7×10 = 280` 会变成 560。
+    #: 处置：`_note_order_close` 发现这一天已被覆盖就**作废底数、改记腿**。
+    #: 反过来，数据还停在上一交易日时算出的底数看不见这一笔，内存腿才是必需的。
+    #:
+    #: 🔴 判据是「数据到哪天」，**不是「有没有实时帧」**（用户 2026-11-29：「天勤
+    #: 能补历史也可以补充到最新状态 …… 数据就已经比较完整了，应该算」）。天勤把库
+    #: 补到当天时，这份底数和实时帧那份等价，照常写这里、照常缓存。空串只表示
+    #: 「这份数据缺当天那根」，`BASE_RECHECK` 之后会重算。
+    real_base_td: str = ""
+    #: `real_base` 是什么时候算的（`time.time()`）。
+    #:
+    #: 🔴 只给「缺当天那根」的底数用（`real_base_td == ""`，即手上数据只到上一个
+    #: 已收盘交易日那份）。那种底数看不见今天有没有平仓，而且**不一定会等到帧**
+    #: （柜台账户根本没中金所行情），所以必须按时间自己重算一遍：后台补数补完了、
+    #: 库里长出新 bar 了，靠这一条才刷得到界面上。
+    #: 数据已经到当天时（`real_base_td` 非空）不用它 —— 那个判据比时间准。
+    real_base_at: float = 0.0
+    #: 本进程记下的当日理论成交流水（内存，不落盘）：
+    #: `{"t": 交易日, "kind": open|close, "px": 价, "pre": 昨结算,
+    #:   "lots": 手数, "dir": 方向}`。
+    real_legs: list = field(default_factory=list)
+    #: 最近一笔**理论平仓真的成交**的交易日（夜盘归下一个工作日）。
+    #:
+    #: 🔴 和 `real_day_of`（「已落袋这份缓存是哪天的」）是两件事，别合。
+    #: `_day_td` 就是拿它把「当日」抬到平仓成交那天。为什么要抬：日线帧里虽然
+    #: 有「正在走的那根」（夜盘 21:00 一开就长出来了），但 `_slot_pnl` 判「当日」
+    #: 读的是**策略当前那一根**，而发单往往发生在下一根刚开、策略还没算到它的时候
+    #: —— 这一笔属于新的交易日，不抬就会整笔记到昨天去（2026-11-29 白糖，
+    #: `(5221 − 5217) × 7 × 10 = 280` 显示成 0）。
+    #: 比末根旧就自动不起作用（`_day_td` 取两者较晚），所以不用手工清。
+    day_extra: str = ""
     #: 理论建仓价 —— 「持仓盈亏 / 当日盈亏」两列**只读这三个数 + 行情**，
     #: 既不读台账（`cost`/`real_day`），也不读账户成交。
     #: 用户 2026-11-20 明确：这两列是「策略理论上」的数，跟实际下单无关。
@@ -525,6 +577,11 @@ class SlotState:
     # 加载时回测已有仓一律不开，只有新实时数据改变理论仓（target）才交易。
     # 之后 `delta = target − based_target`；换月是独立的实时事件。
     based: bool = False
+    # 本进程里**真的用数据算出过一轮信号**（`frame_ok` 且走到了写 target 那一步）。
+    # `target` 的初始值 0 只代表「还不知道」，不代表「策略认为该空仓」—— 两者
+    # 在界面上长得一模一样，所以加载首轮播种基线时必须分得清（见 `_seed_theo`，
+    # 2026-11-29 周日 NR 那次的病根）。
+    sig_ok: bool = False
     underlying: str = ""       # 当前真实主力合约
     last_bar: object = None
     # 这一轮算信号用的是哪份行情：「本地 N 根 + 实时 M 根」/「退回实时原始价」/
@@ -1459,8 +1516,9 @@ class PortfolioRunner:
     def _save_book(self, st: SlotState) -> None:
         """保留空壳：去台账架构后**什么都不落盘**。
 
-        held 由 H 播种 / F 发单落定，real_day 由回测交易记录重算 —— 两者都是
-        纯内存状态。旧版本写在 `positionbook` 里的账本不再被读，也不再被更新；
+        held 由 H 播种 / F 发单落定，real_day 由「回测底数 + 内存里的当日流水」给
+        —— 全是纯内存状态，磁盘上不留（用户 2026-11-29：「不要用 json 这种持久化
+        设计」）。旧版本写在 `positionbook` 里的账本不再被读，也不再被更新；
         这里留个空壳只是为了不牵动还在调它的旧代码路径。
         """
         return
@@ -2068,6 +2126,9 @@ class PortfolioRunner:
         tgt = int(st.target or 0)
         sig = 1 if tgt > 0 else (-1 if tgt < 0 else 0)
         st.signal = sig
+        # 腿的 target 是父级按一篮子权重算好后写进来的 —— 那就是策略口径的真值，
+        # 允许 `_seed_theo` 拿它落定基线（否则截面腿永远停在 `based=False`）
+        st.sig_ok = True
         st.lots = abs(tgt)
         st.theo_lots, st.theo_lots_sig, st.theo_lots_src = 0, 0, ""
         # 方向变了才记建仓价；同向不加价（`_put_theo` 的同级不覆盖规则）。
@@ -2405,6 +2466,8 @@ class PortfolioRunner:
                 st.signal = max(0, st.signal)
             elif getattr(st.cfg, "short_only", False):
                 st.signal = min(0, st.signal)
+            # 这一轮信号是**真数据算出来的** ⇒ 允许 `_seed_theo` 按它落定基线
+            st.sig_ok = True
             if not open_now:
                 # K 线内那一族的触发价要盘中价格才算得出来，收盘后重算只会
                 # 把最后一根的价位当成「现在」。保留上一轮的目标就行
@@ -2418,6 +2481,8 @@ class PortfolioRunner:
         # 一路加仓 / 减仓（`_rebalance` 只比 `target − based_target`，会当成信号变了）。
         # 回测里手数是开仓那一根定死的，实盘必须一样。
         st.target = self._theo_lots_qty(st)
+        # 走到这里 ⇒ 这一轮信号确实由数据算出，`target` 是策略的真实口径
+        st.sig_ok = True
         self._sync_theo_entry(st, self._mark_price(st, df))
         if int(st.target) != prev:
             # 目标一变就**落一次盘**（不只是写进界面那份内存日志）。
@@ -3509,6 +3574,18 @@ class PortfolioRunner:
         if (1 if tgt > 0 else -1) != (1 if delta > 0 else -1):
             return                      # 这一笔是平仓，不是建仓
         self._put_theo(st, px, 1 if tgt > 0 else -1, THEO_ORDER)
+        # 当日流水：开仓也落一行**内存腿**（用户 2026-11-29「实时的当日开仓
+        # 平仓要记录下来」，且「不要用 json 这种持久化设计」）。金额不用它算 ——
+        # 持仓浮动的基准是 `theo_px`，这里只为「这一行今天开过仓」留个据
+        # （反手时 `delta` 里含平掉的旧仓，所以只记 `|target|`）。
+        opened = min(abs(int(delta)), abs(tgt))
+        if opened:
+            day = daylimit.trading_day()
+            st.real_legs.append({"t": day, "kind": "open", "px": float(px or 0),
+                                 "pre": 0.0, "lots": int(opened),
+                                 "dir": 1 if tgt > 0 else -1})
+            if len(st.real_legs) > 200:
+                st.real_legs = st.real_legs[-200:]
 
     def _note_ib_entry(self, st: SlotState, px: float, sig: int) -> None:
         """K 线内触发：用**策略算出来的触发价**记建仓价（`ib` 档）。
@@ -3651,8 +3728,23 @@ class PortfolioRunner:
 
         只写内存：不读账户、不发单、不写盘；`based_target = target` 保证加载
         这一刻 `delta = 0`，一手不发。
+
+        🔴 **只在「真的算过一轮」之后才落定**（`st.sig_ok`，见上面的注释）：
+        加载首轮行情还没到位时 `target` 是初始 0，「拿它当空仓基线」会让第一根
+        真数据算出来的 −1 变成一笔新开仓。没算出来就**不落定**，等下一轮 ——
+        `based` 保持 False，`_rebalance` 那一轮本来也不许发单。
         """
         if st.based:
+            return int(st.target or 0)
+        # 🔴 这一轮**还没真算出信号**时不许落定基线（2026-11-29）：
+        # `target` 那时还是 dataclass 的初始值 0，它不是「策略认为该空仓」，
+        # 是「还不知道」。拿它当基线 ⇒ 等帧恢复、算出 −1 时 `delta = −1 − 0`
+        # 会**再发一笔同向开仓**。周日的现场就是这样：NR 30m / 2h 的帧被判
+        # 「库没补上」整帧降级、target 一次没写，基线被落成 0，而账户里周五
+        # 那 1 手空单还在 —— 界面「理论 +0」，周一开盘却会各自再卖一手。
+        # 判据只能是「真的算过一轮」（`sig_ok`）：用「target 非 0」会把真正
+        # 空仓的策略挡在门外，`based` 永远立不起来。
+        if not bool(getattr(st, "sig_ok", False)):
             return int(st.target or 0)
         if self._ib_on(st) and not int(st.target or 0):
             n = int(self._theo_lots_qty(st) or 0)
@@ -3661,6 +3753,47 @@ class PortfolioRunner:
         st.based_target = int(st.target or 0)
         st.based = True
         return int(st.target or 0)
+
+    def _asof_td(self, st: SlotState) -> str:
+        """策略**最后一根 K 线**所属的交易日 —— 也就是「当日盈亏」的那个「当日」。
+
+        🔴 不能用 `daylimit.trading_day()`（= 此刻的交易日）。2026-11-29 用户报：
+        「IC、IM 这些短线策略都是周五开仓、还没平仓，持仓盈亏和当日盈亏应该一样，
+        现在当日盈亏多了些 …… 当日应该是算策略的最后一根 K 线的交易日？」
+
+        根因就是拿「现在」当当日：IC / IM **没有夜盘**，周日（或任何一种休市状态）
+        打开界面时 `trading_day()` 给的是**下周一**，而策略最后一根 K 线是
+        周五 15:00 ⇒ 周五建的仓被判成「隔夜仓」，浮动基准从建仓价换成昨收，
+        当日盈亏立刻比持仓盈亏多出一截。工作日 20:00 之后（夜盘还没开）同理 ——
+        它会把「今天」算成明天。
+
+        bar 的交易日口径和 `daylimit.trading_day()` 完全一致（夜盘 20:00 后归
+        下一个工作日、周末顺延），所以这里只换「取哪一刻」，不另立一套规则。
+        """
+        key = self._skey(st.cfg)
+        kl = self._klines.get(key)
+        if kl is None or not len(kl):
+            return daylimit.trading_day()
+        try:
+            ns = int(kl["datetime"].iloc[-1])
+        except (KeyError, IndexError, TypeError, ValueError):
+            return daylimit.trading_day()
+        cache = getattr(self, "_asof_cache", None)
+        if cache is None:
+            cache = self._asof_cache = {}
+        ck = (key, ns)
+        hit = cache.get(ck)
+        if hit is not None:
+            return hit
+        try:
+            from ttrade.tqfetch import local_time
+            td = daylimit.trading_day(local_time([ns])[0])
+        except Exception:                  # noqa: BLE001 - 换算不了就退回此刻
+            td = daylimit.trading_day()
+        if len(cache) > 500:
+            cache.clear()
+        cache[ck] = td
+        return td
 
     def _slot_pnl(self, st: SlotState) -> tuple[float, float, float, str]:
         """这条策略的「品种价格 / 当日盈亏 / 持仓盈亏」——**全是理论值**。
@@ -3689,22 +3822,39 @@ class PortfolioRunner:
 
         - **品种价格** = 当前主力合约最新价（没仓也显示）。
         - **持仓盈亏** = (最新价 − 理论建仓价) × 理论手数 × 乘数。
-        - **当日盈亏** = (最新价 − 当日基准) × 理论手数 × 乘数
-          **＋ 本策略本交易日已落袋的平仓盈亏**；**当日基准**：
-          理论仓是**今天**建的 ⇒ 就是建仓价（所以当天新仓的浮动部分和持仓盈亏相等）；
-          隔夜仓 ⇒ 昨结算（只算今天这一天的波动）。这正是回测里
-          `position(t)=signal(t-1)` 那个假设下的「今天赚了多少」。
+        - **当日盈亏** = (最新价 − **当日基准**) × 理论手数 × 乘数
+          **＋ 本策略本交易日已落袋的平仓盈亏**（`real_day`：`(平仓价 − 昨收) ×
+          手数 × 乘数 × 方向`，来源见 `_realized_today`：当日流水优先、拼接帧
+          回测兜底）。
 
-        以前当日盈亏 = 昨结算持仓 + 台账已落袋。问题：新建的理论仓也拿合约的
-        昨结算当成本 ⇒ 今天开的仓会算出一个巨大的假当日盈亏（IC 11-20 实测
-        +55,400，而持仓盈亏只有 +8,080，差 6.9 倍）。现在浮动部分按理论
-        建仓价/昨结算算，已落袋那一半照旧加回来（11-26）。
+        🔴 **「当个交易日」= `_day_td`**：策略最后一根 K 线所属的交易日，与最近
+        一笔平仓成交日，取较晚的那个。不是此刻的交易日，更不是自然日（用户
+        2026-11-29）。两档基准：
+        · 理论仓是**该交易日**建的 ⇒ 基准 = 理论建仓价（当日盈亏 ≡ 持仓盈亏）；
+        · 隔夜仓 ⇒ 昨收（当日盈亏只算这一天，见 11-27 口径）。
+        IC / IM 这类没有夜盘的短线策略就是被「此刻」坑的：周日打开界面时
+        `trading_day()` 是下周一，周五建的仓被判成隔夜仓，基准从建仓价换成昨收，
+        当日盈亏立刻比持仓盈亏多一截 —— 用户原话「持仓盈亏和当日盈亏应该一样的，
+        现在当日盈亏多了些 …… 当日应该是算策略的最后一根 K 线的交易日」。
+        反过来只认「最后一根 K 线」也不行：夜盘平掉的仓属于下一个交易日，而这里
+        「最后一根」读的是策略**算到**的那一根 —— 21:00 发单那一刻策略还没算到
+        新的那根，仍是昨天最后一根 ⇒ 整笔记到昨天，今天这格变回 0。白糖
+        2026-11-27 21:00 那一笔就是这么漏的（`_day_td` 会把「当日」抬到平仓
+        成交那天）。
+
+        🔴 注意「日线帧里有没有正在走的那根」和这件事**无关**：有夜盘数据时，
+        21:00 一开，次日那根日线就在帧里了（只是 `_refresh_signal` 算信号时会
+        把「还在走」的末根 `iloc[:-1]` 切掉）。当日已落袋的**底数**读的是没切的
+        那份帧（`_signal_frame`），所以它看得见这一笔。
+
+        🔴 两档的分界就是「这笔仓是不是**该交易日**建的」：
+        · 是该交易日建的 ⇒ 基准 = 建仓价 ⇒ `当日盈亏 ≡ 持仓盈亏`（同一个式子）。
+          日内策略（IC / IM 那种当天进当天出的）永远落在这一档，用户 11-29
+          的原话就是「持仓盈亏和当日盈亏应该一样的」。
+        · 隔夜仓 ⇒ 基准 = 昨收，当日盈亏只算「这一天」的变动。
         """
         price = self._last_px(st.underlying)
         qty = self._theo_qty(st)
-        # 理论仓一变就记一笔「已落袋」：和回测的逐笔口径同源（理论价 + 手数），
-        # 不经柜台成交、不读账本均价。必须先于下面的 real 取值。
-        self._note_theo_close(st, qty, price)
         real = self._realized_today(st)
         if not qty:
             # 理论空仓：持仓盈亏是 0；**当日盈亏仍要留着当天已平仓那一半**
@@ -3725,87 +3875,175 @@ class PortfolioRunner:
             return (price, float("nan"), float("nan"),
                     "策略还没给出建仓价（这一笔的委托还没发出去）")
         pos = (px - entry) * qty * mult
+        # 🔴 「当日」= `_day_td`：策略最后一根 K 线所属的交易日，与最近一笔
+        # **平仓真的成交**的交易日，取较晚的那个。不是此刻：
+        #   · 该交易日建的仓 ⇒ 基准就是建仓价，于是当日盈亏 ≡ 持仓盈亏
+        #     （用户 2026-11-29：「周五开仓、还没平仓，两个数应该一样」）；
+        #   · 隔夜仓 ⇒ 昨收（当日盈亏只算这一天）。
+        # 用「此刻的交易日」判这两档就是 IC / IM 那条 bug：周日打开界面时
+        # `trading_day()` 是下周一，周五建的仓被当成隔夜仓，基准换成昨收，
+        # 当日盈亏立刻比持仓盈亏多出一截。
+        # 反过来只认「最后一根 K 线」也会错：夜盘平的仓属于下一个交易日，而
+        # 21:00 发单那一刻策略还没算到新的那根（白糖 2026-11-27 21:00 那一笔）。
+        td = self._day_td(st)
         theo_day = str(getattr(st, "theo_day", "") or "")
-        if theo_day and theo_day == daylimit.trading_day():
-            pre = entry                  # 今天开的仓：当日盈亏 ≡ 持仓盈亏
-        else:
-            pre = self._pre_px(st.underlying) or entry
-        day = (px - pre) * qty * mult + real
         note = ""
-        if not theo_day:
-            note = "理论建仓日未知，当日盈亏按建仓价算"
+        if theo_day and theo_day == td:
+            pre = entry
+        else:
+            pre = self._pre_px(st.underlying)
+            if pre <= 0:
+                # 刚加载、主连还没推来 underlying 时取不到昨收：退回建仓价兜底，
+                # 绝不因此把这一格写成 0（11-26 那三条「平仓盈亏为 0」的坑）
+                pre = entry
+                note = "拿不到昨收，当日盈亏暂按建仓价算"
+            elif not theo_day:
+                note = "理论建仓日未知，当日盈亏按昨收算"
+        day = (px - pre) * qty * mult + real
         return price, day, pos, note
 
-    def _note_theo_close(self, st: SlotState, qty: int, price: float) -> None:
-        """按「理论仓减少」记一笔已落袋盈亏 —— 回测口径，不碰账本。
+    def _note_order_close(self, st: SlotState, delta: int, px: float) -> None:
+        """`_send()` 出口的**平仓那一半**：用**发单价**落一笔当日已落袋。
 
-        触发点是**理论仓变化**，不是成交回报：界面上这几列本来就是策略理论值，
-        柜台成没成、成交价多少都不该改它。用户 2026-11-26 明确「从回测中更容易
-        获得，不从账本获得」，把原来 `_book_cost()` 里那套搬到这里。
+        为什么只有这里可信：平仓价是策略在这一刻真正报进交易所的价（对手价），
+        和 `theo_px` 的 `order` 档完全对称。目标变的那一刻还没有价 —— 收盘、
+        午休、夜盘前都可能差十几分钟甚至一整个跳空（2026-11-27 的白糖：目标
+        20:42 翻平、21:00 成交在 5221，中间 4 个点 = 280 元）。
 
-        🔴 **平仓基准 = 昨收**（2026-11-27 用户改口径）：当日盈亏问的是「今天
-        赚了多少」，平掉的那部分也要站在今天的角度量 —— `(平仓价 − 昨收) ×
-        减掉的手数 × 乘数 × 方向`。用建仓价算的是「这笔持仓从头到尾赚了多少」，
-        跨日的老仓会把昨天的浮动记到今天头上，不是用户要的当日口径。和持仓
-        浮动那一半的隔夜基准完全同源（都走 `_pre_px`）。
+        **结算日 = 发单时刻的交易日**（`daylimit.trading_day()`，夜盘 21:00 归
+        次日）—— 不是「信号那根 K 线的交易日」。所以夜盘平的仓落在下周一，
+        `_day_td` 会把这一行的「当日」也抬到那天。
 
-        - 同方向减仓：`(现价 − 昨收) × 减掉的手数 × 乘数 × 方向`
-        - 反手 / 归零：先把旧仓全平掉（同样按昨收），新仓另起一个基准价
-        - 加仓：只换基准，不算已落袋
+        平掉了多少手（只要两个数：`target` 和 `based_target`）：
 
-        `theo_book_*` / `real_day` 都不落盘：重启后当天的已落袋从回测交易记录
-        重算（`_today_realized_from_backtest`），本进程新平的那笔由这里增量加，
-        不会重复记。
+        - 同方向减仓 ⇒ `|旧仓| − |目标|`；
+        - 反手 / 全平 ⇒ `|旧仓|`；
+        - 不会超过这一笔真正发出去的手数（`|delta|`）。
+
+        🔴 `旧仓` = `based_target`（**已经按哪个 target 发过单**）。调用点就在
+        `_send` 里，那一刻它还没前移（前移是 `_rebalance` 在 `_send` 返回之后做
+        的），正好就是这一笔要平掉的那一仓。所以「目标 20:42 归零、21:00 才发单」
+        这种跨好几个 tick 的情形**不需要任何中间状态**：20:42 那一刻只是 target
+        变了、没发单，就什么都别记（`_slot_pnl` 也不许动这个数）。
         """
-        qty = int(qty or 0)
-        prev = int(getattr(st, "theo_book_qty", 0) or 0)
-        if prev == qty:
+        tgt = int(getattr(st, "target", 0) or 0)
+        prev = int(getattr(st, "based_target", 0) or 0)
+        if not delta or not prev:
+            return
+        if tgt and (prev > 0) == (tgt > 0):
+            closed = abs(prev) - abs(tgt)        # 同方向减仓
+        else:
+            closed = abs(prev)                   # 反手 / 全平
+        closed = min(int(closed), abs(int(delta)))
+        if closed <= 0:
             return
         mult = self._volume_multiple(st)
-        px = float(price or 0)
-        # 昨收优先；刚加载、主连还没推来 underlying_symbol 时取不到，退回开仓价
-        # 兜底（和 `_slot_pnl` 浮动那半的 `_pre_px(...) or entry` 同一套退路），
-        # 绝不能因此把平仓盈亏记成 0 —— 那正是 11-26 修掉的坑。
-        pre = self._pre_px(st.underlying) or float(getattr(st, "theo_book_px", 0) or 0)
-        if prev and pre > 0 and mult > 0 and px == px and px > 0:
-            if qty and (prev > 0) == (qty > 0):
-                closed = abs(prev) - abs(qty)   # 同方向减仓
-            else:
-                closed = abs(prev)              # 反手 / 全平
-            if closed > 0:
-                pnl = (px - pre) * closed * mult * (1 if prev > 0 else -1)
-                st.real_day = self._realized_today(st) + pnl
+        if mult <= 0:
+            return
+        px = float(px or 0)
+        if not (px == px and px > 0):
+            return
+        # 昨收在**这一刻**定下来（事后结算价一改，这笔数就漂了）。取不到就退回
+        # 理论建仓价 —— 和 `_slot_pnl` 浮动那半的 `_pre_px(...) or entry` 是同一套
+        # 退路，绝不因此记成 0（11-26 那三条「平仓盈亏为 0」的坑）。
+        pre = self._pre_px(st.underlying) or float(getattr(st, "theo_px", 0) or 0)
+        day = daylimit.trading_day()
+        # 记一条**内存腿**（用户 2026-11-29：流水只记在内存里，不落盘）。
+        if st.real_day_of != day:
+            # 换交易日：上一天那份底数和腿一起作废
+            st.real_day_of = day
+            st.real_base = 0.0
+            st.real_base_td = ""
+            st.real_legs = []
+        elif (str(getattr(st, "real_base_td", "") or "") >= day) and st.real_base:
+            # 🔴 同一天，而底数是照「数据已经长到这一天」的那份算出来的 ⇒ 回测早就
+            # 按当天那根 bar 的**开盘价**把这一笔结掉了，底数里那一笔**就是它**。
+            # 底数原样留着再记一条腿，同一笔就成两份 —— 白糖 2026-11-27 的
+            # `(5221−5217)×7×10 = 280` 会显示成 560。
+            # 所以：作废底数，改由内存腿记。本进程发的每一笔都进腿，重启之前
+            # 那些仍由底数给（那种情形下 `real_day_of` 还是上一天，走上面那一支）。
+            st.real_base = 0.0
+            st.real_base_td = ""
+        st.real_legs.append({"t": day, "kind": "close", "px": px, "pre": pre,
+                             "lots": int(closed),
+                             "dir": 1 if prev > 0 else -1})
+        if len(st.real_legs) > 200:          # 内存上限，日内高频策略也不会到
+            st.real_legs = st.real_legs[-200:]
+        # 按「底数 + 内存腿」重算一次（不在这里做加法：唯一真源只有这两份）
+        st.day_extra = day
+        st.real_day = float(getattr(st, "real_base", 0.0) or 0.0) \
+            + self._legs_realized(st, day, mult)
+        self._log(
+            f"{st.title()}：当日已落袋 {st.real_day:+.2f}"
+            f"（平 {closed} 手 @ {px:.2f}，昨收 "
+            f"{pre:.2f}，交易日 {day}）")
 
-        if qty:
-            if not prev or (prev > 0) != (qty > 0):
-                st.theo_book_px = float(getattr(st, "theo_px", 0) or px)
-            st.theo_book_qty = qty
-        else:
-            st.theo_book_qty = 0
-            st.theo_book_px = 0.0
+    def _today_realized_from_backtest(self, st: SlotState,
+                                     today: str = "") -> tuple:
+        """从 f(data) 的**回测交易记录**算今天已落袋 —— 加载 / 换日时的**底数**。
 
-    def _today_realized_from_backtest(self, st: SlotState) -> float:
-        """从 f(data) 的**回测交易记录**算今天已落袋（2026-11-28 用户定稿）。
+        用户 2026-11-28：「当日盈亏 real_day 也不需要持久化，从策略的回测记录里
+        头完全可以算出当日的盈亏。」2026-11-29 定做法：「只用管理论的，不用管
+        实际的成交情况」「每次重启加载都会读取到正确的理论流水」—— 所以每次
+        加载（以及每换一个交易日）都跑**一次**这个函数当底数，本进程新发的
+        平仓另外记在内存腿里（`_note_order_close`），两者相加。
 
-        用户：「当日盈亏 real_day 也不需要持久化，从策略的回测记录里头完全
-        可以算出当日的盈亏。」所以重启 / 跨日第一次读时，用**和回测同一份
-        f(data)** 跑一遍回放，只取 `exit_date` 落在今天的那几笔，按用户口径
-        `(平仓价 − 昨收) × 手数 × 乘数 × 方向` 求和。之后本进程新触发的平仓
-        由 `_note_theo_close` 增量累加，不再每帧重跑回测。
+        仍然是**和回测同一份 f(data)**（历史 + 补历史 + 实时拼起来那份）跑一遍
+        回放，只取 `exit_date` 落在 `today` 的那几笔，按用户口径
+        `(平仓价 − 昨收) × 手数 × 乘数 × 方向` 求和。
 
-        截面腿 / 机器学习没有可直接复用的单品种回测交易记录：它们仍由本进程
-        `_note_theo_close` 累加，跨日返回 0；不拿近似值冒充回测口径。
-        取数失败（行情没订上 / 库被锁）也返回 0，绝不写一份错数进内存。
+        🔴 「今天」由调用方给（`_day_td`：帧末交易日与最近一笔平仓成交日取
+        较晚），**不在这里另取一份** —— 以前这里用 `_asof_td`（帧末交易日）
+        单独判，于是「夜盘 21:00 已发单、策略还停在昨天那根」时，回测里那笔的
+        `exit_date` 属于新的交易日，被这一行筛掉 → 恒 0（2026-11-29 白糖）。
+        同一个页面里两个「当日」各算一次，就是这类账永远对不上的根源。
+
+        截面腿 / 机器学习没有可直接复用的单品种回测交易记录：这里返回 0（那是
+        「本来就没有」，不是失败），它们靠当日流水（`_note_order_close` 记的）拿
+        已落袋 —— 比原来「跨日恒 0」还准一点。
+
+        🔴 **算不出来时才返回 `None`，不是遇事就 0**。实盘能用的数据是**三块**
+        （用户 2026-11-29）：「本地数据库的历史行情 + 天勤补历史行情 + 实时」。
+        按「谁最全用谁」退：
+
+        | 情况 | 拿什么算 | 返回 |
+        |---|---|---|
+        | 实时帧正常（订阅上了） | 本地库 + 天勤补的 + 实时，三块拼起来那份 | `(数, 帧末交易日)` |
+        | 没订阅上 / 帧降级 | **天勤补进库的那段历史**（`load_main`） | `(数, 库尾交易日)` |
+        | 库也读不出来 | —— | `(None, "")`，下一轮重试 |
+
+        🔴 第二行**不是「只配当参考值」**。用户 2026-11-29 原话：「天勤能补历史也
+        可以补充到最新状态，所以天勤能补历史，数据就已经比较完整了，应该算。」
+        天勤的 `get_kline_serial` 一路给到**当下正在走的那根**（日线几十年、1h 约
+        五年、5m 约半年），补进库之后 `load_main` 的库尾就是今天 —— 这种底数跟
+        实时帧那份**等价**，直接采用、该缓存就缓存。
+
+        真正要小心的是「库尾还停在上一交易日」那种（后台补数还没跑完 / 网络不通）：
+        这时「今天平的那笔」在回测记录里根本不存在，算出来是个**缺料的 0**。所以
+        判据不用「有没有实时帧」，而是**这份 df 到底长到了哪天** —— 见返回的第二个
+        值 `seen_td`：`seen_td >= today` 才允许缓存，否则 `_realized_today` 会
+        弃用它并在 `BASE_RECHECK` 之后重算，同时 `_wake_hist_topup` 会去催天勤补。
         """
         if self._is_ml(st.cfg) or self._child_of.get(st.cfg.sid) in self._cross:
-            return 0.0
+            return 0.0, ""
         try:
             kl = self._klines.get(self._skey(st.cfg))
-            if kl is None or not len(kl):
-                return 0.0
-            df = self._signal_frame(st, kl)
+            df = None
+            if kl is not None and len(kl):
+                df = self._signal_frame(st, kl)
             if df is None or df.empty:
-                return 0.0
+                # 没订阅上 / 帧降级（库有断口、帧尾落后）⇒ 退到**库里的历史**
+                # （＝天勤补历史补进来的那份，见 `_top_up` / `SupplementThread`）
+                df = tqdata.load_main(st.cfg.symbol, st.cfg.exchange,
+                                      st.cfg.period, adjust="qfq")
+            if df is None or df.empty:
+                return None, ""
+            today = today or self._day_td(st)
+            try:
+                seen = str(daylimit.trading_day(df.index[-1]))
+            except Exception:  # noqa: BLE001 - 索引不是时间就当没覆盖
+                seen = ""
+            self._wake_hist_topup(st, df, today)
             mode = getattr(st.cfg, "factor_mode", "") or ""
             if st.cfg.family == "factor" or mode:
                 df = self._with_aux(st, df)
@@ -3816,10 +4054,9 @@ class PortfolioRunner:
             rp = replay.run(st.cfg, df, extra=extra, with_bh=False)
             trades = (getattr(getattr(rp, "res", None), "trades", None)
                       or [])
-        except Exception:  # noqa: BLE001 - 算不出来就 0，不写错数
-            return 0.0
+        except Exception:  # noqa: BLE001 - 真的取不到数才放弃，绝不写 0 进缓存
+            return None, ""
 
-        today = daylimit.trading_day()
         pre = self._pre_px(st.underlying)
         mult = self._volume_multiple(st)
         out = 0.0
@@ -3835,15 +4072,181 @@ class PortfolioRunner:
             direction = int(getattr(t, "direction", 0) or 0)
             if px > 0 and basis > 0 and lots and mult > 0:
                 out += (px - basis) * lots * mult * direction
+        return out, seen
+
+    def _wake_hist_topup(self, st: SlotState, df, today: str) -> bool:
+        """手上的帧只要没长到 `today`，就叫一次后台补数（天勤补历史）。
+
+        🔴 为什么非要有这一步：实盘能用的数据是**三块**（用户 2026-11-29）——
+        本地库历史 + 天勤补进库的历史 + 实时。少了实时那一块时（柜台账户没有
+        中金所行情、订阅还没回填），`load_main` 给的最后那根往往就是上一个已
+        收盘交易日，于是「今天平的那一笔」在回测记录里**根本不存在**，当日
+        盈亏眼睁睁看着是 0。这时候唯一能救的就是让天勤把当天那根补进库。
+
+        **不阻塞、不报错**：`SupplementThread` 自己单线程排队、同品种 10 分钟
+        内只跑一次、失败也只写一行日志。这里全是尽力而为 —— 补不上，
+        `_realized_today` 那边还有「按时间重算」兜着。
+
+        返回是否真的叫了一次补数（自检用）。
+        """
+        try:
+            last = None
+            if df is not None and len(df):
+                last = str(daylimit.trading_day(df.index[-1]))
+            if last and today and last >= today:
+                return False          # 这份帧已经覆盖当天，没什么可补的
+            key = self._skey(st.cfg)
+            seen = getattr(self, "_hist_wake", None)
+            if seen is None:
+                seen = self._hist_wake = {}
+            now = time.time()
+            if now - seen.get(key, 0.0) > 300:      # 日志每 5 分钟最多一条
+                seen[key] = now
+                self._log(
+                    f"{st.title()}：手上的行情只到 {last or '—'}（要 {today}），"
+                    "叫天勤补当天那根（后台，不挡主循环）")
+            live_data.SupplementThread.get().submit(
+                st.cfg.symbol, st.cfg.exchange, {"price": True}, log=self._log)
+            return True
+        except Exception:  # noqa: BLE001 - 补数是锦上添花，绝不影响算当日盈亏
+            return False
+
+    def _day_td(self, st: SlotState) -> str:
+        """这一行「当日盈亏」到底是**哪个交易日**的 —— 全页面唯一口径。
+
+        取两者较晚的那个：
+
+        - `_asof_td`：策略最后一根 K 线所属的交易日；
+        - `day_extra`：最近一笔**理论平仓真的成交**的交易日。
+
+        为什么要取较晚的：`_asof_td` 读的是**策略算到的那一根**所属的交易日，而
+        发单发生在下一根刚开、策略还没算到它的时候（20:42 翻平、21:00 夜盘开盘
+        才发单），这一笔属于**平仓成交的那个交易日**，比策略当前那根晚一天。
+        只认 `_asof_td` 就会把这一整笔按到昨天去 —— 2026-11-29 用户报的「白糖
+        当日盈亏该有几百，却显示 0」就是这么来的。
+
+        🔴 这跟「日线帧里有没有正在走的那根」是两件事：有夜盘数据时 21:00 那根
+        就在帧里了，但 `_slot_pnl` 的「当日」（`_asof_td`）读的是**策略当前这根**，
+        所以还是要靠 `day_extra` 把「当日」抬到平仓成交那天。
+
+        IC / IM 那类（`⑤` 修的那条）没有平仓，`day_extra` 恒空，取到的就是
+        `_asof_td`，行为不变。
+        """
+        a = self._asof_td(st)
+        x = str(getattr(st, "day_extra", "") or "")
+        if a and x:
+            return a if a >= x else x
+        return a or x
+
+    def _legs_realized(self, st: SlotState, day: str, mult: float) -> float:
+        """把内存里当天的**平仓腿**按 `(理论平仓价 − 昨收) × 手数 × 乘数 × 方向` 加起来。
+
+        口径与 `_today_realized_from_backtest` 完全一致（都是用户 2026-11-27 定的
+        那个式子），数据来自**策略自己发出去的理论单**，不看柜台成交
+        （用户 2026-11-29：「就是只用管理论的，不用管实际的成交情况」）。
+        """
+        if mult <= 0:
+            return 0.0
+        out = 0.0
+        for leg in (getattr(st, "real_legs", None) or []):
+            if str(leg.get("kind") or "") != "close":
+                continue
+            if day and str(leg.get("t") or "") != str(day):
+                continue
+            px = float(leg.get("px") or 0.0)
+            pre = float(leg.get("pre") or 0.0)
+            lots = int(leg.get("lots") or 0)
+            dirn = int(leg.get("dir") or 0)
+            if px > 0 and lots and dirn:
+                out += (px - (pre or px)) * lots * mult * dirn
         return out
 
     def _realized_today(self, st: SlotState) -> float:
-        """本交易日已落袋：跨日从回测记录重算，日内用内存增量。"""
-        today = daylimit.trading_day()
-        if st.real_day_of != today:
-            st.real_day_of = today
-            st.real_day = self._today_realized_from_backtest(st)
+        """本交易日已落袋 = **回测底数 + 内存里的当日流水**。
+
+        🔴 纯内存，磁盘上一份都不留（用户 2026-11-29：「不要用 json 这种持久化
+        设计，把这个流水在策略实盘加载后记录到内存里头，这样每次重启加载都会
+        读取到正确的理论流水」）。所以：
+
+        | 什么时候 | 谁给 | 代价 |
+        |---|---|---|
+        | 加载后第一次读 / 换交易日 | `_today_realized_from_backtest`：把「历史 +
+          补历史 + 实时」那份拼接帧**重跑一遍**，取当日已平仓的笔 | 每条策略一次 |
+        | 同一交易日内再读 | 直接用缓存（`real_day_of` 挡住） | 0 |
+        | 本进程新发出的平仓 | `_note_order_close` 用发单价记一条内存腿 | 0 |
+
+        🔴 **两份是「二选一」不是「相加」**：帧已经长到这一天时，回测底数里就含着
+        那一笔（它按当天那根 bar 的开盘价结仓，而开盘价正是我们的成交价），此时
+        `_note_order_close` 会**作废底数、改记腿**（判据 `real_base_td`）。所以：
+        · 帧看得见 ⇒ 本进程发的都进腿，底数置 0；
+        · 帧还停在上一交易日（21:00 刚发单、新的那根还没进实时序列）⇒ 底数是 0，
+          腿补上。
+        重启后腿清空，底数照同一份帧重算 ⇒ 拿到的永远是「这份帧对应的理论流水」。
+        """
+        td = self._day_td(st)
+        live_ok = self._live_frame_ok(st)
+        # 帧没背书的老底数要按时间自己重算（`BASE_RECHECK` 那段注释讲了为什么
+        # 一定要有时间这一条：库被后台补好了**不会发事件**）。
+        stale = bool(
+            not st.real_base_td
+            and time.time() - float(getattr(st, "real_base_at", 0.0) or 0.0)
+            > BASE_RECHECK)
+        if st.real_day_of != td or (not st.real_base_td and (live_ok or stale)):
+            base, seen = self._today_realized_from_backtest(st, td)
+            if base is None:
+                # 🔴 **真的取不到数**才走这里（实时帧没有、库也读不出来）。
+                # 绝不写 `real_day_of` 缓存 —— 写进去这一整天就再也不重算了。
+                # 节流 5 秒，别每个 tick 都把几十条策略的全量回测跑一遍。
+                now = time.time()
+                seen_at = getattr(self, "_base_retry", None)
+                if seen_at is None:
+                    seen_at = self._base_retry = {}
+                if now - seen_at.get(st.cfg.sid, 0.0) > 5.0:
+                    seen_at[st.cfg.sid] = now
+                    self._log(f"{st.title()}：当日已落袋的底数还没算出来"
+                              f"（{st.frame_note or '实时行情没就绪、库也读不到'}），"
+                              "等下一轮重试")
+            else:
+                first = not st.real_day_of
+                old = float(getattr(st, "real_base", 0.0) or 0.0)
+                if st.real_day_of != td:
+                    st.real_legs = []        # 换交易日：上一天的腿作废
+                elif base:
+                    # 同一天重算（上一次是「库尾没到当天」那份），新底数里已经含
+                    # 着本进程发的那一笔 ⇒ 腿清掉，否则同一笔算两遍
+                    st.real_legs = []
+                st.real_day_of = td
+                st.real_base = float(base)
+                # 🔴 判据是**这份帧长到了哪天**（`seen`），不是「有没有实时帧」。
+                # 用户 2026-11-29：「天勤能补历史也可以补充到最新状态，所以天勤
+                # 能补历史，数据就已经比较完整了，应该算。」—— 天勤补进库的末根
+                # 就是今天时，这份底数和实时帧那份等价，照常写缓存。
+                # 只有库尾还停在上一交易日（补数没跑完）才留空串：那表示「这是
+                # 一份缺当天那根的底数」，`_note_order_close` 不会作废它，
+                # `BASE_RECHECK` 之后这里会重算，`_wake_hist_topup` 会去催补数。
+                st.real_base_td = seen if (seen and seen >= td) else ""
+                st.real_base_at = time.time()
+                # 日志只在「第一次」「底数变了」「从缺料变成可信」时打：没有帧背书
+                # 时这个分支每 `BASE_RECHECK` 秒就来一次，逐次打就是刷屏。
+                if first or abs(st.real_base - old) > 1e-9:
+                    self._log(f"{st.title()}：当日已落袋底数 "
+                              f"{st.real_base:+.2f}（交易日 {td}，"
+                              f"{'实时帧' if live_ok else '天勤补的历史'}"
+                              f"，数据到 {seen or '—'}）")
+        st.real_day = float(getattr(st, "real_base", 0.0) or 0.0) \
+            + self._legs_realized(st, td, self._volume_multiple(st))
         return st.real_day
+
+    def _live_frame_ok(self, st: SlotState) -> bool:
+        """这条策略此刻有没有**完整可用的实时帧**（订阅上了且没降级）。
+
+        `frame_ok` 是 `_signal_frame` 上一轮给的结论（降级时为 False）。信号还没
+        算过第一轮时它也是 False —— 那正好，这一轮先用「天勤补的历史」兜底，
+        等第一轮信号算完再重算一次。
+        """
+        kl = self._klines.get(self._skey(st.cfg))
+        return bool(kl is not None and len(kl)
+                    and getattr(st, "frame_ok", False))
 
     @staticmethod
     def _terms(cfg) -> tuple[float, float, str]:
@@ -4268,10 +4671,14 @@ class PortfolioRunner:
             # 0，由 `_seed_theo()` 按 signal × 开仓手数补上）。只摆内存，
             # 不读账户、不发单、不写盘，加载这一刻依旧零交易。
             qty = self._seed_theo(st)
-            st.last_action = (
-                f"已加载：回测末态理论仓 {qty:+d} 手（已作为发单基线），"
-                "加载这一刻不开仓（等新数据改变理论仓）")
-            self._log(f"{st.title()}：{st.last_action}")
+            if st.based:
+                st.last_action = (
+                    f"已加载：回测末态理论仓 {qty:+d} 手（已作为发单基线），"
+                    "加载这一刻不开仓（等新数据改变理论仓）")
+                self._log(f"{st.title()}：{st.last_action}")
+            # 没落定（这一轮还没算出理论仓）⇒ 也不发单，直接等下一轮。
+            # `last_action` 里此刻是 `_refresh_signal` 写的原因（帧降级 /
+            # 行情未就绪），**别覆盖它** —— 那正是用户要看的解释。
             return
 
         desired = int(st.target or 0)
@@ -4563,6 +4970,8 @@ class PortfolioRunner:
         # 猜出来的价碰到 K 线内（`intrabar`）那一族必错，触发价是盘中算的。
         if st is not self._align_slot:
             self._note_order_entry(st, delta, price)
+            # 平仓那一半：用**这一笔的发单价**落当日已落袋（见 `_note_order_close`）
+            self._note_order_close(st, delta, price)
         st.last_action = (
             f"{'买' if direction == 'BUY' else '卖'} {' + '.join(parts)} 手 @ {price:.2f}"
         )
@@ -5348,19 +5757,38 @@ class PortfolioRunner:
                 action += f"，{n_err} 个出错"
             # 汇总子槽位的盈亏。**只要有一个算不出来就整体不写**：拿部分品种
             # 的和当合计，用户会以为「只有这几十块」，比显示「—」更容易误判
+            #
+            # 🔴 当日盈亏**只合计一个交易日**（2026-11-29 用户）：有夜盘品种周五
+            # 夜盘的末根属于**下周一**（`_asof_td`），无夜盘品种的末根属于**周五**
+            # ⇒ 混着加就是「周五的钱 + 下周一第一小时的钱」，两天的行情记进一个
+            # 数字。基准取**最晚**那天（= 有夜盘那条腿），更早的腿不计入当日，
+            # 它们自己那一行照旧显示自己的当日盈亏。
             day_sum = pos_sum = 0.0
             bad = []
+            days = []            # (as-of 交易日, 品种, 当日盈亏)
             for r in rows:
                 _px, d, p, note = pnl.get(r.cfg.sid, (0.0, 0.0, 0.0, ""))
                 if d != d or p != p:
                     bad.append(r.cfg.symbol)
                     continue
-                day_sum += float(d)
+                days.append((str(self._asof_td(r)), r.cfg.symbol, float(d)))
                 pos_sum += float(p)
                 if note:
                     bad.append(r.cfg.symbol)
+            day_td = max((t for t, _s, _d in days), default="")
+            off = []
+            for t, sym, d in days:
+                if not day_td or not t or t == day_td:
+                    day_sum += d
+                else:
+                    off.append(f"{sym}（{t}）")
             note = (f"{len(bad)} 个品种算不全（缺价 / 缺乘数）："
                     + "、".join(bad[:6]) + ("…" if len(bad) > 6 else "")) if bad else ""
+            if off:
+                note = (note + "；" if note else "") + (
+                    f"{len(off)} 个品种的最后交易日早于 {day_td}，当日盈亏未计入"
+                    "本行合计（持仓盈亏仍计）：" + "、".join(off[:6])
+                    + ("…" if len(off) > 6 else ""))
             out.append({
                 "sid": pid,
                 "title": cfg.title(),
@@ -5378,6 +5806,7 @@ class PortfolioRunner:
                 # 多品种没有「一个价」；盈亏是合计（见上一段）
                 "price": None,
                 "day_pnl": float(day_sum),
+                "day_td": day_td,
                 "pos_pnl": float(pos_sum),
                 "pnl_note": note,
                 # 一个都没跑起来才把错误顶到这一行；部分失败写进 action，
@@ -5447,6 +5876,12 @@ class PortfolioRunner:
                 # 「不知道」显示成「—」，不能显示成 0（0 会被读成「不赚不亏」）
                 "price": px if px == px and px > 0 else None,
                 "day_pnl": None if day != day else float(day),
+                # 🔴 这一格「当日盈亏」是**哪个交易日**的（`_day_td`：策略最后
+                # 一根 K 线所属的交易日，与最近一笔平仓成交日取较晚）。
+                # 界面的「合计」要靠它筛：有夜盘品种周五夜盘的末根属于**下周一**，
+                # 无夜盘品种的末根属于**周五**，两条腿的「当日」差一天，混在一起
+                # 加就是两天的钱（2026-11-29 用户）。
+                "day_td": self._day_td(st),
                 "pos_pnl": None if pos != pos else float(pos),
                 "pnl_note": note,
                 "error": st.error,

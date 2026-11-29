@@ -19,12 +19,14 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -210,7 +212,21 @@ class SymbolInfoDialog(QDialog):
             "　　它只管**期货**：A 股 / 美股不看这张表。")
         tip.setStyleSheet(_HINT)
         tip.setWordWrap(True)
-        lay.addWidget(tip)
+        # 🔴 说明**放进可滚动的小框**（2026-11-29 用户）：
+        # 「方框里面的文字说明占用空间太大，导致品种信息的框太小，把文字说明的
+        #  空间缩小，用滚动框来处理，让品种信息列表占用大部分空间」。
+        # 这段说明 14 段、在 1080 宽下要 ~400px 高，把 78 行的表压到只剩五六行；
+        # 而这张表是**要逐格改**的（tick / 乘数 / 保证金 / 费率 / 时段），
+        # 该占大部分空间的必须是列表。固定 96px ≈ 6 行，超出的滚轮看，
+        # 一个字都不删 —— 删了下次又有人问「保证金填哪个口径」。
+        self.tip_box = QScrollArea()
+        self.tip_box.setWidget(tip)
+        self.tip_box.setWidgetResizable(True)
+        self.tip_box.setFrameShape(QFrame.StyledPanel)
+        self.tip_box.setFixedHeight(96)
+        self.tip_box.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tip_box.setToolTip("说明文字可以上下滚动查看（只占 6 行高）")
+        lay.addWidget(self.tip_box, 0)
 
         self.tbl = QTableWidget(len(self._items), len(self.COLS))
         self.tbl.setHorizontalHeaderLabels(self.COLS)

@@ -92,6 +92,23 @@ def expected_last_bar(symbol: str, exchange: str, period: str, ts=None):
     返回 `None` 表示「这条规则不适用」：日线及以上（一根就跨一天，按分钟判没
     意义）或交易时段解析不出来。调用方拿到 `None` 就不判 —— 宁可不判，不要误判。
 
+    🔴 **只在交易日上摆时间**（2026-11-29 修）。以前这里拿「今天」和「昨天」
+    两个自然日去套交易时段，周末就会算出根本不存在的时刻：周日上午 10:39 得到
+    「11-29 09:30 该到那根」，而帧尾停在 11-27 22:55（周五夜盘）——
+    `_signal_frame` 末尾那道闸据此判「本地库没补上」⇒ 整帧降级 ⇒
+    `target` 一次都不写 ⇒ 界面「理论」列永远是 +0，账户里周五开的仓却还在
+    （用户报的「NR 三条理论仓位全是 0」，日线策略不受影响，因为周期 ≥ 4 小时
+    直接返回 `None`）。工作日 09:00 之前也是同一个病。
+
+    现在从今天开始往前找**最近一个工作日**：周末（和长假空档）不可能有 bar，
+    直接跳过，所以「最近的尾巴」永远是上一个真实交易日的最后一根。
+    不判法定节假日 —— 那几天交易所本来就不推行情，挡不挡结果一样，硬判反而要
+    接一份交易日历。
+
+    🔴 时段表是**按品种**给的，不是按交易所：`NR` / `LU` 收 23:00，`CU` / `AL`
+    才收 01:00。表错一格，这里就会「多算一根」，把正常的帧判成落后 —— 同一个
+    周日故障的另一半原因就在 `symbols_info._NIGHT01` 里（已修正）。
+
     `ts` 可注入，便于自测；缺省取当前时刻。
     """
     sec = rt_sec(period)
@@ -103,25 +120,29 @@ def expected_last_bar(symbol: str, exchange: str, period: str, ts=None):
     now = _now(ts)
     step = pd.Timedelta(seconds=sec)
     midnight = now.normalize()
-    best = None
-    for a, b in segs:
-        # 跨零点的夜盘（21:00→02:30）结束时刻补到第二天
-        end_min = b if b > a else b + 1440
-        for off in (0, -1):              # 今天这段 / 昨天那段（隔夜延续到今晨）
-            base = midnight + pd.Timedelta(days=off)
+    # 往前最多找 11 个自然日：够跨过「周末 + 春节/国庆长假」，又不会无限退
+    for off in range(0, 11):
+        base = midnight - pd.Timedelta(days=off)
+        if base.weekday() >= 5:
+            continue                     # 周六 / 周日：交易所不开市，这一天没有 bar
+        best = None
+        for a, b in segs:
+            # 跨零点的夜盘（21:00→02:30）结束时刻补到第二天
+            end_min = b if b > a else b + 1440
             start = base + pd.Timedelta(minutes=a)
             end = base + pd.Timedelta(minutes=end_min)
             if now < start:
                 continue                 # 这一段还没开
             # 段内**已经走完**的根数：现在落在段中时，正在走的那根不算
-            upto = min(now, end)
-            n = int((upto - start) / step)
+            n = int((min(now, end) - start) / step)
             if n <= 0:
                 continue
             last = start + (n - 1) * step
             if best is None or last > best:
                 best = last
-    return best
+        if best is not None:
+            return best                  # 最近这个交易日已经走完过根，再往前不必看
+    return None
 
 
 def day_close(symbol: str, exchange: str, day) -> pd.Timestamp:
