@@ -3275,24 +3275,26 @@ class PortfolioRunner:
         return 0.0
 
     def _live_prev_close(self, st: SlotState, today: str) -> float:
-        """从**实时序列**里取 `today` 之前最后一根的收盘 —— `_pre_px` 的兜底。
+        """从**实时序列**里取昨收 —— `_pre_px` 的兜底。
 
         发单那一刻（`_note_order_close`）手上没有回测那份 `df`，只有 `_klines`
-        的原始序列；拼成 bar 之后按同一套规则取昨收。口径注意：这里是**原始价**
-        （没走前复权），和发单价 `px` 同源，正是内存腿需要的那个基准。
+        的原始序列。口径注意：这里是**原始价**（没走前复权），和发单价 `px`
+        同源，正是内存腿需要的那个基准。
+
+        🔴 **不要 resample 到策略周期**：`_klines` 存的是**源周期**（4h 策略存
+        的是 1h 序列），resample 成 4h 之后「日盘最后一根」会变成 10:00 那根、
+        close 是 3135，而真正的日收盘是 14:00 的 3126 —— 差 9 个点。就用源周期
+        原样筛「日盘那根」，1h 的最后日盘 bar 才是当日收盘。
 
         订阅还没回填、序列为空 ⇒ 返回 0，调用方自己想办法。
         """
         kl = self._klines.get(self._skey(st.cfg))
         if kl is None or not len(kl):
             return 0.0
+        src = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[0]
 
         def _calc() -> float:
-            live = bars_from_serial(kl, st.cfg.period)
-            n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[1]
-            if n > 1:
-                live = tqdata.resample(live, n)
-            return self._prev_close(live, today)
+            return self._prev_close(bars_from_serial(kl, src), today)
 
         return self._pc_cache_get(("live",) + self._pc_key(st, today), _calc)
 
@@ -3303,11 +3305,28 @@ class PortfolioRunner:
         没起来时，昨收只有库里还有。平仓发单一天也就几笔，读一次库几十毫秒
         不算什么，远小于「退到开仓价算错一整笔账」。
 
+        🔴 **必须读日线，不能读策略自己的周期**：4h / 1h 的最后一根是夜盘
+        （21:00 起），夜盘属于下一个交易日，它的 close 不是「昨日收盘」。
+        甲醇 2026-11-29：4h 末根 11-27 22:00 close=3174（夜盘），而 11-27
+        日线 close=3126（日盘收盘）—— 差 48 点 = 5 手 × 10 × 48 = 2400 元，
+        直接把 −2250 算成了 +150。
+
         🔴 **必须按天缓存**：`_slot_pnl` 每秒会被界面刷新调好几次 × 27 条策略，
         没缓存时只要哪条策略没 quote，就是每秒几十次读 2400 行 —— 界面直接卡住。
         取到值就一整天不再读；没取到按 60 秒重试（库可能正被下载器锁着）。
         """
         def _calc() -> float:
+            # 日线优先：库里的日线按交易日落盘，11-27 那根就是 11-27 日盘收盘
+            for p in ("1d_tq", "1d"):
+                try:
+                    df = tqdata.load_main(st.cfg.symbol, st.cfg.exchange,
+                                          p, adjust="none")
+                except Exception:      # noqa: BLE001 - 这个周期没有就试下一个
+                    continue
+                v = self._prev_close(df, today)
+                if v > 0:
+                    return v
+            # 连日线都没有：只能退本周期（1h 准、4h 略偏，至少不是开仓价）
             df = tqdata.load_main(st.cfg.symbol, st.cfg.exchange,
                                   st.cfg.period, adjust="none")
             return self._prev_close(df, today)
@@ -3360,13 +3379,17 @@ class PortfolioRunner:
         if df is None or not len(df) or "close" not in df.columns:
             return 0.0
         try:
-            # 🔴 `Series` 没有 `.strftime`（只有 `DatetimeIndex` 有），必须走 `.dt`。
-            # 写成 `s.strftime(...)` 会抛 AttributeError，被下面吞掉 ⇒ 恒返回 0
-            # ⇒ 又退到开仓价。2026-11-29 这里就是踩在这个坑上。
-            tds = pd.to_datetime(tqdata.trading_days(df.index)).dt.strftime("%Y-%m-%d")
-            keep = tds.to_numpy() < str(today)
+            # 🔴 三个条件缺一不可，甲醇 2026-11-29 就是第二个漏了：
+            #   ① 必须早于 `today`；
+            #   ② 必须是**日盘**（`hour < 18`）—— 1h / 4h 的最后一根可能是夜盘
+            #      （21:00 起），**夜盘 bar 属于下一个交易日**，它的 close 不是
+            #      「昨日收盘」。拿它当昨收，甲醇算出 +150，真实是 −2250。
+            #   ③ `Series` 没有 `.strftime`（只有 `DatetimeIndex` 有），必须走 `.dt`。
+            idx = pd.to_datetime(df.index)
+            dayk = idx.strftime("%Y-%m-%d")
+            keep = (idx.hour < 18) & (dayk < str(today))
             if not keep.any():
-                return 0.0       # 这份行情里没有「今天之前」的 bar（很少见）
+                return 0.0       # 这份行情里没有「今天之前」的日盘 bar（很少见）
             sub = df.loc[keep, "close"]
             v = float(pd.to_numeric(sub, errors="coerce").dropna().iloc[-1])
             return v if v > 0 and math.isfinite(v) else 0.0
@@ -4171,11 +4194,15 @@ class PortfolioRunner:
             return None, ""
 
         mult = self._volume_multiple(st)
-        # 🔴 基准只能是**昨收**：买盘口给的 `pre_close` > 这份行情里 today 之前
-        # 最后一根的收盘。**绝不退到开仓价** —— 那算的是整段持仓盈亏，不是当日
-        # 盈亏（白糖 2026-11-29：平 5221 / 开 5250 → 被算成 −2030，用户当场纠）。
+        # 🔴 基准只能是**昨收**：买盘口给的 `pre_close` > 日线里 today 之前那根的
+        # 收盘（`_db_prev_close` 直接读日线，不走策略自己的周期）。**绝不退到
+        # 开仓价** —— 那算的是整段持仓盈亏，不是当日盈亏（白糖 2026-11-29：
+        # 平 5221 / 开 5250 → 被算成 −2030）。
+        # 🔴 也**不能**用手上这份 `df`（策略周期）的最后一根：4h 的末根是夜盘
+        # 22:00 那根，夜盘属于下一个交易日，它的 close 不是昨收（甲醇 2026-11-29
+        # 就是这么把 −2250 算成 +150 的）。
         pre = (self._pre_px(st.underlying)
-               or self._prev_close(df, today))
+               or self._db_prev_close(st, today))
         out = 0.0
         for t in trades:
             if getattr(t, "open_position", False):

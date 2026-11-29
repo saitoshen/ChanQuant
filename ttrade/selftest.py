@@ -4698,6 +4698,11 @@ def _run() -> tuple[bool, list[str]]:
         开仓价格了，这个不对，应该是平仓价格−昨日收盘价格来算。」
         （5221−5250)×7×10 = −2030 —— `_pre_px` 拿不到 `pre_close` 就用了
         `entry_price`，算出来是整段持仓盈亏，不是当日盈亏。
+
+        同一天第二个现场（甲醇 4h）：「甲醇策略显示的当日盈亏是 +150 不对，
+        应该是 −2000 多」—— 取的是 4h **夜盘** 22:00 那根的 close 3174 当昨收，
+        而 11-27 的日盘收盘是 3126：(3171−3174)×5×10×(−1) = +150，
+        (3171−3126)×50×(−1) = −2250。⇒ 昨收只能取**日盘**那根。
         """
         import pandas as pd
         from types import SimpleNamespace as NS
@@ -4716,6 +4721,16 @@ def _run() -> tuple[bool, list[str]]:
         got = R.PortfolioRunner._prev_close(df, today)
         if abs(got - 5217.0) > 1e-9:
             raise RuntimeError(f"昨收取错：{got} ≠ 5217（该取今天之前那根）")
+        # ①b 🔴 夜盘那根（21:00 起）**不是**昨收：它属于下一个交易日。
+        #     甲醇 4h 就是拿 22:00 的 3174 当昨收，把 −2250 算成 +150。
+        night = pd.DataFrame(
+            {"close": [1000.0, 2000.0]},
+            index=pd.DatetimeIndex(["2000-01-03 14:00", "2000-01-03 22:00"]))
+        g2 = R.PortfolioRunner._prev_close(night, "2000-01-04")
+        if abs(g2 - 1000.0) > 1e-9:
+            raise RuntimeError(
+                f"夜盘那根被当成了昨收：{g2}（该取日盘 14:00 那根的 1000）—— "
+                "甲醇 +150 就是这么来的")
         # ② 没有「今天之前」的 bar ⇒ 0（调用方自己想办法，不许编一个）
         only_today = df.iloc[[2]]
         if R.PortfolioRunner._prev_close(only_today, today) != 0.0:
@@ -4759,8 +4774,8 @@ def _run() -> tuple[bool, list[str]]:
         finally:
             replay.run, R.tqdata.load_main = old_run, old_load
 
-        return ("昨收取「今天那根之前」最后一根 close；没有就不编；"
-                "行情没订阅上时底数按昨收算，绝不退到开仓价")
+        return ("昨收取「今天之前」的**日盘**最后一根 close（夜盘那根不算）；"
+                "没有就不编；行情没订阅上时底数按昨收算，绝不退到开仓价")
 
     check("当日已落袋：基准必须是昨收（不是开仓价）", _prev_close_basis)
 
