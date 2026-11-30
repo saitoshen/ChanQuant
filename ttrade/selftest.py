@@ -16824,6 +16824,95 @@ def _run() -> tuple[bool, list[str]]:
 
     check("重新登录后的平仓盈亏（主口径：平仓价 − 昨收）", _close_pnl_replay)
 
+    def _day_limit_per_exchange() -> str:
+        """日内额度**按交易所分开数**（2026-11-30 用户要求）。
+
+        🔴 用户原话：「撤单次数按照交易所分开，每个交易所 500 次的上限」。
+
+        以前的坑正好是它的反面：一个账户共用一个池子，2026-11-30 早上开盘追单
+        把 500 次撤单额度打满，`_halt()` 一刀切把**六个交易所的槽位全停了**，
+        界面上整片红字「错误」。交易所各算各的额度，上期所撤满不该殃及大商所。
+
+        这个块钉四件事：
+          ① 同一账户：SHFE 撤满 500 笔之后，DCE 仍能继续撤（互不影响）；
+          ② `cancel_left / exhausted` 也必须按交易所分开判；
+          ③ `rows()` 每个交易所一行，`summary()` 只给「用得最满」的那条；
+          ④ `_halt(exchange=...)` 只停这个交易所的槽位，别的照常跑。
+        """
+        import shutil
+        import tempfile
+
+        from ttrade import daylimit as DL
+
+        tmpdir = tempfile.mkdtemp(prefix="cqlim_")
+        tmp = os.path.join(tmpdir, "limits.json")
+        old_path = DL._path
+        DL._path = lambda: tmp          # 别写到真实台账上，自检不能留垃圾
+        try:
+            lim = DL.DayLimit("测试账户")
+            for i in range(DL.DAY_CANCEL_LIMIT):
+                if not lim.cancel("SHFE"):
+                    raise RuntimeError(f"SHFE 第 {i + 1} 笔就被拦了，上限没到")
+            if lim.cancel("SHFE"):
+                raise RuntimeError("SHFE 撤满 500 笔还能再撤 —— 上限没生效")
+            # ① 换个交易所必须照常
+            if not lim.cancel("DCE"):
+                raise RuntimeError(
+                    "SHFE 撤满把 DCE 也带停了 —— 额度又变回「一个账户一个池子」了")
+            if lim.cancel_left("SHFE") != 0:
+                raise RuntimeError(f"SHFE 余量该是 0，实际 {lim.cancel_left('SHFE')}")
+            if lim.cancel_left("DCE") != DL.DAY_CANCEL_LIMIT - 1:
+                raise RuntimeError(
+                    f"DCE 余量该是 {DL.DAY_CANCEL_LIMIT - 1}，"
+                    f"实际 {lim.cancel_left('DCE')}")
+            # ② exhausted 也要分开判
+            if not lim.exhausted("SHFE"):
+                raise RuntimeError("SHFE 撤满了，exhausted('SHFE') 却说没满")
+            if lim.exhausted("DCE"):
+                raise RuntimeError("DCE 才撤 1 笔，exhausted('DCE') 却说满了")
+            if not lim.exhausted():
+                raise RuntimeError("有个交易所满了，不带参数的 exhausted() 该是 True")
+            # ③ 明细一行一个交易所，summary 只挑最满的
+            rows = {r["exchange"]: r for r in lim.rows()}
+            if set(rows) != {"SHFE", "DCE"}:
+                raise RuntimeError(f"明细行该是 SHFE/DCE，实际 {sorted(rows)}")
+            if rows["SHFE"]["cancels"] != DL.DAY_CANCEL_LIMIT:
+                raise RuntimeError(f"SHFE 那行撤单数不对：{rows['SHFE']}")
+            if not lim.summary().startswith("SHFE"):
+                raise RuntimeError(f"summary 该挑最满的交易所：{lim.summary()}")
+            # ④ 停机只停这个交易所
+            r = PortfolioRunner.__new__(PortfolioRunner)
+            r._log_fn = None
+            r._halted = ""
+            r._slots = {}
+            for sid, sym in (("a", "SHFE.rb2601"), ("b", "DCE.jd2612"),
+                             ("c", "CZCE.SR701")):
+                st = SlotState(cfg=SStore.StrategyConfig(sid=sid, name=sid,
+                                                         period="1h"))
+                st.running, st.underlying = True, sym
+                r._slots[sid] = st
+            r._halt("「SHFE」今日撤单已达上限", exchange="SHFE")
+            if r._slots["a"].running:
+                raise RuntimeError("SHFE 的槽位该被停掉")
+            if not (r._slots["b"].running and r._slots["c"].running):
+                raise RuntimeError(
+                    "停 SHFE 把 DCE / CZCE 的槽位也停了 —— 又是「一刀切全停」")
+            if not r._slots["a"].error:
+                raise RuntimeError("停下来的槽位要写上原因（界面靠它显示「错误」）")
+            # 不带 exchange 的停机仍是全局（报单总闸那种）
+            r._halted = ""
+            r._halt("今日报单总闸用尽")
+            if any(st.running for st in r._slots.values()):
+                raise RuntimeError("不带 exchange 的 _halt 该全停")
+            return ("额度按交易所分开：SHFE 撤满 500 笔不影响 DCE；"
+                    "cancel_left/exhausted 按所判；rows 一行一所、summary 挑最满的；"
+                    "_halt(exchange=) 只停该交易所的槽位")
+        finally:
+            DL._path = old_path
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    check("日内额度按交易所分开（每个交易所各 500 撤单）", _day_limit_per_exchange)
+
     def _one_session() -> str:
         """一个账户一条会话（2026-11-23 融航「两块功能脱节」的彻底解法）。
 

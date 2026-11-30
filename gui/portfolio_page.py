@@ -960,6 +960,109 @@ class MonitorDialog(QDialog):
         return max(1, min(60, int(self.sp_sec.value())))
 
 
+class LimitDialog(QDialog):
+    """日内额度明细：**每个账户 × 每个交易所**各算各的。
+
+    两处用户要求（2026-11-30）：
+      ①「撤单次数按照交易所分开，每个交易所 500 次的上限」——口径在
+        `ttrade/daylimit.py`，这里只负责显示；
+      ②「显示这个信息现在挤在这边看不全了，设置一个弹出对话框来显示」——顶上
+        那排按钮右边原来把每个账户的 `报单 x/1000 · 撤单 y/500` 全拼进一个
+        QLabel，账户一多就挤成一长条被截断。现在状态栏只留「用得最满的那个
+        交易所」一句，全量明细放这个弹窗里。
+
+    「未知」那一行是升级前的老数据（那时还没分交易所）或合约认不出交易所时
+    落下的兜底桶 —— 它不是某个交易所的额度，看到它别当成额度用满了。
+    """
+
+    def __init__(self, rows: list, note: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("日内额度（按交易所）")
+        self.resize(660, 420)
+        lay = QVBoxLayout(self)
+
+        # 🔴 QLabel 不认 Markdown：写 `**加粗**` 会把星号原样显示出来（截图验过）
+        tip = QLabel(
+            "交易所对每个账户、每个交易所的日内报单 / 撤单笔数各有硬上限。\n"
+            "某个交易所用尽时，本程序只停这个交易所的调仓，别的交易所照常。")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        t = QTableWidget(0, 6)
+        t.setHorizontalHeaderLabels(
+            ["账户", "交易所", "报单", "报单上限", "撤单", "撤单上限"])
+        t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        t.setSelectionBehavior(QAbstractItemView.SelectRows)
+        t.setSelectionMode(QAbstractItemView.SingleSelection)
+        for r in rows:
+            i = t.rowCount()
+            t.insertRow(i)
+            vals = [
+                str(r.get("account") or ""),
+                str(r.get("exchange") or "未知"),
+                str(r.get("orders", 0)),
+                str(r.get("order_limit", 0)),
+                str(r.get("cancels", 0)),
+                str(r.get("cancel_limit", 0)),
+            ]
+            for j, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                if j >= 2:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if j == 4 and int(r.get("cancels", 0)) >= int(r.get("cancel_limit", 1)):
+                    item.setForeground(QColor(C_BAD))
+                if j == 2 and int(r.get("orders", 0)) >= int(r.get("order_limit", 1)):
+                    item.setForeground(QColor(C_BAD))
+                t.setItem(i, j, item)
+        hh = t.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for j in range(1, 6):
+            hh.setSectionResizeMode(j, QHeaderView.ResizeToContents)
+        lay.addWidget(t, 1)
+
+        foot = QLabel(note or "额度按交易日清零：夜盘 20:00 起算下一个交易日。"
+                             "重启程序不清零 —— 交易所记的是账户当天真正发出去的笔数。")
+        foot.setObjectName("Hint")
+        foot.setWordWrap(True)
+        lay.addWidget(foot)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Close)
+        # 系统语系给的是英文 "Close"，界面别混语言
+        _btn = btns.button(QDialogButtonBox.Close)
+        if _btn is not None:
+            _btn.setText("关闭")
+        btns.rejected.connect(self.reject)
+        btns.clicked.connect(self.accept)
+        lay.addWidget(btns)
+
+
+def limit_rows_text(rows: list) -> tuple[str, bool]:
+    """状态栏那一句短的：取「用得最满」的那条。
+
+    返回 `(文字, 是否已满)`。账户一多就只可能放一句 —— 明细去弹窗看。
+    """
+    if not rows:
+        return "", False
+
+    def util(r: dict) -> float:
+        c = int(r.get("cancels", 0)) / max(1, int(r.get("cancel_limit", 1)))
+        o = int(r.get("orders", 0)) / max(1, int(r.get("order_limit", 1)))
+        return max(c, o)
+
+    w = max(rows, key=util)
+    ex = str(w.get("exchange") or "未知")
+    c_ratio = int(w.get("cancels", 0)) / max(1, int(w.get("cancel_limit", 1)))
+    o_ratio = int(w.get("orders", 0)) / max(1, int(w.get("order_limit", 1)))
+    if c_ratio >= o_ratio:
+        used, lim, what = int(w.get("cancels", 0)), int(w.get("cancel_limit", 0)), "撤单"
+    else:
+        used, lim, what = int(w.get("orders", 0)), int(w.get("order_limit", 0)), "报单"
+    full = used >= lim
+    short = f"{ex} {what} {used}/{lim}"
+    return (f"⚠ {short} 已满" if full else f"日内额度 {short}"), full
+
+
 class LibraryDialog(QDialog):
     """从策略库挑一条。两处用：加进组合、在研究页加载参数。
 
@@ -2340,15 +2443,18 @@ class PortfolioPage(QWidget):
         self.lbl_conn = QLabel("未启动")
         self.lbl_conn.setObjectName("Hint")
         lay.addWidget(self.lbl_conn)
-        # 交易所对日内报单 / 撤单次数有硬上限，超了会被限制交易。这一格让人
-        # 随时看得到还剩多少，而不是等停手了才去翻日志
-        self.lbl_limit = QLabel("")
-        self.lbl_limit.setObjectName("Hint")
-        self.lbl_limit.setToolTip(
-            "交易所对每个账户的日内报单 / 撤单笔数有硬上限，"
-            "本程序达到上限时自动停手"
-        )
-        lay.addWidget(self.lbl_limit)
+        # 交易所对日内报单 / 撤单次数有硬上限，**而且每个交易所各算各的**。
+        # 这里只放一句最短的（用得最满的那条），点开看全部 —— 以前把每个账户
+        # 的 `报单 x/1000 · 撤单 y/500` 全拼进这个 QLabel，账户一多就挤成一长条
+        # 被截断（2026-11-30 用户：「显示这个信息现在挤在这边看不全了」）。
+        self.btn_limit = QPushButton("日内额度")
+        self.btn_limit.setObjectName("Hint")
+        self.btn_limit.setFlat(True)
+        self.btn_limit.setCursor(Qt.PointingHandCursor)
+        self.btn_limit.setToolTip("点开看每个账户、每个交易所的报单 / 撤单用量")
+        self.btn_limit.clicked.connect(self._show_limits)
+        self._limit_rows: list = []
+        lay.addWidget(self.btn_limit)
 
         lay.addStretch(1)
         # 行情源：和账户下拉框**互不影响**的一条全局连接。策略不用等账户登录
@@ -4795,16 +4901,27 @@ class PortfolioPage(QWidget):
                         item.setForeground(QColor(C_MUTED))
                     m.setItem(i, j, item)
 
-        limits = [v.get("limits") for k, v in self._snaps.items()
-                  if v.get("limits") and self._in_watch(k)]
-        if limits:
-            self.lbl_limit.setText(" · ".join(limits))
-            used = any(v.get("limit_used") for k, v in self._snaps.items()
-                       if self._in_watch(k))
-            self.lbl_limit.setStyleSheet(
+        rows: list = []
+        for k, v in self._snaps.items():
+            if not self._in_watch(k):
+                continue
+            rows.extend(v.get("limit_rows") or [])
+        self._limit_rows = rows
+        text, used = limit_rows_text(rows)
+        if text:
+            self.btn_limit.setText(text)
+            self.btn_limit.setStyleSheet(
                 f"color: {C_BAD if used else C_MUTED}; font-size: 11px;")
+            detail = "\n".join(
+                f"{r.get('account', '')} · {r.get('exchange') or '未知'}："
+                f"报单 {r.get('orders', 0)}/{r.get('order_limit', 0)}，"
+                f"撤单 {r.get('cancels', 0)}/{r.get('cancel_limit', 0)}"
+                for r in rows) or "今天还没有报单 / 撤单记录。"
+            self.btn_limit.setToolTip(detail + "\n（点开看明细）")
+            self.btn_limit.setVisible(True)
         else:
-            self.lbl_limit.setText("")
+            self.btn_limit.setText("")
+            self.btn_limit.setVisible(False)
 
         aligning = sum(int(v.get("aligning") or 0) for k, v in self._snaps.items()
                        if self._in_watch(k))
@@ -5506,6 +5623,25 @@ class PortfolioPage(QWidget):
         self._on_log("监控账户：" + ("全部账户" if not self._watch else "、".join(self._watch)))
 
     # ---------------------------------------------------------- 对齐
+
+    def _show_limits(self) -> None:
+        """「日内额度」弹窗：每个账户 × 每个交易所的报单 / 撤单用量。
+
+        数据是**上一次快照**里的 `limit_rows`（0.4 秒一份，够新），不额外去读
+        文件 —— 这个按钮点开只是看数，没必要在报单主路径上再加 IO。
+        """
+        rows = list(self._limit_rows or [])
+        if not rows:
+            QMessageBox.information(
+                self, "日内额度",
+                "今天还没有报单 / 撤单记录。\n\n"
+                "额度按交易日清零：夜盘 20:00 起算下一个交易日。")
+            return
+        note = ("额度按交易日清零：夜盘 20:00 起算下一个交易日。"
+                "重启程序不清零 —— 交易所记的是账户当天真正发出去的笔数。\n"
+                "「未知」行是合约认不出交易所（或升级前的老计数）落下的兜底桶，"
+                "它不是某个交易所的额度。")
+        LimitDialog(rows, note=note, parent=self).exec()
 
     def _pick_monitor(self) -> None:
         """「监控设置」：设置监控器多久重读一次账户（= 一键对齐算差额的频率）。

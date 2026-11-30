@@ -1681,12 +1681,20 @@ class PortfolioRunner:
                   if tqdata.PERIODS.get(p, (p, 1))[0] in RT_SEC]
             st.error = f"实时不支持 {st.cfg.period} 周期（可用：{'/'.join(ok)}）"
             return
-        if on and self.limit.order_left() <= 0:
-            st.error = (f"今日报单已达 {daylimit.DAY_ORDER_LIMIT} 次上限，"
-                        "再发会被交易所限制交易，明天再开")
-            st.running = False
-            self._log(f"{st.title()}：{st.error}")
-            return
+        if on:
+            # 额度是**按交易所**算的：只挡这个合约所在的交易所，别的交易所照常
+            _ex = self._ex_of(getattr(st, "underlying", "") or st.cfg.symbol)
+            if _ex and self.limit.order_left(_ex) <= 0:
+                st.error = (f"「{_ex}」今日报单已达 {daylimit.DAY_ORDER_LIMIT} 次上限，"
+                            "再发会被交易所限制交易，明天再开")
+                st.running = False
+                self._log(f"{st.title()}：{st.error}")
+                return
+            if not _ex and self.limit.exhausted():
+                st.error = ("今日报单或撤单额度已用尽（交易所有硬上限），明天再开")
+                st.running = False
+                self._log(f"{st.title()}：{st.error}")
+                return
         was = bool(st.running)
         st.running = bool(on)
         if on and not was:
@@ -4852,16 +4860,41 @@ class PortfolioRunner:
 
     # ---- 日内额度 ----
 
-    def _halt(self, reason: str) -> None:
-        """额度用完就全部停机。继续重试只会把交易所的限制招来。"""
+    def _halt(self, reason: str, exchange: str | None = None) -> None:
+        """额度用完就停机。继续重试只会把交易所的限制招来。
+
+        🔴 `exchange` 给了就**只停这个交易所的那些槽位**（2026-11-30 用户：
+        「撤单次数按照交易所分开，每个交易所 500 次的上限」）。交易所各算各的
+        额度，上期所撤满 500 笔不代表大商所也不能做了；一刀切地全停，等于把
+        我们自己算错的口径变成「整个组合瘫痪」。
+        `exchange=None` 是真正全局的原因（报单总闸），照旧全停。
+        """
         if self._halted == reason:
             return
         self._halted = reason
         for st in self._slots.values():
-            if st.running:
-                st.running = False
-                st.error = reason
+            if not st.running:
+                continue
+            if exchange is not None:
+                ex = self._ex_of(getattr(st, "underlying", "") or st.cfg.symbol)
+                # 多品种父槽位自己没有 underluing，不负责发单，别跟着停
+                if ex != exchange:
+                    continue
+            st.running = False
+            st.error = reason
         self._log(reason)
+
+    @staticmethod
+    def _ex_of(symbol: str) -> str:
+        """合约 → 交易所（`SHFE.rb2601` / 裸 `rb2601` 都认，认不出给空串）。
+
+        额度是**按交易所分开数**的，所以每一步发单/撤单都要知道自己在哪个交易所。
+        `contract_product()` 对裸合约也能靠品种推出交易所（rb → SHFE）。
+        """
+        try:
+            return symbols_info.contract_product(str(symbol or ""))[1]
+        except Exception:  # noqa: BLE001 - 认不出就落「未知」桶，不能因此挡住交易
+            return ""
 
     def _order(self, **kw):
         """统一下单入口。额度不够返回 None，调用方按「没发出去」处理。
@@ -4871,10 +4904,12 @@ class PortfolioRunner:
         """
         if self.api is None:
             return None
-        if not self.limit.order():
+        ex = self._ex_of(kw.get("symbol"))
+        if not self.limit.order(ex):
             self._halt(
-                f"今日报单已达 {daylimit.DAY_ORDER_LIMIT} 次上限，已停止调仓"
-                "（再发会被交易所限制交易）"
+                f"「{ex or '未知'}」今日报单已达 {daylimit.DAY_ORDER_LIMIT} 次上限，"
+                "已停止该交易所的调仓（再发会被交易所限制交易）",
+                exchange=ex,
             )
             return None
         order = self.api.insert_order(**kw)
@@ -4883,11 +4918,16 @@ class PortfolioRunner:
         return order
 
     def _cancel(self, order) -> None:
-        """统一撤单入口。撤单次数也是交易所盯的一项。"""
+        """统一撤单入口。撤单次数也是交易所盯的一项 —— **每个交易所各 500**。"""
         if self.api is None or order is None:
             return
-        if not self.limit.cancel():
-            self._halt(f"今日撤单已达 {daylimit.DAY_CANCEL_LIMIT} 次上限，已停止调仓")
+        ex = self._ex_of(getattr(order, "symbol", "") or getattr(order, "instrument_id", ""))
+        if not self.limit.cancel(ex):
+            self._halt(
+                f"「{ex or '未知'}」今日撤单已达 {daylimit.DAY_CANCEL_LIMIT} 次上限，"
+                "已停止该交易所的调仓",
+                exchange=ex,
+            )
             return
         try:
             self.api.cancel_order(order)
@@ -6078,7 +6118,12 @@ class PortfolioRunner:
             "mismatch": self.mismatch(),
             # `want_bars()` 点名的策略才带，其余时候是空字典
             "bars": {sid: self.bars_of(sid) for sid in want} if want else {},
+            # 额度是**按交易所分开**的（每个交易所各 500 撤单）。状态栏只放一句
+            # 短的（用得最满的那个交易所），明细走「日内额度」弹窗：
+            # `limit_rows` 每行一个交易所，`limit_detail` 是多行文本给 tooltip。
             "limits": self.limit.summary(),
+            "limit_rows": self.limit.rows(),
+            "limit_detail": self.limit.detail_text(),
             "limit_used": self.limit.exhausted(),
             "aligning": len(self._align_slot.pending),
             "align_action": self._align_slot.last_action,

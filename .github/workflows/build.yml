@@ -165,13 +165,40 @@ jobs:
       - name: 探针②机器学习依赖（源码环境）
         shell: bash
         run: |
-          set -o pipefail
-          if ! out=$(python -c "from ttrade import mlmodels as ML; print('可用:', ML.diagnose())" 2>&1); then
-            echo "$out"
-            echo "::error title=mlmodels::$(echo "$out" | tail -n 3 | tr '\n' ' ')"
-            exit 1
-          fi
-          echo "$out"
+          # 2026-11-30 第二次红：annotation 只留到 `mlmodels.py line 28, in <module>`
+          # —— 那是 `import numpy as np`，说明**还没轮到 mlmodels 就死在 numpy 上**。
+          # 只报「哪个模块挂了」不够，得把异常类型和首行消息一起发出去；逐个 import
+          # 还能区分「numpy 装不上」和「装上了但原生库加载不了」。
+          python - <<'PY'
+          import importlib, sys, traceback
+
+          mods = ["numpy", "pandas", "scipy", "sklearn", "joblib",
+                  "threadpoolctl", "lightgbm", "xgboost", "duckdb"]
+          bad = []
+          for name in mods:
+              try:
+                  m = importlib.import_module(name)
+                  print(f"OK   {name} {getattr(m, '__version__', '?')}")
+              except Exception as exc:                       # noqa: BLE001
+                  bad.append(name)
+                  head = f"{type(exc).__name__}: {exc}"
+                  print(f"FAIL {name} -> {head}")
+                  traceback.print_exc()
+                  # 每模块一条 annotation（每 step 上限 10 条，九个模块刚好）
+                  print(f"::error title=import-{name}::{head}")
+
+          try:
+              from ttrade import mlmodels as ML
+              print("可用:", ML.diagnose())
+          except Exception as exc:                           # noqa: BLE001
+              print("::error title=mlmodels::"
+                    f"{type(exc).__name__}: {exc}")
+              traceback.print_exc()
+              bad.append("ttrade.mlmodels")
+
+          if bad:
+              sys.exit(1)
+          PY
 
       - name: 探针③xgboost 版本
         continue-on-error: true

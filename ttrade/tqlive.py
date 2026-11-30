@@ -1668,9 +1668,11 @@ class LiveHub:
             raise RuntimeError("还没连接")
         if volume <= 0:
             raise ValueError("手数必须大于 0")
-        if not self.limit.order():
+        # 额度按**交易所**分开数（每个交易所各 500 撤单，见 daylimit）
+        _ex = symbols_info.contract_product(str(symbol or ""))[1]
+        if not self.limit.order(_ex):
             raise RuntimeError(
-                f"今日报单已达 {daylimit.DAY_ORDER_LIMIT} 次上限，"
+                f"「{_ex or '未知'}」今日报单已达 {daylimit.DAY_ORDER_LIMIT} 次上限，"
                 "再发会被交易所限制交易，明天再来"
             )
         direction, offset = self._stock_side(symbol, direction, offset)
@@ -1715,9 +1717,14 @@ class LiveHub:
         """
         if self.api is None:
             raise RuntimeError("还没连接")
-        if not self.limit.cancel():
+        # 撤单也要落到对应交易所的额度上。订单在手上的直接从单子里取合约；
+        # 取不到（老单 / 换了会话）就落「未知」桶，宁可少算也不要算错交易所。
+        _o = self._order_book.get(order_id)
+        _sym = (getattr(_o, "instrument_id", "") or getattr(_o, "symbol", "")) if _o else ""
+        _ex = symbols_info.contract_product(str(_sym or ""))[1]
+        if not self.limit.cancel(_ex):
             raise RuntimeError(
-                f"今日撤单已达 {daylimit.DAY_CANCEL_LIMIT} 次上限，"
+                f"「{_ex or '未知'}」今日撤单已达 {daylimit.DAY_CANCEL_LIMIT} 次上限，"
                 "再撤会被交易所限制交易"
             )
         if len(self._accs) > 1:

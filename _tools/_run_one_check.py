@@ -13,17 +13,20 @@ name = sys.argv[1]
 path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                     "ttrade", "selftest.py")
 src = io.open(path, encoding="utf-8").read()
-m = re.search(r"^    def %s\(\):\n(.*?)(?=^    (?:def |check\(|# ----))" % re.escape(name),
+m = re.search(r"^    def %s\(\)(?: -> [^:\n]+)?:\n(.*?)(?=^    (?:def |check\(|# ----))" % re.escape(name),
               src, re.S | re.M)
 if not m:
     raise SystemExit(f"自检里找不到 {name}")
 body = "def %s():\n%s" % (name, m.group(1))
 # 自检模块的顶层 import 不在抽取范围内，但用例里常直接用 `os` / `sys` / `time`
 # （`selftest.py` 自己是顶层 import 的）—— 漏了就是 `NameError: name 'os' is not
-# defined`，看着像用例坏了，其实是抽取器没带上命名空间。
+# defined`，看着像用例坏了，其实是抽取器没带上命名空间。常用的几个也一并塞进去。
 import json, time, traceback
+from ttrade.strategy_runner import PortfolioRunner, SlotState
+from ttrade import strategy_store as SStore
 ns = {"os": os, "sys": sys, "json": json, "time": time,
-      "traceback": traceback}
+      "traceback": traceback, "PortfolioRunner": PortfolioRunner,
+      "SlotState": SlotState, "SStore": SStore}
 exec(compile(textwrap.dedent(body), "<extract>", "exec"), ns)
 out = ns[name]()
 print("[PASS]", out)
