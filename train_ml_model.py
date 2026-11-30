@@ -65,7 +65,8 @@ def _load_frame(scfg: SStore.StrategyConfig, symbol: str, exchange: str):
     df = tqdata.load_main(symbol, exchange, scfg.period, adjust="qfq")
     if df is None or df.empty:
         return None
-    df = replay.window(df, getattr(scfg, "range_years", 0) or 0)
+    # 和回测 / 实盘同一个区间入口（`range_years` 或自定义起止日）
+    df = replay.window_of(df, scfg)
     return df
 
 

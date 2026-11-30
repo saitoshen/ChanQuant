@@ -323,9 +323,9 @@ def ib_open_trade(df: pd.DataFrame, bt, e_long=None, e_short=None,
     没有关系 —— 中间可能止损过、可能离场过、可能反手过。
 
     🔴 「和回测一致」的另一半是**起点一致**：这份 `df` 必须就是回测喂进去的
-    那一份（同样经过 `replay.window(..., range_years)`）。调用方
-    `_signal_frame()` 已经保证了这一点，`replay.window()` 也改成按整日锚定
-    起点，免得回测末根 15:00、实盘末根盘中而错开一根。
+    那一份（同样经过 `replay.window_of()`）。调用方 `_signal_frame()` 已经保证
+    了这一点，`replay.window()` 也改成按整日锚定起点，免得回测末根 15:00、
+    实盘末根盘中而错开一根。
 
     这里刻意**不建 Trade / 不算净值**：只要状态和手数。实测 2.6 万根 1h 约
     二三十毫秒，配合调用方的「新 bar 才算」缓存，一小时一次，可以忽略。
@@ -777,9 +777,9 @@ class MlSignals:
     - `info()` 报出这份信号有多旧，界面上要能看出来「它其实落后了几根」。
 
     算的是**和回测同一个函数**（`run_factor_strategy`）、同一段历史（`_signal_frame`
-    已经按 `range_years` 切过）。同源同参是硬要求：两边各写一份，「回测赚钱、
-    实盘亏钱」就永远说不清是谁的问题。代价是慢，所以用「算不过来就用上一份」
-    兜底，而不是换个近似算法。
+    已经按 `replay.window_of(..., live=True)` 切过）。同源同参是硬要求：两边各写
+    一份，「回测赚钱、实盘亏钱」就永远说不清是谁的问题。代价是慢，所以用「算不
+    过来就用上一份」兜底，而不是换个近似算法。
     """
 
     def __init__(self, log=None, diag=None) -> None:
@@ -1764,6 +1764,10 @@ class PortfolioRunner:
             self._feed_gen = gen
             self._klines.clear()
             self._quotes.clear()
+            # 补库的节流 / 已完成名单也跟着作废：切换前那套是按旧源的实时序列
+            # 记的，不清掉会让新源的头几根永远走不到补库分支
+            self._top_try.clear()
+            self._topped.clear()
             self._log(f"行情源已切换：{self._feed_label()}")
         # 账户：只对柜台（`BrokerApi`）推。天勤那条 `TqApi` 自己有后台线程在
         # 收数据，`get_position()` 就是活引用，不需要（也不能）在这里再
@@ -2092,6 +2096,27 @@ class PortfolioRunner:
         if slot in self._topped:
             return
         now = time.time()
+
+        # 🔴 补历史只认天勤（2026-11-30 用户）：行情源选了 CTP / 融航时，
+        # `self._klines` 里的 bar 是柜台的，价格口径、合约代码都和主连库不是
+        # 一回事。写进 data_tq 就是拿另一家的行情污染历史，将来回测和实盘
+        # 对不上还查不出原因。柜台只负责**实时帧**，历史一律交给天勤的下载
+        # 会话（`live_data` 的 `price_tq` 通道，后台线程、和当前行情源无关）。
+        feed_src = str(getattr(self.feed, "source", "tq") or "tq")
+        if feed_src != "tq":
+            # 天勤下载要开会话，不能每根 bar 叫一次。10 分钟一轮；失败也只在
+            # 日志里留一行，下一轮再试（这一点和 SupplementThread 自己的节流
+            # 对齐，两级节流用同一个数，不会出现「上层催了、下层没动」）
+            if now - self._top_try.get(slot, 0.0) < 600.0:
+                return
+            self._top_try[slot] = now
+            live_data.SupplementThread.get().submit(
+                st.cfg.symbol, st.cfg.exchange,
+                {"price_tq": True, "price_period": src}, log=self._log)
+            self._log(
+                f"{st.title()}：行情源是 {self._feed_label()}，实时帧走柜台；"
+                f"本地历史仍由天勤后台补（{src}）")
+            return
         if now - self._top_try.get(slot, 0.0) < TOP_RETRY:
             return
         self._top_try[slot] = now
@@ -2230,11 +2255,11 @@ class PortfolioRunner:
     def _cross_load_period(self, cfg, period: str) -> dict:
         """截面第一步 / 第二步专用周期的**全品种**行情（前复权 + 衍生列 + 同区间）。
 
-        和研究页 `_frames_for()` / 组合页 `loader` 同一套口径：前复权、按
-        `range_years` 裁同一刀。少一步，5 分钟策略用日线筛池就会拿到另一条曲线。
+        和研究页 `_frames_for()` / 组合页 `loader` 同一套口径：前复权、用
+        `replay.window_of()` 裁同一刀。少一步，5 分钟策略用日线筛池就会拿到另一
+        条曲线。
         """
         mk = replay.market_of(cfg)
-        rng = getattr(cfg, "range_years", 0) or 0
         out: dict = {}
         for key in (getattr(cfg, "symbols", None) or []):
             sym, ex = replay.split_key(key, mk)
@@ -2245,7 +2270,8 @@ class PortfolioRunner:
                 continue
             if df is None or df.empty:
                 continue
-            df = replay.window(df, rng)
+            # 实盘侧：`bt_end` 必须忽略，否则区间设在过去会让筛池帧是空的
+            df = replay.window_of(df, cfg, live=True)
             if df is not None and not df.empty:
                 out[key] = df
         return out
@@ -2950,7 +2976,10 @@ class PortfolioRunner:
                 st.last_action = note
                 self._log(f"{st.title()}：{note}")
             return _degrade(note, pd.DataFrame())
-        merged = replay.window(merged, getattr(st.cfg, "range_years", 0) or 0)
+        # 🔴 `live=True`：实盘只认「从哪开始」，不认 `bt_end`（区间设在过去
+        # 不等于实盘该空仓）。这一句和回测那句必须是同一个函数，否则两边窗口
+        # 不一样，实盘算出手数和回测对不上
+        merged = replay.window_of(merged, st.cfg, live=True)
         if merged is None or len(merged) < 2:
             return _degrade(f"本地历史切片后不足 2 根，用实时原始价 {len(live)} 根")
         st.frame_ok = True
@@ -4296,8 +4325,15 @@ class PortfolioRunner:
                 self._log(
                     f"{st.title()}：手上的行情只到 {last or '—'}（要 {today}），"
                     "叫天勤补当天那根（后台，不挡主循环）")
+            if is_stock(st.cfg.symbol, st.cfg.exchange):
+                return False          # 股票历史走 stock.duckdb，不是天勤主连库
+            # 🔴 只让天勤补历史：这里以前写的是 `{"price": True}`，走的是
+            # Tushare 日线（日志却写着「叫天勤补」）；柜台当行情源时更要明确
+            # —— CTP / 融航没有历史 K 线，补进库的只能是天勤的主连数据。
             live_data.SupplementThread.get().submit(
-                st.cfg.symbol, st.cfg.exchange, {"price": True}, log=self._log)
+                st.cfg.symbol, st.cfg.exchange,
+                {"price_tq": True, "price_period": st.cfg.period or "5m"},
+                log=self._log)
             return True
         except Exception:  # noqa: BLE001 - 补数是锦上添花，绝不影响算当日盈亏
             return False

@@ -290,11 +290,13 @@ class LiveWorker(QObject):
         if not groups:
             groups = {"tq": []}
 
-        if self.need_history and "tq" in groups:
-            # 补历史走 DataDownloader，可能要几十秒；放在线程里，界面不冻。
-            # 失败**不能**拖累连接：账户能登上去比历史补齐重要得多，而且
-            # 天勤运维窗口（19:00-19:30）里 update_main 会一直等到 19:31，
-            # 那种情况下抛出来连账户都看不到。
+        if self.need_history:
+            # 🔴 补历史**永远走天勤**（2026-11-30 用户）：行情源选 CTP / 融航
+            # 只决定「实时 K 线从哪来」，柜台根本没有历史可下。`update_main`
+            # 自己开一条天勤下载会话，和 `self.feed` / `groups` 无关 —— 以前
+            # 这里加了个 `"tq" in groups`，选柜台源时历史就再也不补了。
+            # 失败不能拖累连接：账户能登上去比历史补齐重要得多，而且天勤运维
+            # 窗口（19:00-19:30）里 update_main 会一直等到 19:31。
             try:
                 from ttrade.tqfetch import update_main
 

@@ -33,7 +33,7 @@ APP_NAME = "ChanQuant"
 BUNDLE_ID = "com.chanquant.app"
 # 版本号必须和要打的 tag 对齐：v1.0.1 的包里这里还写着 1.0.0，
 # 装完在「关于」里看到的版本是错的。发版前记得同步改这里。
-VERSION = "4.0.7"
+VERSION = "4.0.8"
 
 ICON = os.path.join(PACK, "icon.ico" if sys.platform == "win32" else "icon.icns")
 if not os.path.exists(ICON):
@@ -220,6 +220,8 @@ HIDDEN = [
     # 静态分析本来扫得到，但它们是最近才拆出来的模块，列在这里免得以后挪成
     # 函数内 import 时忘了补 —— 那时表现是「双击策略没反应」
     "gui.result_view",
+    # 回测区间选择器：研究页和组合页共用，漏了就是**启动即崩**（顶层 import）
+    "gui.range_picker",
     # 组合工作区：分页工具条 + 资金分配（成本 / 占用 / ERC 配权）。
     # 和上面同一条理由 —— 这几块是这次新拆的模块，显式列出来
     "gui.workspace_bar",

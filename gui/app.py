@@ -128,6 +128,7 @@ from gui.data_page import DataPage
 from gui.live import LiveController
 from gui.pickers import ContractPicker, SymbolPicker
 from gui.portfolio_page import LibraryDialog, PortfolioPage
+from gui.range_picker import RangePicker
 from gui.result_view import ResultView, ViewCtx, set_tab_visible
 from gui.trade_page import TradePage
 from ttrade.backtest import (
@@ -2670,23 +2671,10 @@ class MainWindow(QMainWindow):
         self._sync_exit_summary()
 
         cl.addWidget(self._section("回测区间"))
-        self.cb_range = QComboBox()
-        for text, years in [("近 1 年", 1), ("近 2 年", 2), ("近 3 年", 3),
-                            ("近 5 年", 5), ("近 10 年", 10), ("全部历史", 0)]:
-            self.cb_range.addItem(text, years)
-        # 默认「全部历史」，和策略库里 `range_years=0` 的语义对齐。
-        #
-        # 以前默认 index=2（近 3 年），和组合页加载出来的配置不是同一段数据 ——
-        # 同一条策略在两个页面显示不同笔数、不同收益，用户只会认为算错了。
-        # 实测（IC / TL / IM 三条 5m 策略）：区间=全部时两页**逐位相同**；
-        # 一边近 3 年一边全部，笔数 204 vs 641、125 vs 177，差得没边。
-        # 想跑快一点仍然可以手动选近 N 年，只是不再默认替用户裁数据。
-        self.cb_range.setCurrentIndex(self.cb_range.findData(0))
-        self.cb_range.setToolTip(
-            "策略和回测都只算这一段（起点前多留 250 根让均线预热，图上不显示）。\n"
-            "默认「全部历史」—— 和策略库/组合页的口径一致，两处数字才对得上。\n"
-            "5 分钟十年是 26 万根，跑因子评估 / 机器学习时可以选短一点，快很多。"
-        )
+        # 和策略交易「设置参数」用同一个控件：年份档 + 精确起止日。
+        # 以前两处各写一个下拉，档位顺序还不一样（研究页 0=近1年、组合页
+        # 0=全部历史），同一份配置在两边切出不同区间却看不出差别。
+        self.cb_range = RangePicker()
         cl.addWidget(self.cb_range)
 
         # 交易成本。只对国内期货有效：美股没有「交易所手续费」和「最小变动
@@ -3326,7 +3314,7 @@ class MainWindow(QMainWindow):
             self.cb_period.currentIndexChanged.connect(self._on_period_changed)
             self.cb_strategy.currentIndexChanged.connect(self._on_strategy_changed)
             self.chk_reverse.toggled.connect(lambda *_: self._schedule(immediate=True))
-            self.cb_range.currentIndexChanged.connect(self._schedule)
+            self.cb_range.changed.connect(self._schedule)
             self.cb_cost.currentIndexChanged.connect(self._on_cost_changed)
             self.cb_size.currentIndexChanged.connect(self._on_size_changed)
             for w in (self.sp_principal, self.sp_capital, self.sp_risk, self.sp_atr,
@@ -4285,6 +4273,20 @@ class MainWindow(QMainWindow):
             return pd.DataFrame()
         return df.set_index("dt").sort_index()
 
+    def _range_ctx(self) -> dict:
+        """ViewCtx 的区间三件套。标题里的「近 N 年 / 起止日」从这儿来。"""
+        years, start, end = self.cb_range.value()
+        return {"range_years": years or None, "bt_start": start, "bt_end": end}
+
+    def _sync_range(self, cfg):
+        """把区间控件的当前值写进配置（回测和看图的唯一入口）。
+
+        不让调用点各自读 `currentData()`：加了自定义起止日后，三档区间的判据
+        只能在 `replay.range_of()` 一处，控件这边只负责收集 `(years, start, end)`。
+        """
+        cfg.range_years, cfg.bt_start, cfg.bt_end = self.cb_range.value()
+        return cfg
+
     def _show_contract(self, contract: str, df: pd.DataFrame,
                        is_opt: bool | None = None) -> None:
         """合约 K 线收尾：仓位/成本口径照旧，但不出策略信号。
@@ -4294,7 +4296,7 @@ class MainWindow(QMainWindow):
         if is_opt is None:
             is_opt = self.contract_pick.mode() == ContractPicker.MODE_OPTION
         label = f"{contract}（{'期权' if is_opt else '合约'}）"
-        df = replay.window(df, self.cb_range.currentData() or 0)
+        df = replay.window_of(df, self._sync_range(self.cfg))
         self.cfg.bars_per_year = bars_per_year(df.index)
         self._apply_sizing(self.cfg)
         if self.market == "cn":
@@ -5381,6 +5383,7 @@ class MainWindow(QMainWindow):
         has_factor = is_factor or is_cross or self._filter_active()
         fc = self._factor_cfg() if has_factor else None
         _cx = self._cross_new_params()
+        _years, _bt_start, _bt_end = self.cb_range.value()
         return SStore.StrategyConfig(
             name=self.ed_cfg_name.text().strip(),
             symbol=sym,
@@ -5403,7 +5406,9 @@ class MainWindow(QMainWindow):
             volume=int(self.sp_vol.value()),
             note="short" if self.chk_short.isChecked() else "long",
             short_only=self._no_long_enabled(),
-            range_years=float(self.cb_range.currentData() or 0),
+            range_years=_years,
+            bt_start=_bt_start,
+            bt_end=_bt_end,
             cost_profile=(self.cb_cost.currentData() or "") if self.market == "cn" else "",
             # 多品种勾选：不管当前是哪个策略族都要存。以前只有截面存了
             # （`cross_symbols`），规则 / 因子族的多品种清单存盘后直接丢了，
@@ -5626,9 +5631,11 @@ class MainWindow(QMainWindow):
         self.sp_vol.setValue(int(getattr(cfg, "volume", 0) or 1))
         self._sync_size()
         self.ed_cfg_name.setText(cfg.name)
-        r = self.cb_range.findData(float(getattr(cfg, "range_years", 0) or 0))
-        if r >= 0:
-            self.cb_range.setCurrentIndex(r)      # 触发一次重算，窗口跟着换
+        self.cb_range.set_value(
+            float(getattr(cfg, "range_years", 0) or 0),
+            getattr(cfg, "bt_start", "") or "",
+            getattr(cfg, "bt_end", "") or "",
+        )                                  # 内部信号会触发一次重算，窗口跟着换
         # 成本档位跟着配置走。屏蔽信号：这里改只是恢复显示，重算由下面那句
         # `_schedule(immediate=True)` 统一发起，不然会多算一遍
         cp = getattr(cfg, "cost_profile", "") or ""
@@ -6360,7 +6367,7 @@ class MainWindow(QMainWindow):
         # 「回测区间」不只是显示窗口：策略和回测都只算这一段。5 分钟十年
         # 26 万根，因子评估 / 机器学习跑一遍要几十秒，而用户通常只想看最近两年。
         # 前面多留的预热段让均线一进入窗口就是暖的，图上会按区间裁掉。
-        df = replay.window(df, self.cb_range.currentData() or 0)
+        df = replay.window_of(df, self._sync_range(self.cfg))
 
         # 年化口径必须跟着周期走：5 分钟一年约 1.2 万根，按 252 算会把波动
         # 低估一个数量级、夏普虚高一个数量级。
@@ -6440,7 +6447,7 @@ class MainWindow(QMainWindow):
 
     def _frames_for(self, keys: list[str], period: str) -> tuple[dict, list[str]]:
         """按一批品种键取行情，统一裁到「回测区间」。缺数据的单独记下来。"""
-        rng = self.cb_range.currentData() or 0
+        rng, start, end = self.cb_range.value()
         frames: dict[str, pd.DataFrame] = {}
         missing: list[str] = []
         for key in keys:
@@ -6448,7 +6455,7 @@ class MainWindow(QMainWindow):
             if df is None or df.empty:
                 missing.append(self._key_label(key))
                 continue
-            frames[key] = replay.window(df, rng)
+            frames[key] = replay.window(df, rng, start=start, end=end)
         return frames, missing
 
     def _backtest_job(self, key: str, df: pd.DataFrame,
@@ -6742,7 +6749,7 @@ class MainWindow(QMainWindow):
             symbol="", name=f"{len(results)} 个品种", exchange="",
             period=period, market=self.market, label=tag,
             legend=MARKETS[self.market]["legend"], price_note="净值",
-            range_years=self.cb_range.currentData() or None,
+            **self._range_ctx(),
             long_only=self.cfg.long_only, bars_per_year=bpy,
             overlay=False, selected_keys=[],
         )
@@ -6997,7 +7004,7 @@ class MainWindow(QMainWindow):
             symbol="", name=f"{len(frames)} 个品种", exchange="",
             period=period, market=self.market, label=label,
             legend=MARKETS[self.market]["legend"], price_note="净值",
-            range_years=self.cb_range.currentData() or None,
+            **self._range_ctx(),
             long_only=ccfg.long_only, bars_per_year=bt.bars_per_year,
             overlay=False, selected_keys=[],
             # 「截面因子分析」要拿品种池重算一遍横截面 IC，光有净值画不出来。
@@ -7260,7 +7267,7 @@ class MainWindow(QMainWindow):
             label=label,
             legend=MARKETS[self.market]["legend"],
             price_note=MARKETS[self.market]["price_note"],
-            range_years=self.cb_range.currentData() or None,
+            **self._range_ctx(),
             rule_key=self.cb_strategy.currentData() or "",
             overlay=bool(self.chk_ma.currentData()),
             long_only=self.cfg.long_only,

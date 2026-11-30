@@ -399,8 +399,58 @@ class Replay:
 WARMUP_BARS = 250      # 回测窗口前面多留几根，让均线一进入窗口就是暖的
 
 
-def window(df: pd.DataFrame | None, years: float) -> pd.DataFrame | None:
-    """按「最近 N 年」截一段行情。`years` 为 0 / None 时原样返回。
+def _as_day(v) -> pd.Timestamp | None:
+    """把 `YYYY-MM-DD` / Timestamp / 空 收成「整日」。空和认不出来都返回 None。
+
+    整日的理由和下面 `window()` 里那段话是同一个：窗口起点必须可比。带时间
+    的 `end` 会漏掉当天的后半段（用户填 2025-06-30 想看的就是最后一整根）。
+    """
+    if v is None or v == "":
+        return None
+    if isinstance(v, pd.Timestamp):
+        return None if pd.isna(v) else v.normalize()
+    try:
+        t = pd.Timestamp(str(v))
+    except (ValueError, TypeError):
+        return None
+    if pd.isna(t):
+        return None
+    return t.normalize()
+
+
+def range_of(cfg, live: bool = False) -> tuple[float, str, str]:
+    """从配置里读区间三件套，返回 `(years, start, end)`。
+
+    **判据只写在这里**，别在调用点各写一份 —— 实盘漏掉 `live` 那一句，`bt_end`
+    设在过去就会把实盘算成「一根 K 线都没有」，界面上表现为策略突然全空仓，
+    而配置看上去毫无问题。
+    """
+    years = getattr(cfg, "range_years", 0) or 0
+    start = str(getattr(cfg, "bt_start", "") or "")
+    end = str(getattr(cfg, "bt_end", "") or "")
+    if start:
+        years = 0.0      # 自定义起点优先，「近 N 年」作废（两者都生效会互相打）
+    if live:
+        end = ""         # 实盘永远到最新
+    return years, start, end
+
+
+def window_of(df: pd.DataFrame | None, cfg, live: bool = False):
+    """`window()` 的配置版：一条策略从配置到区间只走这一个入口。"""
+    years, start, end = range_of(cfg, live=live)
+    return window(df, years, start=start, end=end, live=live)
+
+
+def window(df: pd.DataFrame | None, years: float = 0,
+           start=None, end=None, live: bool = False) -> pd.DataFrame | None:
+    """截一段行情。三档区间，按优先级：
+
+    1. `start` 给了就用它（`years` 作废）—— 用户在界面上填了精确日期；
+    2. 否则 `years > 0` 按「最近 N 年」从末根往回推；
+    3. 都没有 = 全部历史，原样返回（仍会按 `end` 砍尾巴）。
+
+    `end` 空 = 到最新一根（**默认就是这样**，也是绝大多数人的用法）；给了就
+    **含当日**（当天 5 分钟的所有 bar 都算）。`live=True` 时忽略 `end`。
 
     前面多留 `WARMUP_BARS` 根：直接从窗口起点开始算，MA200 之类要空转 200 根，
     日线近一年就只剩 40 根有信号 —— 图上看起来像「策略一直空仓」。
@@ -420,14 +470,24 @@ def window(df: pd.DataFrame | None, years: float) -> pd.DataFrame | None:
         years = float(years or 0)
     except (TypeError, ValueError):
         years = 0.0
-    if years <= 0:
-        return df
     anchor = pd.Timestamp(df.index[-1]).normalize()
-    start = anchor - pd.DateOffset(days=int(round(years * 365.25)))
-    if start <= pd.Timestamp(df.index[0]):
-        return df
-    i = int(df.index.searchsorted(start))
-    return df.iloc[max(0, i - WARMUP_BARS):]
+    st = _as_day(start)
+    en = None if live else _as_day(end)
+    if st is None and years > 0:
+        st = anchor - pd.DateOffset(days=int(round(years * 365.25)))
+
+    out = df
+    if st is not None and st > pd.Timestamp(df.index[0]):
+        i = int(df.index.searchsorted(st))
+        out = df.iloc[max(0, i - WARMUP_BARS):]
+    if en is not None:
+        # 含当日：切到 `end` 的**次日零点之前**。直接拿 `end` 去 searchsorted
+        # 会把当天第一根之后的全砍掉（日线上等于一根都不剩）
+        j = int(out.index.searchsorted(en + pd.Timedelta(days=1)))
+        if j < len(out):
+            out = out.iloc[:j]
+    return out
+
 
 
 def run(cfg, df: pd.DataFrame | None, market: str = "",
@@ -442,8 +502,9 @@ def run(cfg, df: pd.DataFrame | None, market: str = "",
         return Replay(error=f"{cfg.key()} 没有行情数据")
 
     # 配置里限定了回测区间就只算这一段。5 分钟十年 26 万根，跑因子评估 /
-    # 机器学习要几十秒，而用户通常只想看最近两年
-    df = window(df, getattr(cfg, "range_years", 0) or 0)
+    # 机器学习要几十秒，而用户通常只想看最近两年。三档区间（年数 / 精确起止）
+    # 的判据统一在 `range_of()` 里
+    df = window_of(df, cfg)
     if df is None or len(df) < 2:
         return Replay(error=f"{cfg.key()} 在所选区间里没有足够的行情")
 
@@ -567,12 +628,11 @@ def run_multi(cfg, frames: dict[str, pd.DataFrame], market: str = "",
     n_sym = len(getattr(cfg, "symbols", None) or keys) or len(keys)
     per_sym_principal = cfg.per_symbol_principal(n_sym)
     if pooled:
-        # 区间要先裁：`run_pooled_strategy` 不认 `range_years`，喂进去多少就学
-        # 多少。逐品种那条路是 `run()` 里裁的，这里得自己来
-        years = getattr(cfg, "range_years", 0) or 0
+        # 区间要先裁：`run_pooled_strategy` 不认区间，喂进去多少就学多少。
+        # 逐品种那条路是 `run()` 里裁的，这里得自己来（同一把尺子 `window_of`）
         win = {}
         for key in keys:
-            w = window(frames[key], years)
+            w = window_of(frames[key], cfg)
             if w is not None and len(w) > 1:
                 win[key] = w
         if len(win) < 2:
@@ -802,9 +862,14 @@ def run_cross(cfg, frames: dict[str, pd.DataFrame], market: str = "",
 
     mk = market or market_of(cfg)
     period = getattr(cfg, "period", "") or "1d"
-    years = getattr(cfg, "range_years", 0) or 0
-    frames = {k: window(v, years) for k, v in (frames or {}).items()}
+    # 三套帧（主周期 / 第一步 / 第二步）都按同一段区间裁 —— 只裁主帧的话，
+    # 自定义 `bt_end` 就只管住了 K 线，筛池和排名还在用区间外的因子值
+    frames = {k: window_of(v, cfg) for k, v in (frames or {}).items()}
     frames = {k: v for k, v in frames.items() if v is not None and len(v) > 1}
+    if step1_frames:
+        step1_frames = {k: window_of(v, cfg) for k, v in step1_frames.items()}
+    if step2_frames:
+        step2_frames = {k: window_of(v, cfg) for k, v in step2_frames.items()}
     if len(frames) < cross_engine.MIN_CROSS:
         return Replay(error=(f"截面策略至少要 {cross_engine.MIN_CROSS} 个品种的行情，"
                              f"现在只有 {len(frames)} 个"))

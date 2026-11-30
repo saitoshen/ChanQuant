@@ -4673,8 +4673,11 @@ def _run() -> tuple[bool, list[str]]:
                                 index=pd.DatetimeIndex(["2000-01-03"]))
             if not r._wake_hist_topup(st, prev, today):
                 raise RuntimeError("帧没长到当天却没叫补数")
-            if not calls or calls[0][2].get("price") is not True:
-                raise RuntimeError(f"补数请求不对：{calls}")
+            # 🔴 必须是天勤 K 线通道，不是 Tushare 日线（柜台源更不能拿自己的
+            # 实时序列去写主连库）
+            if (not calls or calls[0][2].get("price_tq") is not True
+                    or calls[0][2].get("price_period") != "1d"):
+                raise RuntimeError(f"补数请求不对（必须是天勤 K 线）：{calls}")
 
             # ② 已经覆盖当天 ⇒ 不该再叫
             calls.clear()
@@ -4687,7 +4690,7 @@ def _run() -> tuple[bool, list[str]]:
         finally:
             live_data.SupplementThread.get = old_get
 
-        return "帧末早于当天 ⇒ 提交后台补数(price)；已覆盖当天 ⇒ 一次都不提交"
+        return "帧末早于当天 ⇒ 提交天勤后台补数(price_tq)；已覆盖当天 ⇒ 一次都不提交"
 
     check("当日已落袋：帧没到当天就叫天勤补历史", _wake_hist_topup)
 
@@ -13439,10 +13442,10 @@ def _run() -> tuple[bool, list[str]]:
                 win.sym_pick.clear()          # 多品种勾选也清掉，否则走多品种那条路
             win._sync_family_panels()
             app.processEvents()
-            win.cb_range.setCurrentIndex(0)      # 近 1 年
+            win.cb_range.set_years(1)            # 近 1 年（按年数选，不按索引）
             win.run_analysis()
             n_1y = len(win.df_raw)
-            win.cb_range.setCurrentIndex(5)      # 全部历史
+            win.cb_range.set_years(0)            # 全部历史
             win.run_analysis()
             n_all = len(win.df_raw)
             range_ok = 0 < n_1y < n_all and hasattr(win, "btn_load_lib")
@@ -13463,7 +13466,7 @@ def _run() -> tuple[bool, list[str]]:
                 win.cb_period.blockSignals(True)
                 win.cb_period.setCurrentIndex(i)
                 win.cb_period.blockSignals(False)
-                win.cb_range.setCurrentIndex(5)      # 全部历史
+                win.cb_range.set_years(0)            # 全部历史
                 win.run_analysis()
                 return len(win.df_raw)
 
@@ -13482,7 +13485,7 @@ def _run() -> tuple[bool, list[str]]:
                 win.cb_period.blockSignals(True)
                 win.cb_period.setCurrentIndex(win.cb_period.findData("1d_tq"))
                 win.cb_period.blockSignals(False)
-                win.cb_range.setCurrentIndex(0)
+                win.cb_range.set_years(0)
                 win.run_analysis()
             except Exception:  # noqa: BLE001
                 pass
@@ -19620,6 +19623,137 @@ def _run() -> tuple[bool, list[str]]:
 
     check("P0-c 纯函数边界：f 不读台账不下单（P1 改造点已登记）",
           _p0_pure_function_boundary)
+
+    def _custom_range():
+        """自定义回测起止日：裁剪、默认值、配置往返、实盘忽略终点。"""
+        import pandas as pd
+
+        from ttrade import replay as RP
+        from ttrade import strategy_store as SS
+
+        idx = pd.date_range("2023-01-01", periods=800, freq="D")   # 到 2024-11-08
+        px = pd.Series(100.0, index=idx)
+        df = pd.DataFrame({"open": px, "high": px, "low": px, "close": px})
+
+        # ① 空 / 年数档老行为不许变
+        assert RP.window(df, 0) is df, "years=0 必须原样返回（老存档）"
+        y = RP.window(df, 1.0)
+        assert len(y) < len(df) and len(y) > 250, f"近 1 年裁得不对：{len(y)} 根"
+
+        # ② 精确起止：终点含当日，起点前留预热段
+        i = int(idx.searchsorted(pd.Timestamp("2024-01-01")))
+        w = RP.window(df, 0, start="2024-01-01", end="2024-03-31")
+        assert w.index[0] == idx[max(0, i - RP.WARMUP_BARS)], \
+            f"自定义起点没留预热段：{w.index[0]}"
+        assert w.index[-1] == pd.Timestamp("2024-03-31"), \
+            f"终点没含当日：末根 {w.index[-1]}"
+        assert len(w) < len(df)
+
+        # ③ `start` 优先于年数；`live` 忽略 `end`
+        c = SS.StrategyConfig(range_years=1.0, bt_start="2024-01-01",
+                              bt_end="2024-03-31")
+        assert RP.window_of(df, c).equals(w), "自定义起点没盖掉「近 1 年」"
+        live = RP.window_of(df, c, live=True)
+        assert live.index[-1] == idx[-1], "实盘被 bt_end 卡住了 —— 会突然全空仓"
+        assert live.index[0] == w.index[0], "实盘起点和回测不一致"
+
+        # ④ 配置往返 + 老存档缺字段 = 空串（等价到最新）
+        d = c.to_dict()
+        c2 = SS.StrategyConfig.from_dict(d)
+        assert (c2.range_years, c2.bt_start, c2.bt_end) == (1.0, "2024-01-01", "2024-03-31")
+        old = dict(d)
+        old.pop("bt_start"); old.pop("bt_end")
+        c3 = SS.StrategyConfig.from_dict(old)
+        assert c3.bt_start == "" and c3.bt_end == "", "老存档读回不该带出日期"
+
+        # ⑤ 手改 json 的三种写法 / 越界 / 起止颠倒
+        assert SS.norm_bt_date("2025/1/2") == "2025-01-02"
+        assert SS.norm_bt_date("2025.1.2") == "2025-01-02"
+        assert SS.norm_bt_date("不是日期") == ""
+        bad = SS.StrategyConfig.from_dict({**d, "bt_start": "2024-06-01"})
+        assert bad.bt_start == "" and bad.bt_end == "", "起止颠倒必须两边都退回不设"
+
+        return ("三档区间（全部 / 近 N 年 / 精确起止）都落在 `replay.window_of()`；"
+                "终点含当日、起点前留预热、实盘忽略终点；配置往返和老存档兼容")
+
+    check("回测区间：精确起止日（默认到最新 · 实盘不受 end 影响）", _custom_range)
+
+    def _hist_topup_only_tq():
+        """补历史只走天勤：柜台当行情源时不许拿柜台 bar 去写主连库。"""
+        import inspect
+        from types import SimpleNamespace as NS
+
+        from ttrade import live_data
+        from ttrade import strategy_runner as R
+
+        r = R.PortfolioRunner.__new__(R.PortfolioRunner)
+        r.feed = NS(source="ctp")
+        r._feed_label = lambda: "CTP"
+        r._skey = lambda cfg: "k"
+        r._topped, r._top_try, r._top_err = set(), {}, {}
+        r._log = lambda *_a: None
+        r._klines = {"k": [object()]}     # 非空序列占位（真序列不会被写库）
+        cfg = NS(symbol="SR", exchange="CZCE", period="5m")
+        st = R.SlotState(cfg=cfg)
+        st.title = lambda: "白糖"
+
+        calls = []
+
+        class _FakeThread:
+            def submit(self, sym, ex, need, log=None):
+                calls.append((sym, ex, dict(need)))
+                return True
+
+        def _no_write(*_a, **_kw):
+            raise AssertionError("柜台实时序列被写进了天勤主连库")
+
+        old_get = live_data.SupplementThread.get
+        old_save = R.topup.save
+        try:
+            live_data.SupplementThread.get = classmethod(lambda cls: _FakeThread())
+            R.topup.save = _no_write
+            r._top_up(st)
+            assert calls == [("SR", "CZCE",
+                              {"price_tq": True, "price_period": "5m"})], \
+                f"柜台源没把补历史交给天勤：{calls}"
+            assert not r._topped, "非天勤源的补库不该记成『已完成』，失败后要能重试"
+            # 10 分钟内不重复开天勤会话
+            r._top_up(st)
+            assert len(calls) == 1, f"柜台源每根 bar 都在催天勤补数：{len(calls)} 次"
+
+            # 天勤源照旧：走 `topup.save`，不提交天勤下载任务
+            r2 = R.PortfolioRunner.__new__(R.PortfolioRunner)
+            r2.feed = NS(source="tq")
+            r2._feed_label = lambda: "天勤"
+            r2._skey = lambda cfg: "k"
+            r2._topped, r2._top_try, r2._top_err = set(), {}, {}
+            r2._log = lambda *_a: None
+            r2._note_own_write = lambda: None
+            r2._klines = {"k": [object()]}
+            calls.clear()
+            wrote = []
+            R.topup.save = lambda *a, **kw: (wrote.append(a) or
+                                              {"ok": True, "added": 0,
+                                               "error": "", "last": None})
+            r2._top_up(st)
+            assert wrote and not calls, f"天勤源反而没走补库：wrote={wrote} calls={calls}"
+        finally:
+            live_data.SupplementThread.get = old_get
+            R.topup.save = old_save
+
+        # 研究页「启动实时」的补历史也不能被行情源挡住（真连接跑不了，查源码）
+        from gui.live import LiveWorker
+
+        src = inspect.getsource(LiveWorker.run)
+        assert 'if self.need_history and "tq" in groups:' not in src, \
+            "行情源不是天勤时，研究页启动实时就不补历史了"
+        assert "tqfetch import update_main" in src, \
+            "补历史没有走天勤的 update_main"
+
+        return ("柜台源只给实时帧；补历史一律交给天勤会话（price_tq），"
+                "柜台 bar 不写主连库；研究页启动实时也不再被行情源挡住")
+
+    check("补历史只认天勤（CTP / 融航只供实时）", _hist_topup_only_tq)
 
     # 跑完就把进度文件收掉：留着会让下一轮的诊断以为"上次崩过"。
     # 崩溃时走不到这里，文件正好留下最后一项的名字。

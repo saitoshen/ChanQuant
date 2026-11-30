@@ -162,8 +162,21 @@ def supplement(sym: str, ex: str, need: dict[str, bool], progress=None) -> dict:
     # 老调用）。绝对不能用一家的补数结果去填另一家的缺。
     src = need.get("source") or "both"
     out: dict = {"symbol": f"{sym}_{ex}", "source": src,
-                 "price": "", "curve": "", "opt": ""}
-    if need.get("price") is not False:                  # 默认补日线
+                 "price": "", "price_tq": "", "curve": "", "opt": ""}
+    # K 线历史只有天勤能补（2026-11-30 用户）：CTP / 融航是柜台行情，只给实时
+    # tick，根本没有历史；把它们的序列写进 data_tq 等于用另一家的价污染主连库。
+    # `price_tq=True` 是实盘专用的「补主连 K 线」通道，走 tqfetch 自己的会话，
+    # 和当前选的行情源**无关**。仍保留老的 `price` 给数据管理页（Tushare 日线）。
+    if need.get("price_tq"):
+        try:
+            from ttrade import tqfetch
+
+            n = tqfetch.update_main(sym, ex,
+                                    need.get("price_period") or "5m")
+            out["price_tq"] = f"+{n} 根（天勤主连）"
+        except Exception as exc:                        # noqa: BLE001
+            out["price_tq"] = f"失败：{type(exc).__name__}: {str(exc)[:100]}"
+    if need.get("price") is not False and not need.get("price_tq"):  # 默认补日线
         try:
             from ttrade import updater
 
@@ -250,7 +263,9 @@ class SupplementThread:
     def submit(self, sym: str, ex: str, need: dict[str, bool], log=None) -> bool:
         # key 带上 source：同一品种 Tushare / 天勤是两条独立链路，各自节流，
         # 否则第二个源会被第一个源的 10 分钟窗口吞掉，永远补不了。
-        key = f"{sym}_{ex}#{need.get('source') or 'both'}"
+        # 天勤补 K 线和 Tushare 补日线是两条独立链路，节流也必须分开
+        key = (f"{sym}_{ex}#{need.get('source') or 'both'}"
+               f"#{'tqp' if need.get('price_tq') else ''}")
         now = time.monotonic()
         if now - self._last.get(key, 0.0) < 600:
             return False

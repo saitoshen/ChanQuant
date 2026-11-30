@@ -42,6 +42,26 @@ RISK_SIZED = {"sbbox_mini", "sbbox_ib"}
 # 而界面上没有任何提示。`selftest` 会拿这五个值逐个存→读往返核对。
 SIZING_OK = ("capital", "fixed", "risk", "budget", "unit")
 
+# 自定义回测区间的日期。存的是 `YYYY-MM-DD`，空串 = 不设这一头。
+# 认 `2025-11-30` / `2025/11/30` / `2025.11.30` 三种写法（手改 json 的和界面
+# 控件给的格式不一样），认不出来一律落空串 —— **不设 ≠ 报错**：整份配置因为
+# 一个日期写错就加载失败，比静默退回「到最新」糟糕得多。
+_DATE_PAT = re.compile(r"^\s*(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\s*$")
+
+
+def norm_bt_date(v) -> str:
+    """把日期收成 `YYYY-MM-DD`；空 / 认不出来 / 越界都返回空串。"""
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    m = _DATE_PAT.match(s)
+    if not m:
+        return ""
+    y, mo, d = (int(x) for x in m.groups())
+    if not (1990 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31):
+        return ""
+    return f"{y:04d}-{mo:02d}-{d:02d}"
+
 LIB_FILE = "strategy_lib.json"
 PORT_FILE = "portfolio.json"
 LAST_FILE = "last_config.json"
@@ -313,6 +333,16 @@ class StrategyConfig:
     # 「看一眼这条策略最近怎么样」不必每次都从头算。**不影响实盘交易**：
     # 实时信号永远只用最近的 K 线。
     range_years: float = 0.0
+
+    # 精确区间：`YYYY-MM-DD`，空串 = 不设这一头。
+    # `bt_start` 空 = 从数据第一根开始（等价「全部历史」）；`bt_end` 空 = 到最新
+    # 一根（**默认就是空**：绝大多数人看回测都是想看到今天）。
+    # 两个都空且 `range_years > 0` 时仍按年数裁；`bt_start` 非空就以它为准，
+    # 这时 `range_years` 被忽略（判据只写在 `replay.range_of()` 一处）。
+    # 🔴 不要拿这两个字段去卡实盘：实盘的时间轴是「现在」，`bt_end` 设在过去
+    # 会把实盘算成空仓（`replay.window_of(..., live=True)` 里显式忽略 `bt_end`）。
+    bt_start: str = ""
+    bt_end: str = ""
 
     # ---- 展示 ----
 
@@ -623,6 +653,14 @@ class StrategyConfig:
             cfg.range_years = max(0.0, float(cfg.range_years or 0))
         except (TypeError, ValueError):
             cfg.range_years = 0.0
+        # 自定义起止日：老存档里没这两个键 ⇒ 原始值就是空串 ⇒ 等价「到最新」，
+        # 行为与升级前完全一致，不用额外迁移。
+        cfg.bt_start = norm_bt_date(cfg.bt_start)
+        cfg.bt_end = norm_bt_date(cfg.bt_end)
+        # 起止颠倒 = 空区间，回测会给出「一根都不剩」的怪结果。宁可两边都不设
+        # （退回按年数 / 全部历史），也不要让用户对着一条空白曲线猜。
+        if cfg.bt_start and cfg.bt_end and cfg.bt_start > cfg.bt_end:
+            cfg.bt_start = cfg.bt_end = ""
         # 合法口径以 `backtest.size_lots` 为准，那边有五种：capital / fixed /
         # risk / budget / unit。🔴 这里曾经只放行前三种，把 `budget` 和 `unit`
         # **静默改写成 capital** —— json 里存的明明是 budget，读回来却变成
@@ -766,9 +804,10 @@ class StrategyConfig:
         资金账号，同一套策略在两个账户上各跑一份是正常用法，不该算重复。
         """
         a, b = self.to_dict(), other.to_dict()
-        # range_years 只影响回测看多少年，cost_profile 只影响回测算出来的收益，
-        # 都不改变交易行为，不算「不同配置」
-        for k in ("sid", "name", "created", "enabled", "range_years", "cost_profile"):
+        # range_years / bt_start / bt_end 只影响回测看哪一段，cost_profile 只
+        # 影响回测算出来的收益，都不改变交易行为，不算「不同配置」
+        for k in ("sid", "name", "created", "enabled", "range_years",
+                  "bt_start", "bt_end", "cost_profile"):
             a.pop(k, None)
             b.pop(k, None)
         return a == b

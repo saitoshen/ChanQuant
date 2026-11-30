@@ -373,6 +373,8 @@ class ViewCtx:
     legend: str = ""                   # K 线页顶部的图例说明，随市场不同
     price_note: str = "价格"
     range_years: float | None = None   # None = 全部历史
+    bt_start: str = ""                 # 自定义起点 `YYYY-MM-DD`，空 = 不设
+    bt_end: str = ""                   # 自定义终点 `YYYY-MM-DD`，空 = 到最新
     rule_key: str = ""                 # 决定画哪几条指标线
     overlay: bool = True               # 画不画策略指标线
     long_only: bool = False
@@ -431,6 +433,8 @@ class ResultView(QObject):
         self.period = PERIOD_1D
         self.label = ""
         self.range_years = None
+        self.bt_start = ""
+        self.bt_end = ""
         self.rule_key = ""
         self.overlay = True
         self.long_only = False
@@ -1120,6 +1124,8 @@ class ResultView(QObject):
         self.period = ctx.period
         self.label = ctx.label
         self.range_years = ctx.range_years
+        self.bt_start = getattr(ctx, "bt_start", "") or ""
+        self.bt_end = getattr(ctx, "bt_end", "") or ""
         self.rule_key = ctx.rule_key
         self.overlay = ctx.overlay
         self.long_only = ctx.long_only
@@ -1247,6 +1253,8 @@ class ResultView(QObject):
         self.period = ctx.period
         self.label = ctx.label
         self.range_years = ctx.range_years
+        self.bt_start = getattr(ctx, "bt_start", "") or ""
+        self.bt_end = getattr(ctx, "bt_end", "") or ""
         self.rule_key = ctx.rule_key
         self.overlay = ctx.overlay
         self.long_only = ctx.long_only
@@ -1326,11 +1334,16 @@ class ResultView(QObject):
             return
 
         years = self.range_years
+        view = df
         if years and len(df):
             cutoff = df.index[-1] - pd.DateOffset(years=years)
-            view = df[df.index >= cutoff]
-        else:
-            view = df
+            view = view[view.index >= cutoff]
+        # 自定义起止日：df 通常已经被 `replay.window_of()` 切过，这里是第二道
+        # 闸（组合页的 leg_frames 等等可能没切）。终点含当日，所以取次日零点
+        if self.bt_start:
+            view = view[view.index >= pd.Timestamp(self.bt_start)]
+        if self.bt_end:
+            view = view[view.index < pd.Timestamp(self.bt_end) + pd.Timedelta(days=1)]
         if len(view) < 20:
             view = df.tail(120)
 

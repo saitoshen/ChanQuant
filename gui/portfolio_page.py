@@ -160,6 +160,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.pickers import SymbolPicker
+from gui.range_picker import RangePicker
 from gui.result_view import PERIOD_LABEL, ResultView, ViewCtx, set_tab_visible
 from gui.workspace_bar import AllocDialog, WorkspaceBar
 from ttrade import replay
@@ -523,7 +524,7 @@ class TrainWorker(QObject):
                         df = tqdata.load_main(sym, exn, p, adjust="qfq")
                         if df is None or df.empty:
                             continue
-                        df = replay.window(df, getattr(cfg, "range_years", 0) or 0)
+                        df = replay.window_of(df, cfg)
                         # 🔴 必须挂衍生列，否则展期 / 期权 / 基本面因子整列 NaN，
                         # 被 factor available 静默剔掉 —— 用户 2026-11-25 油脂截面
                         # 的 roll_main_oi 就是这样丢的（研究页有值、训练侧没有）。
@@ -567,7 +568,7 @@ class TrainWorker(QObject):
                 for sym, ex in self.symbols:
                     df = tqdata.load_main(sym, ex, cfg.period, adjust="qfq")
                     if df is not None and not df.empty:
-                        df = replay.window(df, getattr(cfg, "range_years", 0) or 0)
+                        df = replay.window_of(df, cfg)
                         frames[f"{sym}_{ex}"] = df
                 if len(frames) < 2:
                     self.done.emit(False, "合并训练至少要 2 个品种有数据")
@@ -599,7 +600,7 @@ class TrainWorker(QObject):
                 if df is None or df.empty:
                     self.log.emit(f"    {sym}_{ex}：没有数据，跳过")
                     continue
-                df = replay.window(df, getattr(cfg, "range_years", 0) or 0)
+                df = replay.window_of(df, cfg)
                 # 产物按「父 sid#品种_交易所」命名，和引擎里子槽位的 sid 一致
                 sid = (f"{cfg.sid}#{sym}_{ex}"
                        if len(cfg.multi_symbols or []) >= 2 else cfg.sid)
@@ -1173,12 +1174,6 @@ class LibraryDialog(QDialog):
         return "" if it is None else str(it.data(Qt.UserRole))
 
 
-RANGE_CHOICES = [
-    ("全部历史", 0.0), ("近 1 年", 1.0), ("近 2 年", 2.0),
-    ("近 3 年", 3.0), ("近 5 年", 5.0), ("近 10 年", 10.0),
-]
-
-
 def _hint(text: str) -> QLabel:
     """表单里的一行小字说明。用 QLabel 而不是 groupbox：QSS 里没有它的样式。"""
     lbl = QLabel(text)
@@ -1670,14 +1665,15 @@ class EditDialog(QDialog):
             self.cb_pool = None
 
         # ---- 回测区间 ----
-        self.cb_range = QComboBox()
-        for text, years in RANGE_CHOICES:
-            self.cb_range.addItem(text, years)
-        i = self.cb_range.findData(float(cfg.range_years or 0))
-        self.cb_range.setCurrentIndex(max(i, 0))
+        # 和研究页同一个控件（`gui/range_picker.py`）：年份档 + 精确起止日。
+        # 两处各写一个下拉的话，档位顺序会漂，同一份配置在两边切出不同区间
+        self.cb_range = RangePicker()
+        self.cb_range.set_value(float(cfg.range_years or 0),
+                                getattr(cfg, "bt_start", "") or "",
+                                getattr(cfg, "bt_end", "") or "")
         self.cb_range.setToolTip(
             "双击这条策略时回测和看图的范围。\n"
-            "实盘信号只用最近的 K 线，不受这里影响。"
+            "实盘信号只用最近的 K 线，不受这里影响（结束日期也不会卡住实盘）。"
         )
         form.addRow("回测区间", self.cb_range)
 
@@ -2176,7 +2172,7 @@ class EditDialog(QDialog):
             cfg.rule_params = {k: sp.value() for k, sp in self.sp_params.items()}
         if self.chk_reverse is not None:
             cfg.rule_reverse = self.chk_reverse.isChecked()
-        cfg.range_years = float(self.cb_range.currentData() or 0.0)
+        cfg.range_years, cfg.bt_start, cfg.bt_end = self.cb_range.value()
         # 截面两步的专科参数（筛池 / 跨周期 / 腿数 / 分配范围）。不在这一页的
         # 策略没有这些控件，`_apply_cross` 自己会跳过
         self._apply_cross(cfg)
@@ -3607,6 +3603,8 @@ class PortfolioPage(QWidget):
             # 前面多留的 250 根预热段在这里被裁掉 —— 指标是全区间算的，图上只显示
             # 用户选的那几年，两边看到的是同一段行情
             range_years=(float(cfg.range_years) or None),
+            bt_start=(getattr(cfg, "bt_start", "") or ""),
+            bt_end=(getattr(cfg, "bt_end", "") or ""),
             rule_key=cfg.rule_key,
             overlay=True,
             long_only=rp.long_only,
@@ -3918,6 +3916,8 @@ class PortfolioPage(QWidget):
                 exchange="", period=cfg.period, market=replay.market_of(cfg),
                 label=rp.label, price_note="净值",
                 range_years=float(cfg.range_years or 0) or None,
+                bt_start=(getattr(cfg, "bt_start", "") or ""),
+                bt_end=(getattr(cfg, "bt_end", "") or ""),
                 long_only=rp.long_only, bars_per_year=rp.bars_per_year,
                 overlay=False, selected_keys=[],
                 cross=getattr(rp, "cross", None) if is_cross else None,
