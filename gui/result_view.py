@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import time
+import traceback
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -763,7 +764,7 @@ class ResultView(QObject):
         if df is None or not len(df):
             return
         self.df = df
-        self._draw_kline()
+        self._safe_draw("K线绘制", self._draw_kline)
         for other in (getattr(self, "_leg_combos", None) or []):
             if other is cb:
                 continue
@@ -788,7 +789,7 @@ class ResultView(QObject):
             cb.blockSignals(False)
         if str(cb.currentData() or "") == sym:
             self.df = df
-            self._draw_kline(keep_window=True)
+            self._safe_draw("K线绘制", self._draw_kline, keep_window=True)
 
     def _leg_key(self) -> str:
         """三页共用的「选中的那条腿」。空字符串 = 全部合计。"""
@@ -857,16 +858,16 @@ class ResultView(QObject):
                     cb.blockSignals(True)
                     cb.setCurrentIndex(j)
                     cb.blockSignals(False)
-        self._update_table()
-        self._draw_perf()
-        self._refresh_trades()
-        self._refresh_stages()
+        self._safe_draw("交易表", self._update_table)
+        self._safe_draw("绩效图", self._draw_perf)
+        self._safe_draw("交易记录", self._refresh_trades)
+        self._safe_draw("阶段分析", self._refresh_stages)
 
     def _on_yscale_changed(self, _i: int = 0) -> None:
         """切纵轴口径。只重画左边那张图，指标表不受影响。"""
         cb = getattr(self, "cb_yscale", None)
         self._yscale_log = bool(cb is not None and cb.currentData() == 1)
-        self._draw_perf()
+        self._safe_draw("绩效图", self._draw_perf)
 
     def _set_log_available(self, ok: bool) -> None:
         """当前这条曲线画不成对数时，把「对数」那一项置灰。
@@ -1110,6 +1111,14 @@ class ResultView(QObject):
 
     # ---------------------------------------------------------- 入口
 
+    def _safe_draw(self, what: str, fn, *args) -> None:
+        """页面绘制的统一兜底。Qt 槽里冒异常会被 PySide6 qFatal 成整进程退出。"""
+        try:
+            fn(*args)
+        except Exception as exc:                      # noqa: BLE001 - 上屏兜底
+            traceback.print_exc()
+            self.status.emit(f"{what}失败：{type(exc).__name__}: {exc}")
+
     def show_result(self, df, raw, res, bh, ctx: ViewCtx, trades=None,
                     keep_window: bool = False) -> None:
         """挂一份算好的结果并全部重画。
@@ -1144,7 +1153,7 @@ class ResultView(QObject):
         self._sync_leg_combo(res, getattr(ctx, "leg_noun", "") or "品种")
         if self.kind == "single":
             self.lbl_legend.setText(ctx.legend)
-            self._draw_kline(keep_window)
+            self._safe_draw("K线绘制", self._draw_kline, keep_window)
         else:
             self._sync_chart_sym(res)
             self._hide_chart_if_no_frames()
@@ -1152,16 +1161,16 @@ class ResultView(QObject):
                 if getattr(self, "cb_chart_sym", None) is not None else ""
             if first in self._leg_frames:
                 self.df = self._leg_frames[first]
-                self._draw_kline()
-        self._draw_perf()
-        self._update_metrics()
-        self._update_table()
+                self._safe_draw("K线绘制", self._draw_kline)
+        self._safe_draw("绩效图", self._draw_perf)
+        self._safe_draw("指标卡", self._update_metrics)
+        self._safe_draw("交易表", self._update_table)
         if self.kind == "single":
-            self._refresh_factor_tab()
+            self._safe_draw("因子页", self._refresh_factor_tab)
         else:
-            self._refresh_cross_factor()
-        self._refresh_trades()
-        self._refresh_stages()
+            self._safe_draw("截面因子页", self._refresh_cross_factor)
+        self._safe_draw("交易记录", self._refresh_trades)
+        self._safe_draw("阶段分析", self._refresh_stages)
 
     def update_kline(self, df) -> None:
         """只换 K 线数据、重画那一块。实时刷新用。
@@ -1178,7 +1187,7 @@ class ResultView(QObject):
             return
         self.df = df
         if self.kind == "single":
-            self._draw_kline(keep_window=True)
+            self._safe_draw("K线绘制", self._draw_kline, keep_window=True)
 
     def clear(self, msg: str) -> None:
         """没有结果时把图清空并写一句话。
@@ -1269,7 +1278,7 @@ class ResultView(QObject):
         self.pages()
         if self.kind == "single":
             self.lbl_legend.setText(ctx.legend)
-            self._draw_kline()
+            self._safe_draw("K线绘制", self._draw_kline)
         self.status.emit(note)
 
     # ---------------------------------------------------------- K 线绘制
@@ -1415,8 +1424,37 @@ class ResultView(QObject):
             pend = self._pending_draw.pop(obj, None)
             if pend is not None:
                 fn, args = pend
-                fn(*args)
+                try:
+                    fn(*args)
+                except Exception as exc:      # noqa: BLE001 - 这里是 Qt 回调
+                    # 🔴 PySide6 对「虚方法 / 槽里冒出去的异常」会 qFatal
+                    # ⇒ 整个程序直接退出。画一页图失败不该把交易终端带走，
+                    # 挡在这里、写一行状态，剩下的页面照常能看。
+                    traceback.print_exc()
+                    self.status.emit(f"图表绘制失败：{type(exc).__name__}: {exc}")
         return super().eventFilter(obj, ev)
+
+    def _k_trades(self) -> list:
+        """K 线页该画哪几条交易。
+
+        组合视图里 `self.trades` 是**所有腿**的成交（交易记录页要看全体）。
+        但 K 线一次只显示一条腿，把 11 个品种的开平仓三角全堆在 AG 的图上
+        就成了噪声。按「K线与信号」页的品种框筛一遍；筛不到（比如多策略
+        组合里按策略名标交易）就原样返回，宁可多画也不画成空仓。
+        """
+        trades = self.trades or []
+        if self.kind != "portfolio":
+            return trades
+        cb = getattr(self, "cb_chart_sym", None)
+        key = str(cb.currentData() or "") if cb is not None else ""
+        if not key:
+            return trades
+        out = []
+        for name, t in trades:
+            sym = str(getattr(t, "symbol", "") or "")
+            if key == sym or key == str(name) or (sym and sym in key):
+                out.append((name, t))
+        return out or trades
 
     def _k_pos_from_trades(self, index):
         """从**交易记录**还原每根 bar 的持仓方向、开平仓点、持仓连线。
@@ -1452,7 +1490,10 @@ class ResultView(QObject):
         # 交易记录的日期就是 `self.df` 的索引标签，和 `_signal_notes` 用同一个键
         pos_of = {ts: i for i, ts in enumerate(index)}
         t0 = index[0]
-        for _name, t in self.trades or []:
+        # 自检里会用极简 fake 只带 `trades`，这里容忍一下（老调用方同理）
+        _picked = getattr(self, "_k_trades", None)
+        trades = _picked() if callable(_picked) else (self.trades or [])
+        for _name, t in trades:
             d = int(t.direction)
             lots = float(getattr(t, "lots", 0) or 0)
             e_ts, x_ts = pd.Timestamp(t.entry_date), pd.Timestamp(t.exit_date)
@@ -1505,16 +1546,24 @@ class ResultView(QObject):
         vol = view["volume"].to_numpy(float)
         up = c >= o
 
-        # 全量的信号：标题里的「下一根开盘要做什么」还要用它。
-        raw_sig = view_all["signal"].to_numpy(int)
-        if self.long_only:
-            raw_sig = np.maximum(raw_sig, 0)
         # 🔴 持仓底色 / 开平仓三角 / 持仓连线**一律从交易记录还原**，不再从
         # `signal` 列推 —— 两个坑见 `_k_pos_from_trades` 的 docstring。
         # 一句话：`signal` 在多空双向口径下算出来，只做多时裁一刀就再也对不上；
         # K 线内策略又是当根成交，统一平移一根必然有一边是错的。
         pos_all, k_ent, k_ext, k_lines = self._k_pos_from_trades(view_all.index)
         sig_view = pos_all[start:start + win]
+        # 标题里的「下一根开盘要做什么」要读 signal。🔴 **截面腿的 leg_frames
+        # 只有行情列、没有 signal**：目标权重由父级按调仓日算，单腿根本不存在
+        # 「signal 列」。以前这里直接 `view_all["signal"]` ⇒ KeyError 从
+        # `show_result` / `eventFilter` 冒出去，PySide6 把回调里未处理的异常
+        # 当作 qFatal ⇒ 程序崩溃退出（用户点「K线与信号」页就中招）。
+        # 没有 signal 时用交易记录还原的持仓，标题就不会多写一句假动作。
+        if "signal" in view_all.columns:
+            raw_sig = view_all["signal"].to_numpy(int)
+            if self.long_only:
+                raw_sig = np.maximum(raw_sig, 0)
+        else:
+            raw_sig = pos_all
 
         # 因子模式下多画一行分数曲线：能直接看到「分数在哪里穿过阈值、
         # 穿过去之后策略怎么走」，比只看三角标记有用得多。
@@ -1931,7 +1980,7 @@ class ResultView(QObject):
         """
         notes: dict = {}
         with_name = self.kind == "portfolio"
-        for name, t in self.trades or []:
+        for name, t in self._k_trades():
             who = f"{name} " if with_name else ""
             side = "多" if t.direction > 0 else "空"
             lots = f" {_lots_text(t.lots)} 手" if t.lots > 0 else ""

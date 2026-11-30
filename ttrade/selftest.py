@@ -15465,6 +15465,44 @@ def _run() -> tuple[bool, list[str]]:
 
     check("存入策略库的动作（strategy_save）", _strategy_save_action)
     check("K线与信号：持仓与交易记录同源（含手数）", _chart_from_trades)
+
+    def _cross_leg_chart_no_signal():
+        """截面腿 leg_frames 没有 signal 列 ⇒ 看回测不许崩、不许画空。"""
+        import inspect
+        from types import SimpleNamespace as NS
+
+        from gui.result_view import ResultView
+
+        src = inspect.getsource(ResultView._render_kline_impl)
+        if 'if "signal" in view_all.columns:' not in src:
+            raise RuntimeError(
+                "K 线渲染还在直接读 view_all['signal'] —— 截面腿没有这一列，"
+                "KeyError 从 Qt 回调里冒出去会让整个程序退出")
+        ev = inspect.getsource(ResultView.eventFilter)
+        if "except Exception" not in ev or "status.emit" not in ev:
+            raise RuntimeError(
+                "画布 Show 补画没有兜底：PySide6 把未处理异常当 qFatal，"
+                "切到 K线/阶段页会直接退出")
+
+        # 只画选中那条腿的交易：11 个品种的开平仓三角不能全堆在一张图上
+        t_a = NS(direction=1, lots=1.0, entry_date=None, exit_date=None,
+                 entry_price=1.0, exit_price=1.0, open_position=False, symbol="AG_SHFE")
+        t_b = NS(direction=-1, lots=2.0, entry_date=None, exit_date=None,
+                 entry_price=2.0, exit_price=2.0, open_position=False, symbol="CU_SHFE")
+        fake = NS(kind="portfolio", trades=[("AG_SHFE", t_a), ("CU_SHFE", t_b)],
+                  cb_chart_sym=NS(currentData=lambda: "AG_SHFE"))
+        got = ResultView._k_trades(fake)
+        if len(got) != 1 or got[0][0] != "AG_SHFE":
+            raise RuntimeError(f"K 线没按品种筛交易：{got}")
+        # 筛不到就原样返回，宁可多画也别画成空仓
+        fake.cb_chart_sym = NS(currentData=lambda: "ZN_SHFE")
+        if len(ResultView._k_trades(fake)) != 2:
+            raise RuntimeError("按品种筛不到交易时把整张图的标记清空了")
+
+        return ("截面腿没有 signal 列也不崩（渲染兜底 + Qt 补画兜底）；"
+                "K 线只画选中腿的开平仓，筛不到时保留全体")
+
+    check("截面腿查看回测：K线/阶段页不因缺 signal 崩溃", _cross_leg_chart_no_signal)
     check("资金曲线纵轴（线性 / 对数 / 亏穿退回）", _perf_yscale)
 
     def _trade_pnl_quote():
