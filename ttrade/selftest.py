@@ -7691,6 +7691,191 @@ def _run() -> tuple[bool, list[str]]:
 
     check("一键对齐看得见锁仓（多空双开）", _align_lock)
 
+    def _chase_cancel_exit():
+        """`_chase` 的 `cancelling` 相**必须有出口**，否则对齐永远点不动。
+
+        2026-11-30 的现场：四笔委托撤单时柜台回「找不到委托 5021…：柜台没有
+        这笔单的任何回包」，但 `_chase` 照样把 `phase` 翻成 `cancelling` ——
+        而 `cancelling` 唯一的出口是等到 `status == "DEAD"`。柜台根本没这笔单，
+        `DEAD` 永远不会来，于是 `st.pending` 永久非空：
+
+          · `align()` 里「这个合约上还有策略自己的委托在途」把这几个合约一直
+            判成 busy（SHFE.fu/ni/sn/sp 卡了 30 分钟，点了五次一笔都没发出去）；
+          · `_rebalance` 也跟着全体让路，策略自己也不再动仓。
+
+        两件事都要断言：
+          ① 柜台从没回过这笔单（查不到 / `optimistic`）⇒ 到点摘掉、留痕；
+          ② 柜台确实有这笔单（非乐观、状态 ALIVE）⇒ **不许**摘掉（摘了
+             `_rebalance` 会再发一笔，仓位直接翻倍），只按冷却重撤。
+        """
+        import time as _t
+
+        from ttrade import strategy_store as SStore
+        from ttrade.strategy_runner import (
+            CANCEL_GHOST_SEC, CANCEL_RETRY_SEC, PendingOrder, PortfolioRunner,
+            SlotState,
+        )
+
+        def _runner():
+            # 绕过 __init__：它要建日期额度台账、持仓账本目录，自检不该留垃圾
+            r = PortfolioRunner.__new__(PortfolioRunner)
+            r._log_fn = None
+            r._diag = None
+            r.spec = None
+            r.api = None                    # `_cancel()` 直接返回 False
+            r._orders = {}
+            r.chase = SStore.ChaseConfig(enabled=True, wait_sec=5, retries=3, ticks=2)
+            r._slots = {}
+            r._align_slot = None            # `_ghost()` 里靠它区分日志口径
+            st = SlotState(cfg=SStore.StrategyConfig(sid="t", name="fu", period="1h"))
+            st.running, st.underlying = True, "SHFE.fu2701"
+            r._slots["t"] = st
+            return r, st
+
+        now = _t.time()
+        # ① 柜台查不到这笔单（`_orders` 空）且已经等过 CANCEL_GHOST_SEC
+        r, st = _runner()
+        st.pending = [PendingOrder(
+            order_id="5021", symbol="SHFE.fu2701", direction="BUY", offset="OPEN",
+            volume=39, price=3965.0, ts=now - 60,
+            phase="cancelling", cancel_ts=now - CANCEL_GHOST_SEC - 1)]
+        r._chase(st)
+        if st.pending:
+            raise RuntimeError(
+                f"柜台从来没有的委托必须摘掉，实际还挂着 {len(st.pending)} 笔"
+                "（挂着就锁死一键对齐）")
+
+        # ①b 还没到点的**不许**提前摘（正在等柜台的撤单确认）
+        r, st = _runner()
+        st.pending = [PendingOrder(
+            order_id="5022", symbol="SHFE.fu2701", direction="BUY", offset="OPEN",
+            volume=39, price=3965.0, ts=now - 60,
+            phase="cancelling", cancel_ts=now - 1.0)]
+        r._chase(st)
+        if len(st.pending) != 1:
+            raise RuntimeError("没到 CANCEL_GHOST_SEC 就把在途单摘了，过于激进")
+
+        # ② 柜台确实有这笔单：不许摘，只重撤
+        class _Ord:
+            status = "ALIVE"
+            volume_left = 39
+            optimistic = False
+            last_msg = ""
+
+        r, st = _runner()
+        r._orders = {"5023": _Ord()}
+        r.chase.retries = 3
+        st.pending = [PendingOrder(
+            order_id="5023", symbol="SHFE.fu2701", direction="BUY", offset="OPEN",
+            volume=39, price=3965.0, ts=now - 60,
+            phase="cancelling", cancel_ts=now - CANCEL_RETRY_SEC - 1,
+            cancel_tries=1)]
+        r._chase(st)
+        if len(st.pending) != 1:
+            raise RuntimeError("柜台上有这笔单就不能摘 —— 摘了会再发一笔，仓位翻倍")
+        if st.pending[0].cancel_tries != 2:
+            raise RuntimeError(
+                f"撤单确认一直不回来要重撤，实际撤了 {st.pending[0].cancel_tries} 次")
+        return "幽灵单到点摘掉 / 真在途单只重撤"
+
+    check("撤单相有出口（幽灵委托不能锁死在途名单）", _chase_cancel_exit)
+
+    def _align_busy_why():
+        """一键对齐一笔没发时，**必须照实说为什么**，不能自己打自己脸。
+
+        用户 2026-11-30 的原话：「明明有需要对齐的仓位，但是它说『对齐没有发出
+        委托，没有需要调整的仓位』」。真因是所有合约都被 busy 跳过，而
+        `last_action` 这时是空串 ⇒ 兜底那句「没有需要调整的仓位」直接顶上，
+        日志上下两行互相打架。
+        """
+        from ttrade import strategy_store as SStore
+        from ttrade.strategy_runner import PendingOrder, PortfolioRunner, SlotState
+
+        class P:
+            def __init__(self, lo, sh):
+                self.pos_long, self.pos_short = lo, sh
+                for s, v in (("long", lo), ("short", sh)):
+                    setattr(self, f"pos_{s}_his", v)
+                    setattr(self, f"pos_{s}_today", 0)
+                    setattr(self, f"volume_{s}_his", v)
+                    setattr(self, f"volume_{s}_today", 0)
+
+        r = PortfolioRunner.__new__(PortfolioRunner)
+        r._log_fn = None
+        r._diag = None
+        r.spec = None
+        r._mm_cache, r._mm_ts = [], 0.0
+        r._align_ts = 0.0
+        r.api = object()                 # `_pos_live()` 走「没有 positions_ready」⇒ True
+        r._slots = {}
+        st = SlotState(cfg=SStore.StrategyConfig(sid="t", name="fu", period="1h"))
+        st.running, st.underlying, st.target = True, "SHFE.fu2701", 39
+        # 这个合约上还有策略自己的委托在途 ⇒ align 必须跳过它
+        st.pending = [PendingOrder(
+            order_id="x", symbol="SHFE.fu2701", direction="BUY", offset="OPEN",
+            volume=39, price=3965.0, ts=0.0)]
+        r._slots["t"] = st
+        r._align_slot = SlotState(cfg=SStore.StrategyConfig(
+            sid="__align__", name="一键对齐", period="1d"))
+        r._pos = {"SHFE.fu2701": P(0, 0)}
+        logs: list[str] = []
+        r._align_log = lambda m: logs.append(m)      # noqa: E731 - 自检里就地替换
+
+        n = r.align(close_orphans=True)
+        if n != 0:
+            raise RuntimeError(f"在途委托没被拦住，居然发了 {n} 笔")
+        if not logs:
+            raise RuntimeError("一笔没发却一个字都没说")
+        last = logs[-1]
+        if "没有需要调整的仓位" in last:
+            raise RuntimeError(f"明明有差异却说没需要调整：{last!r}")
+        if "委托在途" not in last:
+            raise RuntimeError(f"没说清是委托在途挡住的：{last!r}")
+        return f"一笔没发时照实说：{last}"
+
+    check("一键对齐没发单时必须说清真实原因", _align_busy_why)
+
+    def _cross_seed_not_premature():
+        """截面腿的理论仓还没算出来时，**不许**先把发单基线落成 0。
+
+        2026-11-30 的现场：账户理论 39 手、实际 78 手。`_cross_leg_state()` 在
+        加载后第一次 `_refresh_signal` 就把 `sig_ok` 摆成 True，而父级只在调仓
+        日才算权重（`_cross_step` 里 `due()` 不过就直接 return），那一刻
+        `target` 还是 dataclass 的初始 0 ⇒ 基线落成 0。等父级算出 +39，
+        `delta = 39 − 0` 被当成**新开仓**，09:00 已开的 39 手再加 39 手。
+        """
+        from ttrade import strategy_store as SStore
+        from ttrade.strategy_runner import PortfolioRunner, SlotState
+
+        r = PortfolioRunner.__new__(PortfolioRunner)
+        r._log_fn = None
+        r._diag = None
+        r.spec = None
+        # 这条用例只看「放行时机」，行情 / 建仓价一律打桩
+        r._last_px = lambda s: 0.0
+        r._sync_theo_entry = lambda s, px=0.0: None
+        st = SlotState(cfg=SStore.StrategyConfig(sid="t", name="fu", period="1h"))
+        st.underlying, st.target, st.lots = "SHFE.fu2701", 0, 0
+
+        # 父级还没算过权重：截面腿这一轮写了 signal / lots，但**不能**放行基线
+        r._cross_leg_state(st, None)
+        if st.sig_ok:
+            raise RuntimeError("父级还没算权重就放行了 `_seed_theo` —— 基线会被落成 0")
+        if r._seed_theo(st) != 0 or st.based:
+            raise RuntimeError("理论仓不知道时不许落定基线")
+
+        # 父级算完了（`_cross_step` 末尾放行）：这一刻才播种，delta 必须是 0
+        st.sig_ok = True
+        st.target, st.lots = 39, 39
+        got = r._seed_theo(st)
+        if got != 39 or int(st.based_target) != 39 or not st.based:
+            raise RuntimeError(f"播种错了：target={got} based={st.based_target}")
+        if int(st.target) - int(st.based_target) != 0:
+            raise RuntimeError("加载首轮 delta 必须是 0，否则会把已有仓位再开一遍")
+        return "截面腿等到父级算完才播种，加载首轮 delta=0"
+
+    check("截面腿不许提前落定发单基线", _cross_seed_not_premature)
+
     def _align_intrabar_theo():
         """K 线内那族的**理论仓**必须进监控器，也必须能被一键对齐真的建出来。
 

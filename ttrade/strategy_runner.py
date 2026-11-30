@@ -177,6 +177,26 @@ ALIGN_TIMEOUT = 30.0
 # 对齐那边已经先撤单并打印「ALIVE」了（30 秒撞 30 秒，实测永远看不到真相）。
 ORD_ACK_SEC = 8.0
 
+# 撤单请求发出去之后，多久算「一直没确认」—— `_chase` 的 `cancelling` 相靠它出圈。
+#
+# 🔴 2026-11-30 的现场：四笔委托翻成 `cancelling` 之后**永远出不来**。撤单失败
+# （柜台回「找不到委托 5021…：柜台没有这笔单的任何回包」）也照样翻相，而
+# `cancelling` 唯一的出口是等到 `status == "DEAD"` —— 这笔单柜台根本没有，
+# `DEAD` 永远不会来。于是 `st.pending` 永久非空 ⇒ `align()` 里那条「这个合约上
+# 还有策略自己的委托在途」把这几个合约一直判成 busy（fu/ni/sn/sp 卡了 30 分钟，
+# 期间点了五次对齐，一笔都没发出去），`_rebalance` 也跟着全体让路。
+#
+# 两处补救：
+#   ① 柜台**从没回过**这笔单（查不到 / `optimistic` 还挂着）⇒ 到点直接判幽灵单
+#      摘掉，写清原因，别再让它挡住对齐；
+#   ② 柜台**确实有**这笔单、只是撤单确认慢 ⇒ 隔一会儿重撤一次，别干等。
+#
+# 为什么不干脆一直等：等下去什么都不会变 —— 幽灵单没有「下一轮会好」的可能，
+# 而每多挂一秒，用户就多一次「点了按钮没反应」的机会。
+CANCEL_GHOST_SEC = 30.0     # 撤单后多久还查不到这笔单 ⇒ 判幽灵单
+CANCEL_RETRY_SEC = 10.0     # 重撤的最小间隔（撤单也占每所 500 次的额度）
+CANCEL_MAX_TRIES = 3        # 同一笔单最多撤几次，之后只留痕、不再打扰柜台
+
 # 补历史没成功（刚订阅、序列还没填充）时隔多久再试。`tick()` 跟着行情推送跑，
 # 一秒十几次；每次都把 3000 行转一遍 DataFrame 纯属白烧。
 TOP_RETRY = 2.0
@@ -432,6 +452,12 @@ class PendingOrder:
     ts: float
     retries: int = 0
     phase: str = "live"        # live / cancelling
+    #: `phase == "cancelling"` 时**最近一次**撤单请求的时刻。撤单确认一直不回来
+    #: 时靠它算「等了多久」—— 到 `CANCEL_RETRY_SEC` 重撤、到 `CANCEL_GHOST_SEC`
+    #: 判幽灵单。没有它就只能拿 `ts`（下单时刻）凑，等久了会误判。
+    cancel_ts: float = 0.0
+    #: 已经撤过几次。撤单也占每所 500 次的额度，见 `CANCEL_MAX_TRIES`。
+    cancel_tries: int = 0
     # 平今平昨被柜台打回后，是否已经换过一次（CLOSE ↔ CLOSETODAY）。
     # 只翻一次：两个都说没仓，就是真的没仓，交给计数 + 停机，别来回弹。
     flipped: bool = False
@@ -2134,9 +2160,15 @@ class PortfolioRunner:
         tgt = int(st.target or 0)
         sig = 1 if tgt > 0 else (-1 if tgt < 0 else 0)
         st.signal = sig
-        # 腿的 target 是父级按一篮子权重算好后写进来的 —— 那就是策略口径的真值，
-        # 允许 `_seed_theo` 拿它落定基线（否则截面腿永远停在 `based=False`）
-        st.sig_ok = True
+        # 🔴 **不在这里**放行 `_seed_theo`（2026-11-30）。以前这里写
+        # `st.sig_ok = True`，理由是「腿的 target 是父级写进来的真值」——
+        # 但父级只在**调仓日**才算权重（`_cross_step` 里 `due()` 不过就直接
+        # return），加载后第一次 `_refresh_signal` 跑进来时 `target` 还是
+        # dataclass 的初始 0。基线就被落成 0，等父级过几十分钟算出 +39，
+        # `delta = 39 − 0` 被当成**新开仓**，账户从 39 变 78。
+        # 现场就是 09:00 开 39 手 @3915、10:30 又开 39 手 @3965。
+        # 放行改成父级真的写下 target 那一刻（`_cross_step` 末尾）。
+        # 剩下两行照写：界面「理论 / 盈亏」列要靠 signal 和 lots 显示。
         st.lots = abs(tgt)
         st.theo_lots, st.theo_lots_sig, st.theo_lots_src = 0, 0, ""
         # 方向变了才记建仓价；同向不加价（`_put_theo` 的同级不覆盖规则）。
@@ -2345,6 +2377,13 @@ class PortfolioRunner:
                                    f"{prev:+d} → {new:+d} 手（w={float(w.get(key, 0)):+.3f}）")
         self._diagw("XSEC", f"{x.cfg.title()}：{note}；"
                             f"{changed} 条腿目标变化；算权重 {x.cost:.2f} 秒")
+        # 🔴 到这里才算「这一篮子的目标仓真的算出来了」⇒ 放行 `_seed_theo`
+        # （2026-11-30）。_cross_leg_state 不再提前放行：它跑的时候 target 还
+        # 可能是初始 0，基线落成 0 之后父级第一次算出 +39 会被当成新开仓，
+        # 账户直接变成两倍。**必须放在写完之后**，同一拍里 `_rebalance` 就会
+        # 拿这个 target 播种 `based_target`，delta=0，一手不发。
+        for s in sts:
+            s.sig_ok = True
 
     def _refresh_signal(self, st: SlotState) -> None:
         self._subscribe(st)
@@ -4917,10 +4956,18 @@ class PortfolioRunner:
         orderbook.remember(self._book_key, self._order_id(order))
         return order
 
-    def _cancel(self, order) -> None:
-        """统一撤单入口。撤单次数也是交易所盯的一项 —— **每个交易所各 500**。"""
+    def _cancel(self, order) -> bool:
+        """统一撤单入口。返回**撤单请求有没有真的发出去**。
+
+        🔴 返回值是 2026-11-30 补的。以前这里只写日志不告诉调用方，`_chase`
+        就闭着眼睛把 `o.phase` 翻成 `cancelling` —— 而柜台回「找不到委托」时
+        这笔单根本不存在，`cancelling` 等的那个 `DEAD` 永远不会来，`st.pending`
+        从此永久非空。现在调用方拿得到 False，能当场按幽灵单处理。
+
+        撤单次数也是交易所盯的一项 —— **每个交易所各 500**。
+        """
         if self.api is None or order is None:
-            return
+            return False
         ex = self._ex_of(getattr(order, "symbol", "") or getattr(order, "instrument_id", ""))
         if not self.limit.cancel(ex):
             self._halt(
@@ -4928,14 +4975,17 @@ class PortfolioRunner:
                 "已停止该交易所的调仓",
                 exchange=ex,
             )
-            return
+            return False
         try:
             self.api.cancel_order(order)
         except Exception as exc:  # noqa: BLE001
             # 🔴 撤单失败以前是**静默**的：那笔单还挂在交易所，界面却当它撤了，
-            # 之后账户突然多出一个仓谁也说不清。现在必须留痕。
+            # 之后账户突然多出一个仓谁也说不清。现在必须留痕，而且要把失败
+            # 报回给 `_chase` —— 那里是唯一能决定「这笔单还算不算在途」的地方。
             self._log(f"撤单没成功：{exc}")
             self._diagw("ORD", f"撤单没成功：{exc}")
+            return False
+        return True
 
     def _side_pos(self, symbol: str, side: str) -> int:
         """单边总持仓（手）。`side` 是 long / short。"""
@@ -5371,8 +5421,45 @@ class PortfolioRunner:
                 keep.append(o)
                 continue
 
-            # 已经撤了、还没确认死：什么都别做，等下一轮
+            # 已经撤了、还没确认死。**但不能无限等** —— 见 `CANCEL_GHOST_SEC`：
+            # 柜台从没回过这笔单时 `DEAD` 永远不会来，等下去只会把
+            # `st.pending` 永久挂住，`align()` 从此把这几个合约判成 busy。
             if o.phase == "cancelling":
+                waited = now - float(o.cancel_ts or o.ts or now)
+                # `order is None`（查不到这笔委托）和 `optimistic`（那行 ALIVE 是
+                # 我们下单时自己填的、柜台一个字都没回）是**唯一**能回答「柜台
+                # 到底有没有这笔单」的判据，和 `_ack_note()` 同一套。
+                ghost = order is None or bool(getattr(order, "optimistic", False))
+                if ghost and waited >= CANCEL_GHOST_SEC:
+                    self._ghost(st, o, waited)
+                    orderbook.forget(self._book_key, o.order_id)
+                    continue                       # 不 keep ⇒ 从在途名单摘掉
+                # 柜台确实有这笔单，只是撤单确认慢：隔一会儿重撤一次。
+                # 撤单也占额度，所以有冷却、有上限。
+                if not ghost and waited >= CANCEL_RETRY_SEC:
+                    if o.cancel_tries < CANCEL_MAX_TRIES:
+                        o.cancel_tries += 1
+                        o.cancel_ts = now
+                        if not self._cancel(order):
+                            self._diagw("ORD",
+                                        f"{o.symbol} 第 {o.cancel_tries} 次撤单没成功"
+                                        f"（OrderRef={o.order_id}），继续占着在途名额")
+                    elif o.cancel_tries == CANCEL_MAX_TRIES:
+                        # 撤到上限还是不确认。**不能摘** —— 这笔单可能真的挂在
+                        # 交易所，摘掉 `_rebalance` 会再发一笔，仓位直接翻倍。
+                        # 但也不能不吭声：界面会永远显示「有委托在途」，
+                        # 没人知道为什么对齐点不动。到这里只喊一次。
+                        o.cancel_tries += 1          # 兼作「已经喊过」的标记
+                        msg = (f"{o.symbol} {o.offset} {o.volume} 手"
+                               f"（OrderRef={o.order_id}）连撤 {CANCEL_MAX_TRIES} 次"
+                               "柜台都不确认，仍按在途挂着 —— 去「账户透视和交易」"
+                               "页手工确认这笔委托到底还在不在")
+                        if st is self._align_slot:
+                            self._align_log(msg)
+                        else:
+                            self._log(f"{st.title()}：{msg}")
+                            self._diagw("ORD", f"{st.title()}：{msg}")
+                        st.last_action = "有委托撤不掉，仍在等柜台确认"
                 keep.append(o)
                 continue
 
@@ -5390,11 +5477,41 @@ class PortfolioRunner:
             if now - o.ts < self.chase.wait_sec:
                 keep.append(o)
                 continue
-            if order is not None:
-                self._cancel(order)
+            # 🔴 撤单成没成都要留 `cancel_ts`：`cancelling` 相的等待时间是从
+            # 「最近一次撤单」算的，不是从下单算的。撤单失败（柜台回「找不到
+            # 委托」）也一样翻相 —— 那种单就是幽灵单，靠 `CANCEL_GHOST_SEC` 收尾。
+            ok = self._cancel(order) if order is not None else False
             o.phase = "cancelling"
+            o.cancel_ts = now
+            o.cancel_tries = 1 if ok else 0
             keep.append(o)
         st.pending = keep
+
+    def _ghost(self, st: SlotState, o: PendingOrder, waited: float) -> None:
+        """把一笔**柜台从来没有过**的委托从在途名单里摘掉，并把原因说清楚。
+
+        这是 `cancelling` 相唯一的自救出口（2026-11-30）。判据只有一个：撤单
+        请求发出去 `CANCEL_GHOST_SEC` 秒，`self._orders.get(o.order_id)` 还是
+        查不到，或者那行 `ALIVE` 始终是下单时我们**自己填的**（`optimistic`）。
+        两种都说明柜台没这笔单 —— 它不会成交、不会翻 `DEAD`，也就永远不会
+        自己离开 `st.pending`。
+
+        🔴 摘掉之后**策略不会自己重发**：F 方案下 `based_target` 在发单那一刻就
+        前移了，`delta = target − based_target` 仍是 0。这是对的 —— 那一笔的
+        差额留成「理论有仓、账户没仓」，交给监控器显示、由用户点一键对齐补齐。
+        反过来说，正因为策略不会重发，摘掉幽灵单**不会**造成仓位翻倍。
+        """
+        why = ("柜台从没有这笔单的任何回包" if not getattr(o, "cancel_tries", 0)
+               else "多次撤单都没成功，柜台不认这笔单")
+        msg = (f"{o.symbol} {o.offset} {o.volume} 手（OrderRef={o.order_id}）"
+               f"撤单后等了 {waited:.0f} 秒仍未确认、{why} "
+               f"—— 判定为幽灵委托，从在途名单摘掉（它不会成交，也不再挡住对齐）")
+        if st is self._align_slot:
+            self._align_log(msg)
+        else:
+            self._log(f"{st.title()}：{msg}")
+            self._diagw("ORD", f"{st.title()}：{msg}")
+        st.last_action = "撤掉一笔柜台不认的幽灵委托"
 
     def _flip_offset(self, st: SlotState, o: PendingOrder, why: str) -> bool:
         """「平昨仓位不足」这类拒单：把 CLOSE / CLOSETODAY 换一边重报一次。
@@ -5810,8 +5927,25 @@ class PortfolioRunner:
             # 一笔都没发时**必须说话**。以前这里静默返回 0，用户点了按钮看不到
             # 任何反应，只能猜「是不是平今平昨写错了」—— 实际多半是收盘/午休、
             # 冷门合约没有盘口，或者本轮已经有单在途。
-            self._align_log(
-                f"对齐没有发出委托：{self._align_slot.last_action or '没有需要调整的仓位'}")
+            #
+            # 🔴 但不能用 `last_action or '没有需要调整的仓位'` 兜底（2026-11-30）：
+            # 全部合约都被 busy / stale / skipped 跳过时 `last_action` 是空串，
+            # 于是日志上「这几个合约上还有策略自己的委托在途」下面紧跟着
+            # 「对齐没有发出委托：没有需要调整的仓位」—— 用户看到的两句互相
+            # 打架，还以为监控器在骗人。**真实原因逐条列出来**，一条都没有才
+            # 允许说「没需要调整的仓位」。
+            reasons = []
+            if busy:
+                reasons.append(f"{len(busy)} 个合约上还有策略自己的委托在途"
+                               "（等成交或撤掉再点）")
+            if stale:
+                reasons.append(f"{len(stale)} 个合约的持仓在点确认之后变了"
+                               "（看清楚了再点一次）")
+            if skipped:
+                reasons.append(f"{len(skipped)} 个合约不在确认框里（不顺手动它们）")
+            if not reasons:
+                reasons.append(self._align_slot.last_action or "没有需要调整的仓位")
+            self._align_log("对齐没有发出委托：" + "；".join(reasons))
         return n
 
     def _align_log(self, msg: str) -> None:
