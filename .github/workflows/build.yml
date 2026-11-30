@@ -89,18 +89,35 @@ jobs:
           fi
           echo "版本号一致：$tag"
 
-      # 🔴 一律 `python -m pip`，不要裸 `pip`（2026-11-30 的教训）。
-      # 裸 `pip` 走的是 PATH 上第一个 `pip`，它未必和 `python` 是同一个解释器；
-      # 一旦不是，包装到了另一套 site-packages 里，**这一步照样绿**，后面每个
-      # `python -c "import numpy"` 都是 `ModuleNotFoundError` —— 探针报出来的
-      # 九个模块全缺，看着像 requirements 没写，其实是装错了解释器。
+      # 🔴 全流程只认**一个**解释器路径：这一步先把它解析出来写进 `$GITHUB_ENV`，
+      # 后面的探针 / 打包 / 自检一律用 `$PY`（2026-11-30 的教训）。
+      #
+      # 起因：Windows x64 连续两轮红在「探针②」，报的是九个模块**一个都没有**
+      # （numpy / pandas / scipy / sklearn / lightgbm / xgboost / duckdb / joblib /
+      # threadpoolctl），而上一行「安装依赖」是绿的。也就是说装和用不是同一个
+      # 解释器 —— 裸 `pip` 会这样，`python` 在 pwsh 与 bash 里解析成不同的
+      # python 也会这样（前者是 GitHub 默认 shell，后者是 macOS 那两档用的）。
+      # 光靠 `python -m pip` 治不了第二种，所以这里直接把路径钉死，并把结果发成
+      # annotation（job 日志要 token 才读得到，annotation 匿名就能读）。
       - name: 安装依赖
+        shell: bash
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install pyinstaller
-          python -c "import sys; print('解释器:', sys.executable)"
-          python -m pip --version
+          PY="$(python -c 'import sys; print(sys.executable)')"
+          echo "PY=$PY" >> "$GITHUB_ENV"
+          echo "解释器：$PY"
+          echo "::warning title=interpreter::$PY ($(python -V 2>&1))"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install -r requirements.txt
+          "$PY" -m pip install pyinstaller
+          "$PY" -m pip --version
+          # 装完当场自证一次：这一步再绿、探针再红，就说明不是安装的问题
+          if ! "$PY" -c "import numpy, pandas, sklearn"; then
+            echo "::error title=install::装完立刻 import numpy 就失败（解释器 $PY）"
+            "$PY" -m pip list 2>&1 | tail -n 8 | while IFS= read -r l; do
+              echo "::warning title=pip-list::$l"
+            done
+            exit 1
+          fi
 
       # CTP 客户端：**三个平台都装**（2026-11-23 起 macOS 也有轮子了）。
       #
@@ -120,9 +137,9 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "macOS" ]; then
-            python -m pip install "openctp-ctp==6.7.0.9"
+            "$PY" -m pip install "openctp-ctp==6.7.0.9"
           else
-            python -m pip install openctp-ctp
+            "$PY" -m pip install openctp-ctp
           fi
 
       # 源码环境里先确认它真能加载。冻进包之后再失败就更难查了 ——
@@ -131,8 +148,8 @@ jobs:
       - name: 确认 CTP 运行时可加载
         shell: bash
         run: |
-          python -c "from ttrade import ctp_channel as C; ok, why = C.available('ctp'); print('CTP 可用:', ok, '|', why); raise SystemExit(0 if ok else 1)"
-          python -c "from openctp_ctp import thosttraderapi, thostmduserapi; print('交易/行情模块 import OK:', thosttraderapi.__name__, thostmduserapi.__name__)"
+          "$PY" -c "from ttrade import ctp_channel as C; ok, why = C.available('ctp'); print('CTP 可用:', ok, '|', why); raise SystemExit(0 if ok else 1)"
+          "$PY" -c "from openctp_ctp import thosttraderapi, thostmduserapi; print('交易/行情模块 import OK:', thosttraderapi.__name__, thostmduserapi.__name__)"
 
       # 融航**不需要**再 pip 装东西了。旧路线 `vnpy_rohon` 只有 cp310 / cp313
       # 的轮子（3.14 装不上），而且它声明依赖 vnpy，一装就把 PySide6 钉回
@@ -167,7 +184,7 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          python -c "import platform,sys; print('平台:', platform.machine(), '| Python:', sys.version.split()[0], '|', sys.executable)"
+          "$PY" -c "import platform,sys; print('平台:', platform.machine(), '| Python:', sys.version.split()[0], '|', sys.executable)"
 
       - name: 探针②机器学习依赖（源码环境）
         shell: bash
@@ -176,7 +193,7 @@ jobs:
           # —— 那是 `import numpy as np`，说明**还没轮到 mlmodels 就死在 numpy 上**。
           # 只报「哪个模块挂了」不够，得把异常类型和首行消息一起发出去；逐个 import
           # 还能区分「numpy 装不上」和「装上了但原生库加载不了」。
-          python - <<'PY'
+          "$PY" - <<'PYCODE'
           import importlib, sys, traceback
 
           mods = ["numpy", "pandas", "scipy", "sklearn", "joblib",
@@ -205,16 +222,18 @@ jobs:
 
           if bad:
               sys.exit(1)
-          PY
+          PYCODE
 
       - name: 探针③xgboost 版本
         continue-on-error: true
         shell: bash
         run: |
-          python -c "import importlib.metadata as m; print('xgboost', m.version('xgboost'))"
+          "$PY" -c "import importlib.metadata as m; print('xgboost', m.version('xgboost'))"
 
       - name: 生成图标
-        run: python packaging/make_icon.py
+        shell: bash
+        run: |
+          "$PY" packaging/make_icon.py
 
       # 随包的天勤轻量库（287MB）不进 git —— GitHub 单文件上限 100MB。
       # 放在单独的「数据包」release 里（tag 形如 data-2026-10，由 make_lite_db.py
@@ -230,7 +249,9 @@ jobs:
           ls -lh data_tq/tq_lite.duckdb
 
       - name: 打包
-        run: python build.py
+        shell: bash
+        run: |
+          "$PY" build.py
 
       - name: 自检（验证包内资源与 Qt 插件）
         shell: bash
