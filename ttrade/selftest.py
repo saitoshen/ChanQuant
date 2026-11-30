@@ -18758,6 +18758,82 @@ def _run() -> tuple[bool, list[str]]:
 
     check("截面实盘：权重逐位对齐回测 + 手数 / 筛池 / 接线", _cross_live_weights)
 
+    def _cross_risk_vol_rebalance_row():
+        """风险平价的波动率必须和分数取**同一根调仓行**（用户 2026-11-30）。
+
+        现象：截面策略重新加载后手数轻微变化。根因是实盘 vol 取
+        `vol_panel(frames).iloc[[-1]]`（最新 bar），分数却取 `score.iloc[[row]]`
+        （调仓行）。同一个调仓周期里末尾多进几根 bar，1/σ 就变，手数跟着漂 ——
+        而调仓日根本没到。回测一直是按 `vol.to_numpy()[rows]` 取调仓行，所以
+        两边本来就分叉，只是 equal 权重掩盖了它。
+
+        判据（截断不变性）：同一调仓行、末尾多 2 根 bar，权重必须逐位不变；
+        且 risk 权重仍要和回测逐位一致。
+        """
+        import inspect
+
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import cross as CX
+        from ttrade import cross_live as XL
+        from ttrade import replay as _RP
+        from ttrade import strategy_store as _SS
+
+        keys = [f"S{i}_SHFE" for i in range(6)]
+        idx = pd.date_range("2025-01-01", periods=430, freq="B")
+        rng = np.random.default_rng(7)
+        frames = {}
+        for j, key in enumerate(keys):
+            px = 3000.0 * np.exp(np.cumsum(rng.normal(0, 0.008 + 0.004 * j, len(idx))))
+            frames[key] = pd.DataFrame({
+                "open": px, "high": px * 1.005, "low": px * 0.995,
+                "close": px, "volume": np.full(len(idx), 1000.0),
+            }, index=idx)
+        cfg = _SS.StrategyConfig(
+            sid="xriskvol", name="截面波动率口径自检", family="cross", period="1d",
+            multi_symbols=list(keys), cross_mode="hedge", cross_rebalance=5,
+            cross_rebalance_unit="bar", cross_top_pct=30, cross_bot_pct=30,
+            cross_weight="risk", cross_weight_scope="pooled",
+            factor_mode="multi", factor_keys=["mom_20"],
+            principal=1_000_000, sizing="capital", capital_pct=30)
+        bt = _RP.make_bt(_RP.market_of(cfg), _RP.resolve_allow_short(cfg), cfg)
+
+        # 两次「重新加载」停在同一调仓行（末尾 421 / 423 根，row 都是 400）
+        got = []
+        for n in (421, 423):
+            cut = {k: v.iloc[:n] for k, v in frames.items()}
+            x = XL.CrossLive(cfg, bt)
+            w, note = x.decide(cut)
+            assert w is not None, f"risk 权重没算出来：{note}"
+            got.append((int(x.at_row), w))
+        assert got[0][0] == got[1][0], "两次加载没停在同一调仓行，用例失效"
+        d = float((got[0][1] - got[1][1]).abs().max())
+        assert d < 1e-12, f"同调仓行、末尾多 2 根 bar，权重仍漂移 maxΔ={d:g}"
+
+        # 回测 / 实盘仍逐位一致（已有那条用 equal，没覆盖 risk 的取行口径）
+        cut = {k: v.iloc[:421] for k, v in frames.items()}
+        out = CX.run(cut, _RP.cross_config(cfg, bt, period="1d"), bt)
+        assert out.ok, out.error
+        step = int(out.step)
+        last = (len(out.weights) - 1) // step * step
+        want = out.weights.iloc[last]
+        x = XL.CrossLive(cfg, bt)
+        w, note = x.decide(cut)
+        assert w is not None, note
+        d2 = float((want.reindex(w.index).fillna(0) - w).abs().max())
+        assert d2 < 1e-9, f"risk 回测 / 实盘权重不一致 maxΔ={d2:g}"
+
+        # 源码级钉住：实盘 vol 取 [[row]]，不许退回 [[-1]]
+        src = inspect.getsource(XL.CrossLive._weights_once)
+        vol_line = [s for s in src.splitlines() if s.strip().startswith("vol = (")]
+        assert vol_line and ".iloc[[row]]" in vol_line[0] and ".iloc[[-1]]" not in vol_line[0], \
+            f"实盘 vol 没锁到调仓行：{vol_line}"
+        return (f"风险平价波动率锁在调仓行：同调仓行末尾多 2 根 bar 权重 maxΔ={d:g}；"
+                f"risk 回测 / 实盘逐位一致 maxΔ={d2:g}")
+
+    check("截面风险平价波动率取调仓行（重启手数不漂）", _cross_risk_vol_rebalance_row)
+
     def _cross_expand_rows():
         """截面也要能在策略列表里展开成「一个品种一行」。
 

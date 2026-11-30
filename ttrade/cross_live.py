@@ -306,7 +306,15 @@ class CrossLive:
             return None, (f"这一根只有 {n_ok} 个品种算得出分数（要 {CX.MIN_CROSS} 个），"
                           "按回测口径保持上一组，不调仓")
 
-        vol = (CX.vol_panel(frames, score.index).iloc[[-1]]
+        # 🔴 波动率必须和分数取**同一根调仓行**（2026-11-30，用户报「重新加载后
+        # 手数轻微变化」）。回测 `_hedge_weights` 用的是 `vol.to_numpy()[rows]`，
+        # rows 就是 `_rank` 的调仓行；实盘原来写 `.iloc[[-1]]`（最后一根 bar），
+        # 于是同一个调仓周期里末尾多进几根新 bar，1/σ 就跟着变一次 —— 重启 /
+        # 刷新后手数就漂了，而调仓日其实根本没到。
+        # `frames` 的最后一根在 `_cross_frames` 里已经用 `tail_is_live` 剔掉活
+        # bar；再明确锁到调仓行 row，保证只用「调仓日那根已收完的 K 线」，不会
+        # 用到它之后的任何行情（这正是用户要的「截断到上一根，不用当根」）。
+        vol = (CX.vol_panel(frames, score.index).iloc[[row]]
                if str(ccfg.weight or "") == "risk" else None)
         try:
             if str(ccfg.mode or "hedge") == "select":
