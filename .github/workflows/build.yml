@@ -106,9 +106,36 @@ jobs:
           echo "PY=$PY" >> "$GITHUB_ENV"
           echo "解释器：$PY"
           echo "::warning title=interpreter::$PY ($(python -V 2>&1))"
-          "$PY" -m pip install --upgrade pip
-          "$PY" -m pip install -r requirements.txt
-          "$PY" -m pip install pyinstaller
+
+          # 装依赖**必须可重试**：2026-11-30 这一轮 Windows 直接非零退出，
+          # 而实测所有钉住的版本都有 cp314 的 win_amd64 轮子（含 abi3 与
+          # `py3-none-win_amd64` 那种，见 `_tools/_check_wheels.py`）——
+          # 也就不是「缺轮子」，是拉包时的网络问题（PySide6 那几百兆最容易断）。
+          # 每轮把最后两行发成 warning，annotation 匿名可读，省得再去要 token。
+          install() {
+            local log; log="$(mktemp)"
+            for i in 1 2 3; do
+              if "$PY" -m pip install --retries 5 --timeout 60 "$@" >"$log" 2>&1; then
+                echo "pip install $* → OK（第 $i 次）"
+                tail -n 2 "$log"
+                return 0
+              fi
+              echo "pip install $* 第 $i 次失败，10 秒后重试"
+              tail -n 2 "$log" | while IFS= read -r l; do
+                echo "::warning title=pip::$l"
+              done
+              sleep 10
+            done
+            echo "::error title=pip-fatal::pip install $* 连续 3 次失败（$PY）"
+            tail -n 7 "$log" | while IFS= read -r l; do
+              echo "::error title=pip-fatal::$l"
+            done
+            return 1
+          }
+
+          install --upgrade pip
+          install -r requirements.txt
+          install pyinstaller
           "$PY" -m pip --version
           # 装完当场自证一次：这一步再绿、探针再红，就说明不是安装的问题
           if ! "$PY" -c "import numpy, pandas, sklearn"; then
