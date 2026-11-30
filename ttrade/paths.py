@@ -173,3 +173,66 @@ def has_data(market: str = "us") -> bool:
     if not os.path.isdir(d):
         return False
     return any(fn.endswith(".csv") and not fn.startswith("_") for fn in os.listdir(d))
+
+
+_DIR_NAMES: dict[str, set[str]] = {}
+
+
+def _names_of(d: str) -> set[str]:
+    """目录里的真实文件名集合（按目录缓存）。
+
+    🔴 缓存的是 `listdir()` 的原始结果，不是 `os.path.exists()` 的布尔 —— 这正是
+    本函数存在的意义：`exists` 在大小写不敏感的文件系统上会撒谎。
+    """
+    got = _DIR_NAMES.get(d)
+    if got is None:
+        try:
+            got = set(os.listdir(d))
+        except OSError:
+            got = set()
+        _DIR_NAMES[d] = got
+    return got
+
+
+def resolve_file(d: str, name: str) -> str:
+    """在目录 `d` 里找 `name`，返回**盘上真实存在**的路径（含真实大小写）。
+
+    🔴 2026-11-30 的教训（v4.0.5 CI 三档全红、本地怎么测都绿）：日线文件在仓库里
+    叫 `RB_SHFE.csv`（大写），代码却用小写去拼、去 `glob`。Windows 与 macOS 默认
+    文件系统**不区分大小写**，`open("rb_SHFE.csv")` 照样打得开；但 macOS/Linux 的
+    `glob` 是**纯字符串比较**，`rb_*.csv` 一次都匹配不到 ⇒ 裸合约昨收读成 0 ⇒
+    平仓盈亏全变「—」。所以这里不查 `exists`，而是拿 `listdir()` 的真实文件名
+    比：先精确命中，再忽略大小写找唯一一个，返回的名字**逐字符**就是盘上那个。
+    """
+    if not name:
+        return ""
+    names = _names_of(d)
+    if name in names:
+        return os.path.join(d, name)
+    want = name.upper()
+    hits = sorted(n for n in names if n.upper() == want)
+    if len(hits) == 1:
+        return os.path.join(d, hits[0])
+    return ""
+
+
+def resolve_daily_csv(symbol: str, exchange: str = "", market: str = "cn") -> str:
+    """`{品种}_{交易所}.csv` 的真实路径；`exchange` 为空时按前缀扫出来。
+
+    认不出来返回空串（调用方照旧兜底 0 / 1.0），**不猜**。
+    """
+    return resolve_in_dir(data_dir(market), symbol, exchange)
+
+
+def resolve_in_dir(d: str, symbol: str, exchange: str = "") -> str:
+    """同 `resolve_daily_csv`，但目录由调用方给（有些调用点有自己的 `root`）。"""
+    if exchange:
+        return resolve_file(d, f"{symbol.upper()}_{exchange.upper()}.csv")
+    pref = f"{symbol.upper()}_"
+    for name in sorted(_names_of(d)):
+        if not name.upper().startswith(pref) or not name.lower().endswith(".csv"):
+            continue
+        tail = name[len(pref):-4]
+        if tail and tail.replace("_", "").isalpha():
+            return os.path.join(d, name)
+    return ""

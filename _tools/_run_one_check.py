@@ -18,7 +18,12 @@ m = re.search(r"^    def %s\(\):\n(.*?)(?=^    (?:def |check\(|# ----))" % re.es
 if not m:
     raise SystemExit(f"自检里找不到 {name}")
 body = "def %s():\n%s" % (name, m.group(1))
-ns = {}
+# 自检模块的顶层 import 不在抽取范围内，但用例里常直接用 `os` / `sys` / `time`
+# （`selftest.py` 自己是顶层 import 的）—— 漏了就是 `NameError: name 'os' is not
+# defined`，看着像用例坏了，其实是抽取器没带上命名空间。
+import json, time, traceback
+ns = {"os": os, "sys": sys, "json": json, "time": time,
+      "traceback": traceback}
 exec(compile(textwrap.dedent(body), "<extract>", "exec"), ns)
 out = ns[name]()
 print("[PASS]", out)

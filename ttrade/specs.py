@@ -19,7 +19,7 @@ import os
 
 import pandas as pd
 
-from .paths import data_dir
+from .paths import data_dir, resolve_in_dir
 
 # 国债期货的保证金率明显低于商品：T/TF/TS/TL 大约 2%~5%，折 20~50 倍杠杆
 _BOND = ("T", "TF", "TS", "TL")
@@ -45,16 +45,28 @@ def _exchange_of(symbol: str, root: str) -> str:
     """
     if symbol in _ex_cache:
         return _ex_cache[symbol]
-    import glob
-
-    got = sorted(glob.glob(os.path.join(root, f"{symbol}_*.csv")))
+    # 🔴 用 `paths.resolve_in_dir` 而不是 `glob`：仓库里的日线文件叫
+    # `RB_SHFE.csv`（大写），`glob` 在 macOS/Linux 上是**纯字符串比较**，
+    # 小写通配一次都匹配不到 ⇒ 交易所认不出 ⇒ 乘数退成 1.0。Windows 与 macOS
+    # 默认文件系统不区分大小写，本地 `open()` 打得开，所以这个 bug 本地看不见
+    # （2026-11-30 v4.0.5 的 CI 就是这么红的）。
+    path = resolve_in_dir(root, symbol)
     ex = ""
-    if got:
-        tail = os.path.basename(got[0])[len(symbol) + 1:-4]
+    if path:
+        tail = os.path.basename(path)[len(symbol) + 1:-4]
         if tail and tail.replace("_", "").isalpha():
             ex = tail.upper()
     _ex_cache[symbol] = ex
     return ex
+
+
+def _csv_of(symbol: str, exchange: str, root: str) -> str:
+    """`{品种}_{交易所}.csv` 的**真实**路径（大小写不敏感地找一遍）。
+
+    `daily_csv_path()` 只负责拼名字，拼出来大小写对不对要看文件系统：Linux 上
+    拼错就是「没有这个品种」。这里对着 `listdir()` 的真实文件名匹配，找不到返回空串。
+    """
+    return resolve_in_dir(root or data_dir("cn"), symbol, exchange)
 
 
 def multiplier(symbol: str, exchange: str, root: str | None = None) -> float:
@@ -72,8 +84,10 @@ def multiplier(symbol: str, exchange: str, root: str | None = None) -> float:
     key = f"{symbol}_{exchange}"
     if key in _mult_cache:
         return _mult_cache[key]
-    path = os.path.join(root, f"{key}.csv")
-    if not os.path.exists(path):
+    # 🔴 不能用 `os.path.join(root, f"{key}.csv")` 直接判存在：`symbol` 小写而盘上
+    # 文件是大写时，Linux 上这里就返回 1.0（乘数整整少一个数量级）。
+    path = _csv_of(symbol, exchange, root)
+    if not path:
         return 1.0
     try:
         df = pd.read_csv(path, usecols=["close", "volume", "amount"])

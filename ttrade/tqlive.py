@@ -41,7 +41,7 @@ from dataclasses import asdict, dataclass, field
 import pandas as pd
 
 from . import daylimit, hubreg, symbols_info
-from .paths import user_dir
+from .paths import resolve_file, resolve_in_dir, user_dir
 from .tqdata import PERIODS, daily_csv_path, resample, trading_days
 from .tqfetch import PERIOD_SEC, local_time
 from .tqsdk_symbols import contract_from_input, contract_key, is_stock, trade_symbol
@@ -411,17 +411,23 @@ def _daily_path_of(vari: str, ex: str) -> str:
     正确应该是可以计算出来的」）：天勤有些回报里的 `instrument_id` 是光秃秃的
     `SR701`，`contract_product()` 摘出 `("SR", "")` —— 交易所为空，拼出来的
     路径是 `sr_.csv`（不存在），于是兜底昨收恒 0 ⇒ 平仓盈亏留「—」。
-    仓库里这些日线文件名本身就是 `{品种小写}_{交易所}.csv`，扫一下就精确了。
+    仓库里这些日线文件名本身就是 `{品种大写}_{交易所}.csv`（`RB_SHFE.csv`），
+    扫一下就精确了。
+
+    🔴 **大小写必须两种都试**（2026-11-30 CI 红的正是这里）：`contract_product()`
+    给的是大写 `RB`，旧代码一律 `.lower()` 再拼/再 glob —— Windows 与 macOS 默认
+    文件系统不区分大小写，`open("rb_SHFE.csv")` 照样打开，所以本地怎么测都是绿的；
+    但 macOS / Linux 的 `glob` 是**纯字符串比较**，`rb_*.csv` 一次都匹配不到 ⇒
+    裸合约交易日线读成 0 ⇒ 平仓盈亏留「—」。Linux 上连 `open()` 那条路也会断。
     """
+    base = os.path.dirname(daily_csv_path("x", "y"))
     if ex:
-        return daily_csv_path(vari.lower(), ex)
+        return (resolve_file(base, f"{vari.upper()}_{ex.upper()}.csv")
+                or daily_csv_path(vari.lower(), ex))  # 真没有，返回原路径让上层按 0 处理
     hit = _DAILY_PATH.get(vari)
     if hit is not None:
         return hit
-    import glob
-    base = os.path.dirname(daily_csv_path("x", "y"))
-    got = sorted(glob.glob(os.path.join(base, f"{vari.lower()}_*.csv")))
-    path = got[0] if got else ""
+    path = resolve_in_dir(base, vari)
     _DAILY_PATH[vari] = path
     return path
 

@@ -146,10 +146,37 @@ jobs:
 
       # 打包前的探针。xgboost 的原生库是 ctypes 在运行时按路径加载的，
       # 「源码环境能 import」和「打包后能 import」是两件独立的事，分开查才定位得快。
-      - name: 检查机器学习依赖（源码环境）
+      #
+      # 2026-11-30 的教训：v4.0.5 的 tag 构建在这一步红过（Windows x64，exit 1），
+      # 而 macOS 同一份代码同一组依赖是绿的；job 日志要 token 才读得到，annotation
+      # 里只有一句 "Process completed with exit code 1."，等于没有线索。改法：
+      #   ① 拆成三步 —— 步骤名本身就是「哪一条挂了」；
+      #   ② 失败的输出发成 `::error`（annotation 匿名可读）；
+      #   ③ 显式 `shell: bash`。Windows 默认 shell 是 pwsh，macOS 两档是 bash，
+      #      同一段带中文的 `python -c` 在两个 shell 里行为不一定一致，少一个变量。
+      # ①③ 是**信息**，失败不拦构建；② 才是真正的门（缺 ML 的包不该发），所以它
+      # 仍然致命 —— 但会带着 traceback 一起红。
+      - name: 探针①平台与解释器
+        continue-on-error: true
+        shell: bash
         run: |
-          python -c "import platform,sys; print('平台:', platform.machine(), '| Python:', sys.version.split()[0])"
-          python -c "from ttrade import mlmodels as ML; print('可用:', ML.diagnose())"
+          python -c "import platform,sys; print('平台:', platform.machine(), '| Python:', sys.version.split()[0], '|', sys.executable)"
+
+      - name: 探针②机器学习依赖（源码环境）
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! out=$(python -c "from ttrade import mlmodels as ML; print('可用:', ML.diagnose())" 2>&1); then
+            echo "$out"
+            echo "::error title=mlmodels::$(echo "$out" | tail -n 3 | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "$out"
+
+      - name: 探针③xgboost 版本
+        continue-on-error: true
+        shell: bash
+        run: |
           python -c "import importlib.metadata as m; print('xgboost', m.version('xgboost'))"
 
       - name: 生成图标

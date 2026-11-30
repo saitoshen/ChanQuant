@@ -16763,6 +16763,26 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(
                 f"裸合约拿不到同一份日线收盘：rb2601 → {_bare}，"
                 f"SHFE.rb2601 → {_full2}（SR 显示「—」就是这么来的）")
+        # ⑩b2 🔴 上面那条比数值，在 Windows 上是「白搭」的：文件系统不区分大小写，
+        #      哪怕拼成 `rb_SHFE.csv`（盘上叫 `RB_SHFE.csv`）`os.path.exists` 也返
+        #      True；而 macOS / Linux 的 `glob` 是**纯字符串比较**，小写通配一次都
+        #      匹配不到 ⇒ 2026-11-30 的 v4.0.5 CI 三档全红，本地却怎么测都是绿的。
+        #      所以这里不看「能不能打开」，看「拼出来的名字在 `listdir` 里**逐字符**
+        #      存在」——`set` 成员判断不受文件系统大小写策略影响。
+        from ttrade.tqlive import _daily_path_of as _dpo
+        for _v, _e in (("rb", "SHFE"), ("rb", ""), ("RB", "")):
+            _p = _dpo(_v, _e)
+            if not _p:
+                raise RuntimeError(f"日线路径解析不出来：品种 {_v!r} 交易所 {_e!r}")
+            _dir = os.path.dirname(_p)
+            _name = os.path.basename(_p)
+            _names = set(os.listdir(_dir)) if os.path.isdir(_dir) else set()
+            if _name not in _names:
+                _near = sorted(n for n in _names if n.upper() == _name.upper())
+                raise RuntimeError(
+                    f"日线路径的大小写和盘上不一致：拼出 {_name}，"
+                    f"盘上叫 {_near or '（找不到同名文件）'}"
+                    "（macOS/Linux 的 glob 区分大小写 ⇒ 昨收读成 0 ⇒ 平仓盈亏「—」）")
 
         # ⑩c 🔴 裸合约的**乘数**也要认出来。用户 2026-11-29：「白糖的平仓盈亏
         #      显示 28，不对，是不是少算了乘数?」—— 28 = (5221−5217)×7×**1**，
