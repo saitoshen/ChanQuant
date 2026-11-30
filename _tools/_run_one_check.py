@@ -22,11 +22,10 @@ body = "def %s():\n%s" % (name, m.group(1))
 # （`selftest.py` 自己是顶层 import 的）—— 漏了就是 `NameError: name 'os' is not
 # defined`，看着像用例坏了，其实是抽取器没带上命名空间。常用的几个也一并塞进去。
 import json, time, traceback
-from ttrade.strategy_runner import PortfolioRunner, SlotState
+from ttrade import strategy_runner as SR
 from ttrade import strategy_store as SStore
 ns = {"os": os, "sys": sys, "json": json, "time": time,
-      "traceback": traceback, "PortfolioRunner": PortfolioRunner,
-      "SlotState": SlotState, "SStore": SStore}
+      "traceback": traceback, "SR": SR, "SStore": SStore}
 exec(compile(textwrap.dedent(body), "<extract>", "exec"), ns)
 out = ns[name]()
 print("[PASS]", out)

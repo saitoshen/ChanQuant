@@ -16881,14 +16881,22 @@ def _run() -> tuple[bool, list[str]]:
             if not lim.summary().startswith("SHFE"):
                 raise RuntimeError(f"summary 该挑最满的交易所：{lim.summary()}")
             # ④ 停机只停这个交易所
-            r = PortfolioRunner.__new__(PortfolioRunner)
+            # 🔴 用 `SR.` / `SStore.` 前缀**并在函数里自己 import**：
+            # `selftest.py` 的约定是每个用例内部 `from ttrade import ... as SR`，
+            # 模块级并没有裸名 `PortfolioRunner` / `SStore` —— 写成裸名，本地用
+            # `_tools/_run_one_check.py` 单跑时（抽取器替我们塞了命名空间）能过，
+            # 一到 CI 就是 `NameError`（2026-11-30 macOS arm64 就这么红的）。
+            from ttrade import strategy_runner as SR
+            from ttrade import strategy_store as SStore
+
+            r = SR.PortfolioRunner.__new__(SR.PortfolioRunner)
             r._log_fn = None
             r._halted = ""
             r._slots = {}
             for sid, sym in (("a", "SHFE.rb2601"), ("b", "DCE.jd2612"),
                              ("c", "CZCE.SR701")):
-                st = SlotState(cfg=SStore.StrategyConfig(sid=sid, name=sid,
-                                                         period="1h"))
+                st = SR.SlotState(cfg=SStore.StrategyConfig(sid=sid, name=sid,
+                                                            period="1h"))
                 st.running, st.underlying = True, sym
                 r._slots[sid] = st
             r._halt("「SHFE」今日撤单已达上限", exchange="SHFE")

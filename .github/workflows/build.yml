@@ -89,11 +89,18 @@ jobs:
           fi
           echo "版本号一致：$tag"
 
+      # 🔴 一律 `python -m pip`，不要裸 `pip`（2026-11-30 的教训）。
+      # 裸 `pip` 走的是 PATH 上第一个 `pip`，它未必和 `python` 是同一个解释器；
+      # 一旦不是，包装到了另一套 site-packages 里，**这一步照样绿**，后面每个
+      # `python -c "import numpy"` 都是 `ModuleNotFoundError` —— 探针报出来的
+      # 九个模块全缺，看着像 requirements 没写，其实是装错了解释器。
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller
+          python -c "import sys; print('解释器:', sys.executable)"
+          python -m pip --version
 
       # CTP 客户端：**三个平台都装**（2026-11-23 起 macOS 也有轮子了）。
       #
