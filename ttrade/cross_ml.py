@@ -267,6 +267,61 @@ class CrossMlPredictor:
     def age_days(self) -> float:
         return self.art.age_days
 
+    def predict_panel(self, frames: dict, progress=None, cancel=None) -> pd.DataFrame:
+        """给**整段历史**打分，供「查看回测」用已训练的 pkl 直接跑。
+
+        用户 2026-11-30：滚动训练早已在大样本上做完、pkl 就在那儿；回测区间
+        选短了（比如只看最近两周）没必要也不该重跑 walk-forward —— 短样本
+        连一轮训练都攒不齐，`ml_score_panel` 直接报「样本太短」。这里拿产物
+        里那一个模型，对这段历史的每根 bar 重算标准化因子再预测，返回和
+        `ml_score_panel` 同口径的面板（index × 品种，横截面 z-score）。
+
+        🔴 和实盘 `predict()` 同源：同一个模型、同一份 `keys` / `fcfg`、
+        同一个 `factor_frame`。区别只在「预测一根」还是「预测整段」——
+        逐 bar 循环里复用的就是下面的 `_row_predict`，两条路不会分叉。
+
+        这里必然带**前视**：模型是拿包含这段历史的大样本训出来的，再看这段
+        历史的成绩单自然会好。所以只给「查看回测」用，`label` 上写明口径，
+        不能当成一次性严谨回测的净值。
+        """
+
+        def _row_predict(df) -> pd.Series | None:
+            if df is None or df.empty:
+                return None
+            fm = F.factor_frame(df, self.keys,
+                                window=int(getattr(self.fcfg, "window", 252) or 252),
+                                method=str(getattr(self.fcfg, "method", "z") or "z"))
+            if fm.empty:
+                return None
+            out = {}
+            for i, ts in enumerate(fm.index):
+                if cancel and cancel():
+                    raise fstrat.Cancelled()
+                row = fm.iloc[i][self.keys].to_numpy(dtype=float).reshape(1, -1)
+                X = np.where(np.isfinite(row), row, 0.0)
+                try:
+                    pred = np.asarray(self.model.predict(X), dtype=float).ravel()
+                except Exception as exc:                      # noqa: BLE001
+                    raise ValueError(f"预测失败：{type(exc).__name__}: {exc}")
+                if len(pred) and np.isfinite(pred[0]):
+                    out[ts] = float(pred[0])
+                if progress and (i + 1) % 500 == 0:
+                    progress(i + 1, len(fm), f"模型打分 {i + 1}/{len(fm)} 根")
+            if not out:
+                return None
+            return pd.Series(out, name="pred")
+
+        parts = {}
+        for key, df in (frames or {}).items():
+            s = _row_predict(df)
+            if s is not None and not s.empty:
+                parts[str(key)] = s
+        if len(parts) < CX.MIN_CROSS:
+            raise ValueError(f"这一批只有 {len(parts)} 个品种算得出 ML 预测"
+                             f"（要 {CX.MIN_CROSS} 个）")
+        panel = pd.DataFrame(parts).sort_index()
+        return CX._cross_z(panel).dropna(how="all")
+
     def predict(self, frames: dict) -> pd.DataFrame:
         """给出这一根 bar 上的横截面 z-score（和回测分数同口径）。"""
         parts: dict[str, float] = {}

@@ -102,6 +102,9 @@ class CrossConfig:
     # 品种的夜盘时长不同，同一周期一天可能是 48 根也可能是 68 根。
     rebalance: int = 5
     rebalance_unit: str = "bar"         # bar / day / month
+    # 日线篮子的固定调仓时刻 "HH:MM"；空 = 按品种自动定（见 cross_live）。
+    # 配了它就用 5m 那根的价格做成交价（见 `_exec_close_panel`）。
+    rebalance_time: str = ""
     # 腿数**只对冲模式用**。选品种模式下池内品种全进时序腿，这两个值不参与计算
     # （界面上也不显示）—— 见模块说明里那一段
     top_pct: float = 10.0               # 多头：选最强的百分之几
@@ -179,6 +182,13 @@ class CrossConfig:
     # 空 = 不知道，按「时间戳就是决策时刻」处理（分钟级本来就该这样）
     period: str = ""
 
+    # 查看回测的精确起止日（空 = 不设）。行情进来时前面留了 WARMUP_BARS 根
+    # 给指标预热，但这些预热根**不能**进净值、权重和交易记录 —— 否则用户设
+    # 2025-12-01，交易记录却从 2024-11-20（= 起点前 250 根）开始。判据统一在
+    # 这里，和 replay.range_of() 的日期口径一致（含结束当日）。
+    bt_start: str = ""
+    bt_end: str = ""
+
     # 截面因子。三种模式和时序那边一样：single / multi / ml
     factor_mode: str = "multi"
     factor_keys: list = field(default_factory=list)
@@ -188,6 +198,11 @@ class CrossConfig:
     #              volret = 收益 ÷ 波动 − 截面均值
     #              rank / volret_rank = 再转成截面分位
     label_mode: str = "volret"
+    # 截面 ML 产物的策略 id。查回测时样本短到跑不了滚动训练，就用这份 id
+    # 找到**已经训练好的 pkl** 直接打分（cross_ml.predict_panel）。空 = 不用产物。
+    # 只有 replay.cross_config 会填它（从 StrategyConfig.sid），研究页没存过策略
+    # 时为空 —— 那时短样本仍照原样报「样本太短」，不会静默拿别的策略的模型。
+    ml_artifact_sid: str = ""
 
     # 选品种之后怎么交易（只对 select 生效）
     timing_family: str = "rule"         # rule / factor
@@ -911,6 +926,159 @@ def trades_from_weights(weights: pd.DataFrame,
     return out
 
 
+def _score_from_artifact(cfg: CrossConfig, frames: dict[str, pd.DataFrame],
+                         exc: Exception, progress=None, cancel=None):
+    """截面 ML 短样本回测：用已训练的 pkl 给整段历史打分。
+
+    只在 `score_panel` 明确报「样本太短」时启用 —— 别的错误（因子算不出来、
+    没选因子、跨周期不支持）照原样抛回去，不能拿产物把真问题糊过去。
+    再者要有 sid、产物在、配置/品种池和产物对得上（cross_ml.check_artifact
+    那套指纹），否则仍报原错：绝不拿 A 配置的模型去跑 B 策略的回测。
+
+    返回 None 表示「不该用产物」，调用方继续报原错；返回面板表示走产物路径。
+    """
+    if str(getattr(cfg, "factor_mode", "") or "") != "ml":
+        return None
+    msg = str(exc)
+    if "样本太短" not in msg and "一折都没训出来" not in msg:
+        return None
+    sid = str(getattr(cfg, "ml_artifact_sid", "") or "")
+    if not sid:
+        return None
+    try:
+        from ttrade import cross_ml as XML
+
+        shell = _sid_cfg(cfg, sid, list(frames))
+        why = XML.check_artifact(shell)
+        if why:
+            return None
+        pred = XML.load_for_live(shell)[0]
+        if pred is None:
+            return None
+        return pred.predict_panel(frames, progress=progress, cancel=cancel)
+    except fstrat.Cancelled:
+        raise
+    except Exception:  # noqa: BLE001 - 产物路径失败就退回原错，不让回测整个挂掉
+        return None
+
+
+def _sid_cfg(cfg: CrossConfig, sid: str, symbols: list[str]):
+    """造一个「只多了 sid」的最小壳给 cross_ml.check_artifact 用。
+
+    cross_ml 的指纹要比 factor_keys / label_mode / symbols / factor_cfg，前几项
+    都在 `cfg` 上、symbols 从这份行情的键取（它就是产物训练时的品种池）；产物
+    路径按 sid 找文件，所以补一个 sid 属性就够，不必把 CrossConfig 硬塞进
+    StrategyConfig 的字段模具里。
+    """
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        sid=sid, factor_mode="ml",
+        factor_keys=list(cfg.factor_keys or []),
+        label_mode=getattr(cfg, "label_mode", "volret"),
+        symbols=list(symbols),
+        factor_cfg=dict(cfg.factor_cfg or {}),
+    )
+
+
+def _day_of(v) -> pd.Timestamp | None:
+    """和 replay._as_day 同一口径：整日、空/坏值返回 None。"""
+    if v is None or v == "":
+        return None
+    try:
+        t = pd.Timestamp(str(v))
+    except (ValueError, TypeError):
+        return None
+    return None if pd.isna(t) else t.normalize()
+
+
+def _bt_bounds(cfg) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
+    """返回 `(start, end_exclusive)`；结束日含当日，所以右界是次日零点。"""
+    start = _day_of(getattr(cfg, "bt_start", ""))
+    end = _day_of(getattr(cfg, "bt_end", ""))
+    return start, (end + pd.Timedelta(days=1)) if end is not None else None
+
+
+def _clip_to_bt(obj, cfg):
+    """把有 DatetimeIndex 的面板裁到用户选的回测区间。
+
+    预热段留在 `frames` 里给因子/波动率用，但**不进结果** —— 净值、权重、
+    交易记录、截面分数都必须从 `bt_start` 开始；否则短样本走产物路径时，
+    预测从预热第一根就有，交易记录会跑到开始日之前一整年。
+    """
+    if obj is None:
+        return obj
+    idx = getattr(obj, "index", None)
+    if not isinstance(idx, pd.DatetimeIndex) or len(idx) == 0:
+        return obj
+    start, end = _bt_bounds(cfg)
+    if start is None and end is None:
+        return obj
+    mask = pd.Series(True, index=idx)
+    if start is not None:
+        mask &= idx >= start
+    if end is not None:
+        mask &= idx < end
+    return obj.loc[mask.to_numpy()]
+
+
+def _exec_close_panel(frames: dict[str, pd.DataFrame], cfg: CrossConfig,
+                      idx: pd.DatetimeIndex) -> pd.DataFrame | None:
+    """日线截面：用**调仓时刻那根 5m** 的价格代替日线收盘作为成交价。
+
+    2026-11-30 用户要求：实盘固定时刻调仓（21:05 / 09:05 / 09:35），
+    回测不能还按 15:00 日线收盘成交。只配了 `rebalance_time` 才启用；
+    没配、不是日线、或某个品种没有 5m 库时保持原口径，不静默造价。
+    """
+    raw = str(getattr(cfg, "rebalance_time", "") or "").strip()
+    if not raw or not isinstance(idx, pd.DatetimeIndex) or len(idx) == 0:
+        return None
+    try:
+        hh, mm = (int(x) for x in raw.replace("：", ":").split(":")[:2])
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return None
+    except (TypeError, ValueError):
+        return None
+    from ttrade import barclock, tqdata
+
+    try:
+        if int(barclock.rt_sec(str(getattr(cfg, "period", "") or ""))) < 86400:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    want = (hh, mm)
+    out: dict[str, pd.Series] = {}
+    for key, df in frames.items():
+        sym, _, exn = str(key).rpartition("_")
+        if not sym:
+            sym, exn = str(key), ""
+        try:
+            m5 = tqdata.load_main(sym, exn.upper(), "5m", adjust="qfq")
+        except Exception:  # noqa: BLE001 - 没 5m 库就沿用日线价
+            continue
+        if m5 is None or m5.empty or "close" not in m5.columns:
+            continue
+        times = m5.index.time
+        hit = np.array([(t.hour, t.minute) == want for t in times], dtype=bool)
+        if not hit.any():
+            continue
+        sub = m5.loc[hit]
+        td = tqdata.trading_days(sub.index)
+        px = pd.to_numeric(sub["close"], errors="coerce").groupby(td.to_numpy()).last()
+        ser = px.reindex(idx)
+        if ser.notna().any():
+            out[key] = ser
+    if not out:
+        return None
+    panel = pd.DataFrame(out).reindex(idx)
+    # 缺的那一两根沿用同列日线收盘：宁可局部旧口径，也不能凭空造价
+    daily_close = close_panel(frames)
+    for key in panel.columns:
+        if key in daily_close.columns:
+            panel[key] = panel[key].fillna(daily_close[key])
+    return panel
+
+
 def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
         profile: str | None = None, label: str = "",
         progress=None, cancel=None,
@@ -944,6 +1112,10 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
     # 第二步同理，**和第一步互不影响**。两条腿以前共用一个 `src`，于是「用日线
     # 筛池」会顺手把「谁强谁弱」也换成日线 —— 那是另一条策略
     src2 = step2_frames if (cfg.step2_period and step2_frames) else frames
+    # 截面 ML 回测分数：默认照常 walk-forward；短样本（比如查看回测只选了
+    # 最近两周）攒不齐训练折时，若这条策略有匹配产物，直接用 pkl 给整段历史
+    # 打分 —— 模型早在大样本上训好了，不该因为"看一段"就重训（用户 2026-11-30）。
+    # 只在真正失败时才回退，正常样本逐位走原路径，不会静默换口径。
     try:
         score_src = score_panel(src2, list(cfg.factor_keys or []),
                                 cfg.factor_reverse, mode=cfg.factor_mode or "multi",
@@ -954,7 +1126,10 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
     except fstrat.Cancelled:
         raise                     # 用户点的「取消」，不是回测失败
     except Exception as exc:  # noqa: BLE001
-        return CrossResult(pd.Series(dtype=float), pd.DataFrame(), error=str(exc))
+        score_src = _score_from_artifact(
+            cfg, src2, exc, progress=progress, cancel=cancel)
+        if score_src is None:
+            return CrossResult(pd.Series(dtype=float), pd.DataFrame(), error=str(exc))
     if score_src.empty:
         return CrossResult(pd.Series(dtype=float), pd.DataFrame(),
                            error="截面分数全空：选中的因子在这批品种上没有数据")
@@ -995,6 +1170,12 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
     if score.empty:
         return CrossResult(pd.Series(dtype=float), pd.DataFrame(),
                            error="第一步的分数搬不到策略的时钟上（两边日期不重叠？）")
+    # 预热根只用来把因子算热，不能进结果。短样本走 pkl 路径时分数从预热第一根
+    # 就有值；不裁掉的话用户设 2025-12-01、交易记录却从 2024-11-20 开始。
+    score = _clip_to_bt(score, cfg)
+    if score.empty:
+        return CrossResult(pd.Series(dtype=float), pd.DataFrame(),
+                           error="截面策略在所选回测区间里没有分数（开始日太晚？）")
 
     # 截面回测现在整条路都在后台线程里跑（`gui.app.CrossWorker`）。用户拖一下
     # 滑杆就会重排一次，旧的那次得能自己退出，否则几次下来几个线程抢 CPU。
@@ -1004,8 +1185,19 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
         if cancel is not None and cancel():
             raise fstrat.Cancelled
 
-    close = close.reindex(score.index).ffill()
-    rets = close.pct_change().fillna(0.0)
+    # 收益要用**裁剪前**的收盘算第一根：开始日那根的收益是「前一根 → 开始日」，
+    # 前一根就在预热段里。先裁再 pct_change 会把这根白白丢成 0，曲线差一点。
+    close_all = close
+    # 日线截面配了固定调仓时刻：收益和成交都按那根 5m 的价算，
+    # 否则日线收盘（15:00）和实盘 21:05/09:05 成交对不上
+    exec_close = _exec_close_panel(frames, cfg, close.index)
+    if exec_close is not None:
+        close_all = close.copy()
+        for _c in exec_close.columns:
+            if _c in close_all.columns:
+                close_all[_c] = exec_close[_c].reindex(close_all.index)
+    rets = close_all.pct_change().reindex(score.index).fillna(0.0)
+    close = close_all.reindex(score.index).ffill()
     cvec = cost_vector(frames, bt, profile).reindex(score.columns).fillna(0.0)
 
     # 风险平价要各品种的波动率；等权 / 按分数用不上，不算它（滚动标准差在 5 分钟
@@ -1104,7 +1296,7 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
         # 第二步自己的时钟（因子分析页要用它算横截面 IC）。以前这里只有第一步
         # 的周期可选，所以叫 `score_step1`；现在第二步独立了，它就是「排名那份
         # 分数在它自己时钟上的样子」
-        score_step1=(score_src if src2 is not frames else None),
+        score_step1=_clip_to_bt(score_src if src2 is not frames else None, cfg),
     )
 
 

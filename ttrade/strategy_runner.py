@@ -154,6 +154,18 @@ SIG_BUDGET_SEC = 0.5
 #: 条数硬上限，防时间预算在「每条都秒回」时一轮扫完上百条、快照又整表重画。
 #: 只在上限先到时才截断；正常情况下由 `SIG_BUDGET_SEC` 说了算。
 SIG_BUDGET_MAX = 32
+#: 截面算权重不受 `SIG_BUDGET_SEC` 管（它跑在逐槽位循环之前），现场十几条
+#: 截面一次 tick 全算，单条最长 9.68 秒 ⇒ 一轮卡住几分钟，LC/T/PK 的 10:40
+#: bar 到 10:48 才发出去（2026-11-30）。这里给它单独一道时间预算 + 轮转：
+#: 新 bar 的先算，同样新的按上次处理时间轮，算过预算就留给下一 tick。
+CROSS_BUDGET_SEC = 0.5
+#: 一轮最多几条补库尝试。`topup.save()` 每次都开 DuckDB 连接，几十个失败的
+#: 槽位每 2 秒重试一次会把 worker 线程钉在 IO 上（同样的调度饿死）。
+TOPUP_PER_TICK = 6
+#: 日线截面腿的订阅/维护轮询间隔。日线只在调仓日换一次 bar，中间几十次 tick
+#: 重订行情、刷衍生数据纯属浪费（2026-11-30 用户明确要求）。30 秒足够让
+#: 新 bar 被发现，又不会把 worker 线程耗在 IO 上
+DAILY_CROSS_POLL_SEC = 30.0
 #: 单条重算超过这个秒数就在 live.log 打一行 `SIG`。阈值别设太低 —— 114 条
 #: 策略每轮都打就成刷屏了，只记录真正拖慢首屏的那几条。
 SLOW_SIGNAL_SEC = 1.0
@@ -610,6 +622,10 @@ class SlotState:
     sig_ok: bool = False
     underlying: str = ""       # 当前真实主力合约
     last_bar: object = None
+    # 新 bar 到齐但还没轮到重算的等待时间（monotonic）。调度按它排序，
+    # 防止列表尾部那几条策略被前面一堆 2~6 秒的慢策略饿到几分钟（2026-11-30）
+    due_since: float = 0.0
+    last_proc: float = 0.0
     # 这一轮算信号用的是哪份行情：「本地 N 根 + 实时 M 根」/「退回实时原始价」/
     # 「K 线缺 N 个交易日」。目标仓一变就带着它落进 live.log —— 用户问
     # 「实盘开了仓、回测却是空仓，是不是信号在闪」时，光有 target 一条数字
@@ -920,6 +936,21 @@ class MlSignals:
                                   "fast": predictor is not None}
 
 
+def _subscribe_slot(runner, st: "SlotState") -> None:
+    """订阅一个槽位。日线截面腿带节流；桩对象没有新接口时退回老签名。"""
+    poll = 0.0
+    fn = getattr(runner, "_cross_poll", None)
+    if callable(fn):
+        try:
+            poll = float(fn(st))
+        except Exception:  # noqa: BLE001
+            poll = 0.0
+    if poll > 0.0:
+        runner._subscribe(st, poll)
+    else:
+        runner._subscribe(st)
+
+
 class PortfolioRunner:
     """行情 + 一组策略（+ 一个**可选**的账户）。
 
@@ -1026,6 +1057,13 @@ class PortfolioRunner:
         self._topped: set[tuple[str, str, str]] = set()
         # (品种, 交易所, 源周期) -> 上次尝试的时刻。见 `TOP_RETRY`
         self._top_try: dict[tuple[str, str, str], float] = {}
+        # 每轮 tick 允许多少次补库 IO，见 `TOPUP_PER_TICK`
+        self._topup_left = TOPUP_PER_TICK
+        # (品种_交易所@周期) -> 上次真去订阅/维护的时刻。日线截面腿按
+        # `DAILY_CROSS_POLL_SEC` 节流，中间 tick 只读活引用，不重复 IO
+        self._sub_at: dict[str, float] = {}
+        # 截面策略上次真正跑过 `_cross_step` 的时刻，用于轮转（见 `_cross_refresh`）
+        self._cross_last: dict[str, float] = {}
         # 上次失败的原因。同样的原因只打一条日志，不然每 2 秒刷一行
         self._top_err: dict[tuple[str, str, str], str] = {}
         # 算信号用的前复权基准，(品种_交易所@周期) -> qfq 历史。实盘必须和回测
@@ -1768,6 +1806,7 @@ class PortfolioRunner:
             # 记的，不清掉会让新源的头几根永远走不到补库分支
             self._top_try.clear()
             self._topped.clear()
+            self._sub_at.clear()      # 旧源的活引用已废，必须立刻重订
             self._log(f"行情源已切换：{self._feed_label()}")
         # 账户：只对柜台（`BrokerApi`）推。天勤那条 `TqApi` 自己有后台线程在
         # 收数据，`get_position()` 就是活引用，不需要（也不能）在这里再
@@ -1793,10 +1832,39 @@ class PortfolioRunner:
             self.last_error = f"{type(exc).__name__}: {exc}"
             raise
 
+    def _due_order(self) -> list:
+        """按「新 bar 等了多久」排槽位，等得越久越先算（2026-11-30）。
+
+        现场 10:40 的 bar，LC 到 10:48 才发单：槽位按加入顺序处理，前面一堆
+        2~6 秒的慢策略把每轮 0.5 秒预算吃光，预算又切不断单条，尾部永远饿着。
+        这里只排队、不改状态（除了刷新 `due_since`），自检可以直接验。
+        """
+        now = time.monotonic()
+        order: list = []
+        for st in self._slots.values():
+            if st.running:
+                kl = self._klines.get(self._skey(st.cfg))
+                if kl is not None and len(kl):
+                    last = int(kl["datetime"].iloc[-1])
+                    if last == st.last_bar:
+                        st.due_since = 0.0
+                    elif not st.due_since:
+                        st.due_since = now
+                else:
+                    st.due_since = 0.0
+            else:
+                st.due_since = 0.0
+            order.append(st)
+        order.sort(key=lambda s: (-(s.due_since or 0.0), s.last_proc))
+        return order
+
     def tick(self) -> None:
         """每轮 wait_update 之后调一次：刷信号、调仓、追单。"""
         if self.feed is None:
             return
+        # 每轮重置补库额度：几十个槽位同时重试 DuckDB 会拖住整个 worker，
+        # 而补库本身只是「锦上添花」，不该抢下单的时间（2026-11-30）
+        self._topup_left = TOPUP_PER_TICK
         # 截面先算：一篮子同时出权重、把目标手数分给各腿，然后下面的逐槽位循环
         # 只做它本来就擅长的那件事（下单 / 追单 / 记账）。顺序不能反 —— 腿先跑
         # 的话这一轮用的还是上一根 bar 的目标，永远慢一拍
@@ -1811,7 +1879,14 @@ class PortfolioRunner:
             self._reanchor()
         spent = 0.0                     # 本轮真正重算花掉的时间（秒）
         done = 0                        # 本轮真正重算的条数（条数硬上限用）
-        for st in list(self._slots.values()):
+        # 🔴 按「新 bar 已经等了多久」排队，而不是按槽位加入顺序（2026-11-30）：
+        # 现场 10:40 的 bar，LC 到 10:48:09 才发单 —— 不是行情慢，是它排在
+        # 一堆 2~6 秒的慢策略后面，一条条重算把这一轮吃掉几分钟。预算 0.5 秒
+        # 只在条与条之间生效，切不断单条，所以尾部永远被饿死。等得越久越先算，
+        # 同样久的按上次处理时间轮转，至少让滞留时间均摊到所有策略。
+        _due = getattr(self, "_due_order", None)
+        order = _due() if callable(_due) else list(self._slots.values())
+        for st in order:
             if not st.running:
                 # 停机**不等于**不补数据。补库只依赖那条订阅，和策略在不在跑无关；
                 # 而库里停在几天前，回测、详情页、下次启动读到的全是旧数据。
@@ -1829,7 +1904,7 @@ class PortfolioRunner:
                 # 但**订阅照投**（非阻塞、几乎不花时间）：不投的话排在后面的
                 # 品种要等好几轮才开始回填
                 try:
-                    self._subscribe(st)
+                    _subscribe_slot(self, st)
                 except Exception:  # noqa: BLE001
                     pass
                 continue
@@ -1839,6 +1914,9 @@ class PortfolioRunner:
                 # 策略可能是在午休、收盘之后启动的，那一刻也得把 K 线订上，
                 # 否则开盘时手上没有底料
                 t0 = time.monotonic()
+                # 轮转用的「上次真正轮到它」时间。放在调用前写：慢策略自己
+                # 卡住时，其余等着的策略下一次会排在它前面
+                st.last_proc = t0
                 self._refresh_signal(st)
                 # 🔴 信号一算完就按回测末态播种，不必等账户连上 / 开盘 /
                 # 走到 `_rebalance`。没接账户时界面和两个盈亏列也要立刻显示
@@ -1854,6 +1932,8 @@ class PortfolioRunner:
                     # 名额耗光，真正要算的那条反而排到下一轮）
                     done += 1
                     spent += cost
+                    # 这根 bar 已经算完了，等待计时归零；下一根来了会重新起算
+                    st.due_since = 0.0
                 diag = getattr(self, "_diagw", None)
                 if diag is not None and cost >= SLOW_SIGNAL_SEC:
                     diag("SIG", f"{st.title()} 信号重算 {cost:.2f} 秒"
@@ -1975,8 +2055,15 @@ class PortfolioRunner:
                                    f"走快路径（只预测）")
         return pred
 
-    def _subscribe(self, st: SlotState) -> None:
+    def _subscribe(self, st: SlotState, poll: float = 0.0) -> None:
         key = self._skey(st.cfg)
+        # 日线截面腿：同一 trading day 里 K 线引用是活对象，行情线程会自己
+        # 更新它，没必要每轮 tick 重订 + 刷衍生数据。没有缓存过时强制首订。
+        if poll > 0.0 and self._klines.get(key) is not None:
+            now = time.monotonic()
+            if now - self._sub_at.get(key, 0.0) < poll:
+                return
+            self._sub_at[key] = now
         tq = trade_symbol(st.cfg.symbol, st.cfg.exchange)
         # 订**源周期**再本地合并（15m/30m 走 5m，2h/4h 走 1h），和本地历史的
         # 合并口径一致；直接订原生 15m 时间边界对不上，拼起来就是碎的
@@ -2095,6 +2182,10 @@ class PortfolioRunner:
         slot = (st.cfg.symbol, st.cfg.exchange, src)
         if slot in self._topped:
             return
+        # 每轮总额度：几十条策略共享同一个品种时，失败重试不能把 worker 卡在
+        # DuckDB 上。下一 tick 自然再试，补库慢几秒没关系，发单慢几分钟不行
+        if getattr(self, "_topup_left", TOPUP_PER_TICK) <= 0:
+            return
         now = time.time()
 
         # 🔴 补历史只认天勤（2026-11-30 用户）：行情源选了 CTP / 融航时，
@@ -2110,6 +2201,8 @@ class PortfolioRunner:
             if now - self._top_try.get(slot, 0.0) < 600.0:
                 return
             self._top_try[slot] = now
+            if hasattr(self, "_topup_left"):
+                self._topup_left -= 1
             live_data.SupplementThread.get().submit(
                 st.cfg.symbol, st.cfg.exchange,
                 {"price_tq": True, "price_period": src}, log=self._log)
@@ -2120,6 +2213,8 @@ class PortfolioRunner:
         if now - self._top_try.get(slot, 0.0) < TOP_RETRY:
             return
         self._top_try[slot] = now
+        if hasattr(self, "_topup_left"):
+            self._topup_left -= 1
         serial = self._klines.get(self._skey(st.cfg))
         if serial is None or not len(serial):
             return
@@ -2175,6 +2270,17 @@ class PortfolioRunner:
     # 拆腿只为了复用那套状态机，**不是**让每个品种各算各的信号 —— 那会把横
     # 截面排序整个丢掉，是「看着在跑、实际另一条策略」的典型。
 
+    def _cross_poll(self, st: SlotState) -> float:
+        """日线截面腿的订阅轮询秒数；非日线截面 / 普通策略返回 0（不节流）。"""
+        x = self._cross.get(self._child_of.get(st.cfg.sid, ""))
+        if x is None:
+            return 0.0
+        try:
+            sec = float(barclock.rt_sec(str(getattr(x.cfg, "period", "") or "")))
+        except Exception:  # noqa: BLE001 - 周期不认识就别节流，按老行为走
+            return 0.0
+        return DAILY_CROSS_POLL_SEC if sec >= 86400 else 0.0
+
     def _cross_leg_state(self, st: SlotState, df: pd.DataFrame) -> None:
         """截面腿的显示 / 理论口径。目标手数已经由父写好，这里不碰它。
 
@@ -2203,12 +2309,43 @@ class PortfolioRunner:
         self._sync_theo_entry(st, px)
 
     def _cross_refresh(self) -> None:
-        """每轮 tick 开头调一次：给每条在跑的截面策略算权重、下目标。"""
+        """每轮 tick 开头调一次：给每条在跑的截面策略算权重、下目标。
+
+        🔴 必须预算 + 轮转（2026-11-30）：这一句在逐槽位循环**之前**，原先
+        一轮把十几条截面全算完，单条最长 9.68 秒 ⇒ 一次 tick 就能卡住几分钟，
+        LC / T / PK 的 10:40 bar 到 10:48 才发出去。现在：有新 bar 的先算，
+        同样新的按上次处理时间轮转；预算用完留给下一 tick。
+        跳过的篮子下一轮还在，目标不变 ⇒ 腿那一层不会误下单。
+        """
+        now = time.monotonic()
+        jobs: list = []
         for pid, x in list(self._cross.items()):
             kids = self._groups.get(pid) or []
             sts = [self._slots[s] for s in kids if s in self._slots]
             if not sts or not any(s.running for s in sts):
                 continue
+            # 「有新 bar」= 至少一条腿的缓存 bar_id 落后于实时序列。
+            # 日线篮子一整天都不换 bar ⇒ 这里直接不排队，连 `_cross_frames`
+            # 和订阅都不碰（用户 2026-11-30：日线截面只在调仓日算）。
+            pending = 0
+            missing = 0
+            for s in sts:
+                kl = self._klines.get(self._skey(s.cfg))
+                if kl is None or not len(kl):
+                    missing += 1
+                    continue
+                got = x.frames.get(s.cfg.key())
+                if got is None or int(kl["datetime"].iloc[-1]) != int(got[0]):
+                    pending += 1
+            if not (pending or missing or x.sig is None):
+                continue
+            jobs.append((pending > 0,
+                         -(now - self._cross_last.get(pid, 0.0)),
+                         pid, x, sts))
+        jobs.sort(key=lambda j: (j[0], j[1]))
+        spent = 0.0
+        for _pending, _age, pid, x, sts in jobs:
+            t0 = time.monotonic()
             try:
                 self._cross_step(pid, x, sts)
             except Exception as exc:                  # noqa: BLE001
@@ -2217,6 +2354,11 @@ class PortfolioRunner:
                     if s.running and not s.error:
                         s.error = why
                 self._diagw("XSEC", f"{x.cfg.title()}：{why}")
+            finally:
+                self._cross_last[pid] = time.monotonic()
+                spent += time.monotonic() - t0
+            if spent >= CROSS_BUDGET_SEC:
+                break
 
     def _cross_frames(self, x, sts: list) -> tuple[dict, str]:
         """整篮子的行情，**按 (腿, bar_id) 缓存**。
@@ -2227,7 +2369,7 @@ class PortfolioRunner:
         """
         out: dict = {}
         for st in sts:
-            self._subscribe(st)
+            _subscribe_slot(self, st)
             key = self._skey(st.cfg)
             kl = self._klines.get(key)
             if kl is None or not len(kl):
@@ -2322,6 +2464,46 @@ class PortfolioRunner:
 
     def _cross_step(self, pid: str, x, sts: list) -> None:
         """一条截面策略的一次推进：齐帧 → 判调仓 → 权重折手数 → 写各腿 target。"""
+        # 🔴 日线篮子只在**固定调仓时刻**预测（2026-11-30 用户）：全夜盘 21:05，
+        # 含无夜盘商品 09:05，含金融期货 09:35。其余 tick 连行情都不去整理，
+        # 一整天无数次空转正是 10:40 bar 拖到 10:48 发单的一部分原因。
+        daily = False
+        sched_td = ""
+        try:
+            daily = float(barclock.rt_sec(
+                str(getattr(x.cfg, "period", "") or ""))) >= 86400
+        except Exception:  # noqa: BLE001
+            pass
+        if daily:
+            if not getattr(x, "sched_hm", (0, 0)) or x.sched_hm == (0, 0):
+                x.sched_hm = cross_live.scheduled_clock(x.cfg)
+            now = pd.Timestamp.now()
+            try:
+                td = str(pd.Timestamp(
+                    tqdata.trading_days(pd.DatetimeIndex([now]))[0]).date())
+            except Exception:  # noqa: BLE001
+                td = now.strftime("%Y-%m-%d")
+            hm = tuple(x.sched_hm)
+            want = hm[0] * 60 + hm[1]
+            at = now.hour * 60 + now.minute
+            allowed = False
+            sched_td = ""
+            if x.sig is None:
+                allowed = True          # 冷启动：先按回测末态播种理论仓
+            elif x.sched_day != td:
+                if at >= want:
+                    allowed = True
+                    sched_td = td
+                elif (hm == (21, 5) and at >= 9 * 60 + 5
+                      and x.last_calc_at is not None
+                      and (now - pd.Timestamp(x.last_calc_at)).total_seconds()
+                      > 16 * 3600):
+                    # 21:05 属于上一日历日的夜盘。节前那晚没夜盘就顺延到
+                    # 今天 09:05；昨晚刚算过则不重复
+                    allowed = True
+                    sched_td = td
+            if not allowed:
+                return
         # 截面 ML：离线产物只挂一次。没产物 / 配置对不上时**不许动仓** ——
         # `ml_ready=False` 会让 tick 里的调仓整段跳过，界面显示真实原因；
         # 「先拿空信号把仓平了再说」在实盘上就是白交手续费。
@@ -2403,6 +2585,9 @@ class PortfolioRunner:
                                    f"{prev:+d} → {new:+d} 手（w={float(w.get(key, 0)):+.3f}）")
         self._diagw("XSEC", f"{x.cfg.title()}：{note}；"
                             f"{changed} 条腿目标变化；算权重 {x.cost:.2f} 秒")
+        # 真算出来了才记「今天按点算过」：行情没齐 / 算失败时下一 tick 还能重试
+        if sched_td:
+            x.sched_day = sched_td
         # 🔴 到这里才算「这一篮子的目标仓真的算出来了」⇒ 放行 `_seed_theo`
         # （2026-11-30）。_cross_leg_state 不再提前放行：它跑的时候 target 还
         # 可能是初始 0，基线落成 0 之后父级第一次算出 +39 会被当成新开仓，
@@ -2410,9 +2595,10 @@ class PortfolioRunner:
         # 拿这个 target 播种 `based_target`，delta=0，一手不发。
         for s in sts:
             s.sig_ok = True
+        x.last_calc_at = pd.Timestamp.now()
 
     def _refresh_signal(self, st: SlotState) -> None:
-        self._subscribe(st)
+        _subscribe_slot(self, st)
         pid = self._child_of.get(st.cfg.sid, "")
         if pid in self._cross:
             # 截面腿**不算自己的信号**：它的 target 是父级按一篮子权重算好后直接
@@ -2868,9 +3054,13 @@ class PortfolioRunner:
         """
         self._refresh_db_stamp()
         live = bars_from_serial(kl, st.cfg.period)
+        # 柜台源灌进来的历史段自带前复权标记，resample 可能丢 attrs，补回去
+        adjusted = bool(getattr(live, "attrs", {}).get("live_is_adjusted", False))
         n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[1]
         if n > 1:
             live = tqdata.resample(live, n)
+        if adjusted:
+            live.attrs["live_is_adjusted"] = True
         if live.empty:
             return live
         key = self._skey(st.cfg)

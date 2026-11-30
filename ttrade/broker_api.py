@@ -684,6 +684,9 @@ class BrokerApi:
             "close_oi": _col("close_oi"),
         })
         out = out.dropna(subset=["close"]).reset_index(drop=True)
+        # 告诉合并层「这份序列的历史段已经是前复权」：重叠 bar 不许再乘一次
+        # 本地因子，否则 CTP 源下整个历史段被二次复权，理论仓和天勤源分叉
+        out.attrs["live_is_adjusted"] = True
         self._check_stale(code, ex, period, local)
         return out
 
@@ -717,7 +720,11 @@ class BrokerApi:
         last_exc: Exception | None = None
         for name in names:
             try:
-                return tqdata.load_main(name, str(ex).upper(), period, adjust="none")
+                # 🔴 柜台序列里的历史段必须和 `_signal_frame()` 读的本地
+                # qfq 基准同口径（2026-11-30）：原先这里用 `none`，CTP 源下
+                # 同一策略的历史价和天勤源差一个复权因子 ⇒ 理论仓跟着行情源
+                # 变。qfq 最后一根 = 真实盘面价，实时段照常 1.0 接上。
+                return tqdata.load_main(name, str(ex).upper(), period, adjust="qfq")
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
         raise last_exc or FileNotFoundError(f"没有 {code}_{ex}")

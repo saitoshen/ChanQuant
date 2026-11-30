@@ -220,18 +220,15 @@ def auto_ok(spec) -> bool:
 
 
 def account_label(spec) -> str:
-    """账户在**这一页**下拉/清单里的名字。
+    """账户在「默认账户」下拉框里的名字 —— **只要纯账号名**。
 
-    `spec.label()` 只写到柜台类型（「091438 · CTP 柜台（SimNow / 期货公司）」），
-    不说明这一页拿它怎么办。柜台账户在这里是能跑的，但历史行情不是柜台给的，
-    用户得知道这一层 —— 所以名字后面挂一句来源说明，而不是挂「不支持」。
+    2026-11-30 用户：「账户名字缩短，一大行说明（实时行情走柜台、历史行情
+    读天勤之类）都不需要，就简单账号名字」。以前这里把 `BROKER_HINT` 拼在
+    名字后面，下拉框被撑成一大行。现在只返回 `spec.name`（如 `simnow091438`），
+    说明文字挪到下拉框的 tooltip —— 想看的人 hover 得到，不占布局。
     """
-    base = spec.label() if hasattr(spec, "label") else str(spec)
-    if not auto_ok(spec):
-        return f"{base} —— 柜台只做期货，跑不了股票策略"
-    if getattr(spec, "backend", "tq") != "tq":
-        return f"{base} —— {BROKER_HINT}"
-    return base
+    return getattr(spec, "name", None) or (
+        spec.label() if hasattr(spec, "label") else str(spec))
 
 
 def _pos_text(actual, r: dict) -> str:
@@ -2422,16 +2419,10 @@ class PortfolioPage(QWidget):
         self.btn_stop.clicked.connect(self._stop_all)
         lay.addWidget(self.btn_stop)
 
-        # 账户的接 / 脱：**策略不停**。实盘账户日终要登出、次日登录，策略本身
-        # 是 7×24 的 —— 这两件事绑在一起就没法跑通（2026-11-20 重构）
-        self.btn_acct = QPushButton("登录账户")
-        self.btn_acct.setObjectName("Ghost")
-        self.btn_acct.setToolTip(
-            "把账户接进正在跑的策略（或全部登出）。\n"
-            "登出后策略继续算信号、显示理论仓位，只是不发单。")
-        self.btn_acct.clicked.connect(self._toggle_accounts)
-        self.btn_acct.setEnabled(False)
-        lay.addWidget(self.btn_acct)
+        # 账户登录 / 行情源控件不放在这一页（2026-11-30 用户要求）：会话是
+        # 平台级共享的，「账户透视和交易」页已经有完整的登录 + 行情源 + 连接/
+        # 断开，这里再放一份是冗余，还容易让人以为是两个独立会话。这里只留
+        # 运行状态灯（在跑几条 / 接了几个账户）。
 
         self.lbl_dot = QLabel("●")
         self.lbl_dot.setStyleSheet(f"color: {C_IDLE}; font-size: 15px;")
@@ -2453,12 +2444,9 @@ class PortfolioPage(QWidget):
         lay.addWidget(self.btn_limit)
 
         lay.addStretch(1)
-        # 行情源：和账户下拉框**互不影响**的一条全局连接。策略不用等账户登录
-        # 就能跑（见 `RunnerWorker`），行情从这条来
-        from .feed_bar import FeedBar
-
-        self.feed_bar = FeedBar(self)
-        lay.addWidget(self.feed_bar)
+        # 行情源已移到「账户透视和交易」页（2026-11-30 用户要求，平台级共享
+        # 一条会话，两页各放一份是冗余）。本页由 RunnerWorker 直接用全局
+        # MarketFeed，不需要在这里再摆一个切换框。
         self.lbl_msg = QLabel("")
         self.lbl_msg.setObjectName("Hint")
         lay.addWidget(self.lbl_msg)
@@ -3215,9 +3203,17 @@ class PortfolioPage(QWidget):
         self.cb_acct.blockSignals(True)
         self.cb_acct.clear()
         for s in self._accounts:
-            # 柜台账户（CTP / 融航）在名字后面标一句「历史行情读本地天勤数据」——
-            # 这一页能跑柜台，但历史行情不是柜台给的（见模块头注释）
+            # 名字只显示纯账号名（2026-11-30 用户），说明挪到 tooltip：
+            # 柜台账户历史行情读本地天勤 —— 这一页能跑柜台，但历史不是柜台给的
+            i = self.cb_acct.count()
             self.cb_acct.addItem(account_label(s), s.name)
+            if not auto_ok(s):
+                tip = "柜台只做期货，跑不了股票策略"
+            elif getattr(s, "backend", "tq") != "tq":
+                tip = BROKER_HINT
+            else:
+                tip = "天勤账户：历史与实时行情都走天勤"
+            self.cb_acct.setItemData(i, tip, Qt.ToolTipRole)
         if cur:
             idx = self.cb_acct.findData(cur)
             if idx >= 0:
@@ -4910,8 +4906,12 @@ class PortfolioPage(QWidget):
         text, used = limit_rows_text(rows)
         if text:
             self.btn_limit.setText(text)
+            # 蓝底按钮上文字必须白 —— 内联的深色字（C_BAD/C_MUTED）压在全局
+            # QPushButton 蓝底上对比度很差（2026-11-30 用户）。用满时用红底
+            # 白字突出告警，平时维持蓝底白字；告警语义也已在文案「⚠…已满」里。
             self.btn_limit.setStyleSheet(
-                f"color: {C_BAD if used else C_MUTED}; font-size: 11px;")
+                f"background: {C_BAD if used else '#2563eb'}; color: #ffffff; "
+                f"font-size: 11px;")
             detail = "\n".join(
                 f"{r.get('account', '')} · {r.get('exchange') or '未知'}："
                 f"报单 {r.get('orders', 0)}/{r.get('order_limit', 0)}，"
@@ -5245,7 +5245,6 @@ class PortfolioPage(QWidget):
         self.btn_start_ws.setEnabled(True)
         self.btn_stop_ws.setEnabled(False)
         self.btn_stop.setEnabled(False)
-        self.btn_acct.setEnabled(False)
         self.lbl_dot.setStyleSheet(f"color: {C_IDLE}; font-size: 15px;")
         self.lbl_conn.setText("已停止")
         self.lbl_conn.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
@@ -5381,15 +5380,12 @@ class PortfolioPage(QWidget):
             self.btn_start_ws.setEnabled(True)
             self.btn_stop_ws.setEnabled(False)
             self.btn_stop.setEnabled(False)
-            self.btn_acct.setEnabled(False)
             return
         # 账户在线与否和策略在不在跑是两件事：策略跑了但账户全登出，是**正常**
         # 状态（收盘后、日终登出），状态灯不能因此变红
         online = [k for k in keys
                   if k != NO_ACCOUNT_KEY
                   and (self._snaps.get(k) or {}).get("pos_ready")]
-        self.btn_acct.setEnabled(True)
-        self.btn_acct.setText("登出账户" if online else "登录账户")
         n = sum(1 for _a, cs in self._live_plan()[0].items() if _a in keys
                 for c in cs)
         self.lbl_dot.setStyleSheet(f"color: {C_OK}; font-size: 15px;")

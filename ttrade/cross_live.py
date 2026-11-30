@@ -46,6 +46,51 @@ from ttrade import factor_strategy as fstrat
 from ttrade import replay
 
 
+def scheduled_clock(cfg) -> tuple[int, int]:
+    """日线截面每天**固定调仓时刻**，由篮子成分决定（2026-11-30 用户规则）：
+
+    * 篮子全是夜盘品种 → 当晚 **21:05**（属于下一交易日）；
+    * 含无夜盘商品、但没有金融期货 → 交易日 **09:05**；
+    * 含金融期货（中金所股指 / 国债）→ 交易日 **09:35**。
+
+    金融期货优先：中金所本来就没有夜盘，09:30 才开盘，不能用 09:05。
+    时段判据一律走 `symbols_info.has_night()` / `is_financial()`，
+    不在截面里另抄一份品种清单。
+    """
+    from ttrade import symbols_info as SI
+
+    # 用户显式指定的时刻优先（"HH:MM"），空的才按篮子成分自动定
+    raw = str(getattr(cfg, "cross_rebalance_time", "") or "").strip()
+    if raw:
+        try:
+            hh, mm = (int(x) for x in raw.replace("：", ":").split(":")[:2])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                return hh, mm
+        except (TypeError, ValueError):
+            pass
+    keys = [k for k in (getattr(cfg, "symbols", None) or []) if k]
+    if not keys:
+        return 9, 5
+    market = replay.market_of(cfg)
+    all_night = True
+    fin = False
+    for key in keys:
+        try:
+            sym, ex = replay.split_key(key, market)
+        except Exception:  # noqa: BLE001 - 裸品种/异常键按「无夜盘」保守处理
+            sym, ex = key, ""
+        ex = SI.norm_exchange(ex)
+        if SI.is_financial(sym, ex):
+            fin = True
+        if not SI.has_night(sym, ex):
+            all_night = False
+    if fin:
+        return 9, 35
+    if all_night:
+        return 21, 5
+    return 9, 5
+
+
 class CrossRefused(Exception):
     """这条配置在实盘里跑不出**一比一**的结果（不是算不出来，是口径复现不了）。
 
@@ -146,6 +191,10 @@ class CrossLive:
     n_calc: int = 0
     cost: float = 0.0            # 上一次计算花了多少秒
     note: str = ""
+    #: 日线篮子的固定调仓时刻（见 `scheduled_clock`）。只有到点才预测/下单。
+    sched_hm: tuple = (0, 0)
+    sched_day: str = ""          # 上一次按点算过的交易日（夜盘那天归下一交易日）
+    last_calc_at: object = None  # 上一次真跑 `_cross_step` 的挂钟时间
     #: 截面 ML 实盘预测器（离线产物，只预测不训练）。由 `PortfolioRunner`
     #: 在启用时挂上；单因子 / 多因子策略这里是 None。
     ml: object | None = None

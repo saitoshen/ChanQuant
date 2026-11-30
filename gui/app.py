@@ -3170,6 +3170,16 @@ class MainWindow(QMainWindow):
         self.cb_cross_reb_unit.addItem("个月", "month")
         rb.addWidget(self.sp_cross_reb, 1)
         rb.addWidget(self.cb_cross_reb_unit)
+        # 日线截面的固定调仓时刻。留空 = 按篮子自动（全夜盘 21:05 /
+        # 含无夜盘商品 09:05 / 含金融期货 09:35），回测按这根 5m 取成交价
+        self.ed_cross_time = QLineEdit()
+        self.ed_cross_time.setPlaceholderText("自动时刻")
+        self.ed_cross_time.setMaxLength(5)
+        self.ed_cross_time.setToolTip(
+            "日线截面每天固定调仓时刻 HH:MM，留空按品种自动：\n"
+            "全夜盘 21:05；含无夜盘商品 09:05；含金融期货 09:35。\n"
+            "回测也用该时刻的 5m 价格成交。")
+        rb.addWidget(self.ed_cross_time)
         p2.addWidget(row_reb)
         self.lbl_cross_reb = QLabel()
         self.lbl_cross_reb.setObjectName("Hint")
@@ -5418,6 +5428,7 @@ class MainWindow(QMainWindow):
             cross_mode=self._cross_mode(),
             cross_rebalance=int(self.sp_cross_reb.value()),
             cross_rebalance_unit=self._cross_reb_unit(),
+            cross_rebalance_time=self.ed_cross_time.text().strip(),
             cross_top_pct=float(self.sp_cross_pct.value()),
             cross_bot_pct=float(self.sp_cross_bot.value()),
             cross_weight=self.cb_cross_w.currentData() or "risk",
@@ -5539,6 +5550,7 @@ class MainWindow(QMainWindow):
                 getattr(cfg, "cross_rebalance_unit", "bar") or "bar")
             if ru >= 0:
                 self.cb_cross_reb_unit.setCurrentIndex(ru)
+            self.ed_cross_time.setText(str(getattr(cfg, "cross_rebalance_time", "") or ""))
             # 第一步因子周期。老配置里没有这个字段，findData("") 会落到「跟随
             # 策略周期」那一项，正好是原来的行为
             sp1 = self.cb_step1_period.findData(
@@ -6872,6 +6884,7 @@ class MainWindow(QMainWindow):
         if self.factor_mode == "single":
             fkeys = self._pick_usable_single(fkeys[0], frames, factor_extra, _base2)
         _cx = self._cross_new_params()
+        _rng = self._range_ctx()
         # 第一步的行情：配了别的周期就另取一份（典型：5 分钟策略用日线成交额
         # 筛池）。取不到就退回策略周期，并在状态栏说清楚 —— 悄悄降级比报错更糟
         p1 = self._step1_period()
@@ -6905,6 +6918,7 @@ class MainWindow(QMainWindow):
             mode=self._cross_mode(),
             rebalance=int(self.sp_cross_reb.value()),
             rebalance_unit=self._cross_reb_unit(),
+            rebalance_time=self.ed_cross_time.text().strip(),
             step1_period=p1 if step1_frames is not None else "",
             step2_period=p2 if step2_frames is not None else "",
             top_pct=float(self.sp_cross_pct.value()),
@@ -6921,6 +6935,9 @@ class MainWindow(QMainWindow):
             pool_reb=_cx["pool_reb"],
             pool_reb_unit=_cx["pool_reb_unit"],
             label_mode=_cx["label"],
+            # 预热段只给因子暖机，净值/交易记录必须从用户选的开始日算起
+            bt_start=_rng["bt_start"],
+            bt_end=_rng["bt_end"],
             period=period,
             factor_mode=self.factor_mode,
             factor_keys=fkeys,

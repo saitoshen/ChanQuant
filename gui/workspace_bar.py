@@ -179,6 +179,25 @@ class WorkspaceBar(QWidget):
         btn_del.clicked.connect(self.remove.emit)
         lay.addWidget(btn_del)
 
+        # 导入 / 导出是**工作区**的操作（.cqw 装的就是整个工作区），挨着
+        # 「删除工作区」放第一行（2026-11-30 用户要求）。以前放在第二行资金
+        # 分配末尾，和「总资金/分配方式」那些混在一起，语义不对。
+        # 第一行加这两个会不会把页签挤出滚动箭头？这里两个按钮压到最小宽度
+        # （46px），并把右侧提示标签的 sizeHint 收窄 —— 实测 1280 窗口下放得下。
+        btn_imp = QPushButton("导入")
+        btn_imp.setObjectName("Ghost")
+        btn_imp.setToolTip("从 .cqw 导入工作区，连同它引用的策略 / 自定义因子一起带进来")
+        btn_imp.setMinimumWidth(40)
+        btn_imp.clicked.connect(self.import_workspace.emit)
+        lay.addWidget(btn_imp)
+
+        btn_exp = QPushButton("导出")
+        btn_exp.setObjectName("Ghost")
+        btn_exp.setToolTip("把全部工作区存成 .cqw（含策略配置与自定义因子依赖）")
+        btn_exp.setMinimumWidth(40)
+        btn_exp.clicked.connect(self.export_workspace.emit)
+        lay.addWidget(btn_exp)
+
         # 第一行剩下的空间全给提示标签（stretch=1），不再额外 addStretch：
         # 提示**不主张**自己的宽度（sizeHint 只有最小宽），否则长文案会把
         # 第一行「想要的宽度」顶到 1000px 以上，Qt 又按比例压窄每个控件 ——
@@ -288,22 +307,8 @@ class WorkspaceBar(QWidget):
         self.btn_preview.clicked.connect(self.preview.emit)
         lay2.addWidget(self.btn_preview)
 
-        # .cqw 放在第二行末尾而不是页签旁：第一行再加按钮会把页签挤出滚动箭头
-        # （2026-11 已踩过一次）。这两个按钮压到最小宽度，让「分配预览」优先。
-        btn_imp = QPushButton("导入")
-        btn_imp.setObjectName("Ghost")
-        btn_imp.setToolTip("从 .cqw 导入工作区，连同它引用的策略 / 自定义因子一起带进来")
-        btn_imp.setMinimumWidth(46)
-        btn_imp.clicked.connect(self.import_workspace.emit)
-        lay2.addWidget(btn_imp)
-
-        btn_exp = QPushButton("导出")
-        btn_exp.setObjectName("Ghost")
-        btn_exp.setToolTip("把全部工作区存成 .cqw（含策略配置与自定义因子依赖）")
-        btn_exp.setMinimumWidth(46)
-        btn_exp.clicked.connect(self.export_workspace.emit)
-        lay2.addWidget(btn_exp)
-
+        # 导入 / 导出已挪到第一行「删除工作区」旁边（2026-11-30 用户要求）。
+        # 第二行只留资金分配，腾出的宽度让「分配预览」不再贴边被裁。
         lay2.addStretch(1)
 
     # ---- 读写 ----

@@ -728,6 +728,7 @@ CROSS_FIELDS: list[tuple[str, str]] = [
     ("mode", "cross_mode"),
     ("rebalance", "cross_rebalance"),
     ("rebalance_unit", "cross_rebalance_unit"),
+    ("rebalance_time", "cross_rebalance_time"),
     ("top_pct", "cross_top_pct"),
     ("bot_pct", "cross_bot_pct"),
     ("weight", "cross_weight"),
@@ -799,6 +800,7 @@ def cross_config(cfg, bt: BacktestConfig, period: str = "",
         mode=_txt("mode", "hedge"),
         rebalance=max(1, _num("rebalance", 5, int) or 5),
         rebalance_unit=_txt("rebalance_unit", "bar"),
+        rebalance_time=_txt("rebalance_time", ""),
         step1_period=str(getattr(cfg, "cross_step1_period", "") or "")
         if step1_frames else "",
         step2_period=str(getattr(cfg, "cross_step2_period", "") or "")
@@ -818,6 +820,12 @@ def cross_config(cfg, bt: BacktestConfig, period: str = "",
         pool_reb=max(1, _num("pool_reb", 1, int) or 1),
         pool_reb_unit=_txt("pool_reb_unit", "day"),
         label_mode=_txt("label_mode", "volret"),
+        # 查回测样本太短时，用这份 sid 找已训练好的截面 ML pkl 直接打分；
+        # 研究页还没存成策略时 sid 为空，走原来的滚动训练/报错路径。
+        ml_artifact_sid=str(getattr(cfg, "sid", "") or ""),
+        # 自定义起止日要一路传给引擎：预热段只给因子暖机，不能进净值/交易记录
+        bt_start=str(getattr(cfg, "bt_start", "") or ""),
+        bt_end=str(getattr(cfg, "bt_end", "") or ""),
         period=period,
         factor_mode=_txt("factor_mode", "multi"),
         factor_keys=_lst("factor_keys", []),

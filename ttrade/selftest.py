@@ -1096,7 +1096,7 @@ def _run() -> tuple[bool, list[str]]:
         第二个工作区看不见），「＋」从 42px 压到 30px（文字被内边距吃光，
         渲染成一个空框）。所以用**结构**钉住，而不是凭眼睛看截图。
         """
-        from PySide6.QtWidgets import QHBoxLayout
+        from PySide6.QtWidgets import QHBoxLayout, QPushButton
 
         from gui.workspace_bar import WorkspaceBar
 
@@ -1114,6 +1114,21 @@ def _run() -> tuple[bool, list[str]]:
             rows.append(lay)
         if rows[0].indexOf(bar.tabs) < 0:
             raise RuntimeError("工作区页签不在第一行")
+        # 2026-11-30：导入 / 导出是工作区操作，挪到第一行「删除工作区」旁边
+        imp = next((b for b in bar.findChildren(QPushButton) if b.text() == "导入"), None)
+        exp = next((b for b in bar.findChildren(QPushButton) if b.text() == "导出"), None)
+        dele = next((b for b in bar.findChildren(QPushButton)
+                     if b.text() == "删除工作区"), None)
+        if imp is None or exp is None or dele is None:
+            raise RuntimeError("第一行缺「导入/导出/删除工作区」按钮")
+        for b, name in ((imp, "导入"), (exp, "导出")):
+            if rows[0].indexOf(b) < 0:
+                raise RuntimeError(f"「{name}」不在第一行（删除工作区那一行）")
+            if rows[1].indexOf(b) >= 0:
+                raise RuntimeError(f"「{name}」还留在资金分配那一行")
+        if not (rows[0].indexOf(dele) < rows[0].indexOf(imp)
+                < rows[0].indexOf(exp)):
+            raise RuntimeError("导入/导出没挨在「删除工作区」后面")
         for w, name in ((bar.sp_total, "总资金"), (bar.cb_mode, "分配方式"),
                         (bar.cb_basis, "校准"), (bar.cb_knob, "调整"),
                         (bar.btn_measure, "量一下占用"), (bar.btn_preview, "分配预览")):
@@ -1127,8 +1142,6 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(f"页签 sizeHint 只有 {hint}px，工作区名一长就看不见")
         # 「新建」不能让固定宽度把文字吃掉（原来 `setFixedWidth(30)`，sizeHint 却是
         # 42 —— 全局按钮内边距 2×14px，内容只剩 2px，渲染出来是个空框）
-        from PySide6.QtWidgets import QPushButton
-
         add = next((b for b in bar.findChildren(QPushButton)
                     if b.text() == "新建"), None)
         if add is None:
@@ -1149,8 +1162,49 @@ def _run() -> tuple[bool, list[str]]:
                 "按全文算宽了 —— 会把第一行的页签压窄")
         if bar.tabs.sizeHint().width() != tab_before:
             raise RuntimeError("加了长提示之后页签宽度变了，说明提示在抢这一行的宽度")
-        return (f"两行：工作区（页签 sizeHint {hint}px + 新建/改名/删除工作区）｜"
+        return (f"两行：工作区（页签 + 新建/改名/删除工作区/导入/导出）｜"
                 "资金分配（总资金/分配方式/校准/调整/量一下占用/分配预览）")
+
+    def _portfolio_no_dup_login_feed():
+        """组合页不再重复摆「登录账户 / 行情源」控件（2026-11-30 用户）。
+
+        行情会话和交易会话都是平台级共享，账户透视和交易页已有完整的一套。
+        组合页再放一份既冗余又容易让人以为是两条独立会话。这里按源码断言：
+        ①`_build_top` 不建 btn_acct / FeedBar；②`setUp` 里没有 btn_acct 残留
+        引用；③默认账户下拉的名字是纯账号名（account_label == spec.name）。
+        """
+        import inspect as _ins
+
+        from gui import portfolio_page as PP
+
+        src = _ins.getsource(PP.PortfolioPage._build_top)
+        if "btn_acct" in src or "btn_acct" in src.replace(" ", ""):
+            raise RuntimeError("_build_top 还有「登录账户」按钮")
+        if "FeedBar" in src:
+            raise RuntimeError("_build_top 还建了行情源框（与账户透视页重复）")
+        whole = _ins.getsource(PP)
+        if "self.btn_acct" in whole:
+            raise RuntimeError("组合页还有 btn_acct 残留引用（删控件时漏了）")
+
+        class _AS:
+            name = "simnow091438"
+            kind = "ctp"
+            backend = "ctp"
+
+            def label(self):
+                return "simnow091438 · CTP 柜台"
+
+        _x = PP.account_label(_AS())
+        if _x != "simnow091438" or "柜台" in _x or "天勤" in _x:
+            raise RuntimeError(f"账户下拉名不是纯账号名：{_x!r}")
+        # 额度按钮：全局 QPushButton 是蓝底，内联样式必须白字（2026-11-30）
+        gui_src = _ins.getsource(PP.PortfolioPage)
+        seg = gui_src[gui_src.find("self.btn_limit.setStyleSheet"):]
+        seg = seg[:seg.find("self.btn_limit.setToolTip")]
+        if "color: #ffffff" not in seg or "background:" not in seg:
+            raise RuntimeError("额度按钮没有蓝底白字（内联样式把文字压成深色）")
+        return ("组合页无重复登录/行情控件（平台级共享，只留账户透视页）｜"
+                "默认账户下拉只显示纯账号名，长说明进 tooltip｜额度按钮蓝底白字")
 
     def _perf_yscale():
         """资金曲线纵轴的「线性 / 对数」开关（绩效页页首那个下拉框）。
@@ -12691,7 +12745,8 @@ def _run() -> tuple[bool, list[str]]:
             #   1. 体检挪到补数据和连柜台**之前**（看源码里的先后顺序）；
             #   2. 真正跑不了的只有「柜台 + 股票」，而且报错说清为什么；
             #   3. `start()` 真的按 `backend` 分叉到 BrokerApi；
-            #   4. 界面上账户名字标出「历史行情读本地天勤」，别让人以为柜台给历史。
+            #   4. 界面上账户名只显示纯账号名（2026-11-30 用户），长说明挪到
+            #      tooltip，断言 account_label == spec.name 且不含 BROKER_HINT。
             from gui.portfolio_page import BROKER_HINT, account_label, auto_ok
             from ttrade.strategy_runner import PortfolioRunner, require_live_account
 
@@ -12751,7 +12806,10 @@ def _run() -> tuple[bool, list[str]]:
                        and bool(_msg_pwd) and "缺少" in _msg_pwd
                        and _order and _i_broker > _i_api
                        and auto_ok(_tq) and auto_ok(_ctp)
-                       and BROKER_HINT in account_label(_ctp)
+                       # 2026-11-30：默认账户下拉只显示纯账号名，长说明挪 tooltip
+                       and account_label(_ctp) == _ctp.name
+                       and account_label(_tq) == _tq.name
+                       and BROKER_HINT not in account_label(_ctp)
                        and BROKER_HINT not in account_label(_tq))
 
             # 执行层本身：接口形状 + 时间戳单位 + 委托三态。
@@ -15823,6 +15881,7 @@ def _run() -> tuple[bool, list[str]]:
                 "合计 3 笔 4 手 ≈8.50*/+370.00 且加粗，开关翻页、空成交不留空合计行")
 
     check("组合页工作区工具条：工作区一行、资金分配一行", _ws_bar_two_rows)
+    check("组合页不重复摆登录/行情控件，账户名只显示纯账号", _portfolio_no_dup_login_feed)
 
     def _strat_pnl_three_cols():
         """策略列表的「品种价格 / 当日盈亏 / 持仓盈亏」三列。
@@ -18952,6 +19011,381 @@ def _run() -> tuple[bool, list[str]]:
                 "训练侧挂衍生列 + 产物存配置原始因子均已钉住")
 
     check("截面 ML 实盘：离线产物 + 只预测 + 权重对齐回测", _cross_ml_live)
+
+    def _cross_ml_short_backtest():
+        """截面 ML「查看回测」选短区间：用已训练 pkl 打分，不再报「样本太短」。
+
+        用户 2026-11-30：油脂截面对冲的滚动训练早在大样本完成、pkl 就在那儿；
+        回测区间选短连一轮都攒不齐就报错，不合理。修后短样本回测走产物
+        `predict_panel`，长样本仍照常 walk-forward（不能静默换口径）。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import cross as CX
+        from ttrade import cross_ml as XM
+        from ttrade import replay as _RP
+        from ttrade import strategy_store as _SS
+
+        sid = "xselftest_cross_ml_short"
+        keys = [f"M{i}_SHFE" for i in range(6)]
+        idx = pd.date_range("2025-01-01", periods=460, freq="B")
+        rng = np.random.default_rng(37)
+        frames = {}
+        for key in keys:
+            px = 3000.0 * np.exp(np.cumsum(rng.normal(0.0002, 0.009, len(idx))))
+            frames[key] = pd.DataFrame({
+                "open": px * 0.999, "high": px * 1.006, "low": px * 0.994,
+                "close": px, "volume": np.full(len(idx), 1000.0),
+            }, index=idx)
+        cfg = _SS.StrategyConfig(
+            sid=sid, name="截面 ML 短回测自检", family="cross", period="1d",
+            multi_symbols=list(keys), cross_mode="hedge", cross_rebalance=5,
+            cross_rebalance_unit="bar", cross_top_pct=30, cross_bot_pct=30,
+            cross_weight="equal", cross_weight_scope="pooled",
+            factor_mode="ml", factor_keys=["mom_20", "mom_60", "ma_gap_20"],
+            cross_label_mode="volret",
+            factor_cfg=dict(model="linear", window=20, window_unit="bar",
+                            horizon=1, train_window=180, step=40, min_train=120),
+            principal=1_000_000, sizing="capital", capital_pct=30)
+        try:
+            XM.remove_artifact(sid)
+            short = {k: v.iloc[-90:] for k, v in frames.items()}  # < min_train=120
+            bt = _RP.make_bt(_RP.market_of(cfg), _RP.resolve_allow_short(cfg), cfg)
+            ccfg = _RP.cross_config(cfg, bt, period="1d")
+            assert ccfg.ml_artifact_sid == sid, "配置没把 sid 带进引擎"
+
+            # ① 没产物时短样本仍报原错（不许静默造一个模型）
+            plain = CX.run(short, ccfg, bt)
+            assert not plain.ok and "样本太短" in plain.error, \
+                f"无产物时该报样本太短：{plain.error}"
+
+            # ② 有产物（大样本训好）后，同一段短样本能直接跑出回测
+            XM.train_from_strategy(cfg, frames)
+            out = CX.run(short, ccfg, bt)
+            if not out.ok:
+                raise AssertionError(f"有产物却没跑出回测：{out.error}")
+            assert len(out.score) == 90 and len(out.weights) == 90
+
+            # ③ 回测分数必须和 predict_panel 逐位一致（同源，不许另算一套）
+            pred, _why = XM.load_for_live(cfg)
+            assert pred is not None
+            want_score = pred.predict_panel(short)
+            d = float((out.score.reindex(index=want_score.index,
+                                         columns=want_score.columns).fillna(0)
+                       - want_score.fillna(0)).abs().to_numpy().max())
+            if d >= 1e-9:
+                raise AssertionError(f"回测分数没走产物 predict_panel：maxΔ={d}")
+
+            # ④ 没 sid（研究页没存策略）就不许兜底，仍报原错
+            cfg2 = _SS.StrategyConfig.from_dict(cfg.to_dict())
+            cfg2.sid = ""
+            ccfg2 = _RP.cross_config(cfg2, bt, period="1d")
+            assert ccfg2.ml_artifact_sid == ""
+            no_sid_out = CX.run(short, ccfg2, bt)
+            assert not no_sid_out.ok and "样本太短" in no_sid_out.error, \
+                f"没 sid 不该拿产物兜底：{no_sid_out.error}"
+
+            # ⑤ 源码级钉住：只在「样本太短」时兜底、且必须有 sid
+            import inspect as _ins
+            src = _ins.getsource(CX._score_from_artifact)
+            assert 'if not sid:' in src and 'return None' in src
+            assert '样本太短' in src
+        finally:
+            XM.remove_artifact(sid)
+        return (f"短样本 90 根走产物 pkl 跑出回测；分数与 predict_panel 逐位一致 "
+                f"(maxΔ={d:g})；无 sid 不兜底")
+
+    check("截面 ML 短区间回测：用已训练 pkl 直接打分", _cross_ml_short_backtest)
+
+    def _cross_bt_start_clips_warmup():
+        """自定义开始日之后的预热根只给因子暖机，不进净值/交易记录。
+
+        2026-11-30 用户现场：油脂截面对冲设 2025-12-01，交易记录却从
+        2024-11-20（= 起点前 250 根 WARMUP_BARS）开始；设更早的 2024-12-01
+        反而从 2025-12-11 起（那条走 walk-forward，训练窗没攒够前没分数）。
+        短样本回退产物后分数从预热第一根就有，最容易漏预热根 —— 这里钉住
+        引擎输出的净值 / 权重 / 分数 / 交易记录全部不早于 bt_start。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import cross as CX
+        from ttrade import replay as _RP
+        from ttrade import strategy_store as _SS
+
+        keys = [f"V{i}_DCE" for i in range(6)]
+        idx = pd.date_range("2023-01-02", periods=560, freq="B")
+        rng = np.random.default_rng(91)
+        frames = {}
+        for key in keys:
+            px = 2000.0 * np.exp(np.cumsum(rng.normal(0.0002, 0.008, len(idx))))
+            frames[key] = pd.DataFrame({
+                "open": px * 0.999, "high": px * 1.006, "low": px * 0.994,
+                "close": px, "volume": np.full(len(idx), 800.0),
+            }, index=idx)
+        start = idx[300]
+        cfg = _SS.StrategyConfig(
+            name="截面区间裁剪自检", family="cross", period="1d",
+            multi_symbols=list(keys), cross_mode="hedge", cross_rebalance=5,
+            cross_rebalance_unit="bar", cross_top_pct=30, cross_bot_pct=30,
+            cross_weight="equal", cross_weight_scope="pooled",
+            factor_mode="single", factor_keys=["mom_20"],
+            bt_start=start.strftime("%Y-%m-%d"),
+            principal=1_000_000, sizing="capital", capital_pct=30)
+        bt = _RP.make_bt(_RP.market_of(cfg), _RP.resolve_allow_short(cfg), cfg)
+        ccfg = _RP.cross_config(cfg, bt, period="1d")
+        assert ccfg.bt_start == start.strftime("%Y-%m-%d"), "区间没进 CrossConfig"
+
+        out = CX.run(frames, ccfg, bt)
+        if not out.ok:
+            raise AssertionError(f"裁剪后没跑出回测：{out.error}")
+        for name, obj in (("净值", out.equity), ("权重", out.weights),
+                          ("分数", out.score)):
+            if obj is None or obj.empty:
+                raise AssertionError(f"{name}是空的")
+            if obj.index[0] < start:
+                raise AssertionError(f"{name}从 {obj.index[0]} 开始，早于 {start}")
+        early = [t for t in out.trades
+                 if t.entry_date < start or t.exit_date < start]
+        if early:
+            raise AssertionError(f"交易记录漏进预热根：{early[:2]}")
+        # 反证：不设 bt_start 时仍从因子第一个有效根开始，老行为不变
+        cfg2 = _SS.StrategyConfig.from_dict(cfg.to_dict())
+        cfg2.bt_start = ""
+        ccfg2 = _RP.cross_config(cfg2, bt, period="1d")
+        all_out = CX.run(frames, ccfg2, bt)
+        if not all_out.ok or all_out.equity.index[0] >= start:
+            raise AssertionError("不设开始日时应保留老口径（从因子首个有效根起）")
+        return (f"bt_start={start.date()}：净值/权重/分数/交易全部不早于开始日；"
+                f"不设时仍从 {all_out.equity.index[0].date()} 起")
+
+    check("截面区间：预热根不进净值/交易记录", _cross_bt_start_clips_warmup)
+
+    def _live_order_and_daily_throttle():
+        """新 bar 等得久的先算；日线截面腿同一天不重复订行情。
+
+        2026-11-30 现场：10:40 的 bar 到 10:48 才发单。原调度按槽位加入顺序，
+        前排 2~6 秒的慢策略把每轮 0.5 秒预算吃光、又切不断单条 ⇒ 尾部饿死。
+        """
+        import pandas as pd
+
+        from ttrade import strategy_runner as SR
+        from ttrade import strategy_store as _SS
+
+        def _cfg(sid, sym):
+            return _SS.StrategyConfig(sid=sid, name=sid, symbol=sym,
+                                      exchange="DCE", period="5m")
+
+        a = SR.SlotState(cfg=_cfg("a", "a"), running=True, last_bar=1000)
+        b = SR.SlotState(cfg=_cfg("b", "b"), running=True, last_bar=999)
+        run = object.__new__(SR.PortfolioRunner)
+        run._slots = {"a": a, "b": b}
+        run._skey = lambda cfg: cfg.symbol
+        run._klines = {
+            "a": pd.DataFrame({"datetime": [1000]}),
+            "b": pd.DataFrame({"datetime": [1000]}),
+        }
+        order = run._due_order()
+        if order[0] is not b:
+            raise AssertionError("新 bar 等了更久的槽位应该排第一")
+        if a.due_since != 0.0 or b.due_since == 0.0:
+            raise AssertionError("等待计时没刷新")
+
+        # 日线截面腿：30 秒内第二次订阅必须被拦住（feed 一被碰就抛）
+        pc = _SS.StrategyConfig(sid="cross", name="日线截面", period="1d",
+                                family="cross")
+        leg = SR.SlotState(cfg=_cfg("leg", "c"), running=True)
+        run._cross = {"cross": type("X", (), {"cfg": pc})()}
+        run._child_of = {"leg": "cross"}
+        run._slots = {"leg": leg}
+        run._klines = {"c": pd.DataFrame({"datetime": [1000]})}
+        run._sub_at = {"c": 1e18}
+        if run._cross_poll(leg) <= 0:
+            raise AssertionError("日线截面腿应走节流轮询")
+
+        class _NoTouchFeed:
+            source = "tq"
+
+            def request_kline(self, *a, **k):
+                raise AssertionError("日线截面腿不该每 tick 重订行情")
+
+            def request_quote(self, *a, **k):
+                raise AssertionError("日线截面腿不该每 tick 重订盘口")
+
+        run.feed = _NoTouchFeed()
+        run._top_up = lambda st: None
+        run._ensure_live_data = lambda st: None
+        run._subscribe(leg, run._cross_poll(leg))
+
+        # 清掉节流记录后必须真订上（冷启动不能被节流挡住）
+        calls = []
+
+        class _Feed:
+            source = "tq"
+
+            def request_kline(self, *a, **k):
+                calls.append("k")
+
+            def request_quote(self, *a, **k):
+                calls.append("q")
+
+            def peek_kline(self, *a, **k):
+                return pd.DataFrame({"datetime": [1000]})
+
+            def peek_quote(self, *a, **k):
+                return None
+
+        run.feed = _Feed()
+        run._sub_at.clear()
+        run._subscribe(leg, run._cross_poll(leg))
+        if not calls:
+            raise AssertionError("冷启动必须真订一次行情")
+        return ("滞留最久的先算；日线截面腿 30 秒内不重订，"
+                f"冷启动仍订阅 {'/'.join(calls)}")
+
+    check("实盘调度：新 bar 优先 + 日线截面不空转", _live_order_and_daily_throttle)
+
+    def _ctp_history_same_adjust_as_tq():
+        """换行情源不许改理论仓：柜台序列的历史段必须也是前复权。
+
+        2026-11-30 现场：CTP 源用 `adjust=none` 灌 3000 根原始价，天勤源读
+        本地 qfq；`merge_live` 又拿本地因子去乘柜台重叠段 ⇒ 同一策略两套价。
+        """
+        import pandas as pd
+
+        from ttrade import broker_api as BA
+        from ttrade import tqdata
+        from ttrade.tqlive import bars_from_serial, merge_live
+
+        orig = tqdata.load_main
+        seen = []
+
+        def _fake_load(name, ex, period, adjust="qfq", *a, **k):
+            seen.append(adjust)
+            raise FileNotFoundError("只验证口径，不读真库")
+
+        tqdata.load_main = _fake_load
+        try:
+            spec = type("S", (), {"backend": "ctp", "name": "probe"})()
+            api = BA.BrokerApi(spec)
+            try:
+                api._local_history("RB", "SHFE", "5m")
+            except FileNotFoundError:
+                pass
+        finally:
+            tqdata.load_main = orig
+        if not seen or any(x != "qfq" for x in seen):
+            raise AssertionError(f"柜台历史口径应=qfq，实际 {seen}")
+
+        idx = pd.date_range("2026-11-30 09:00", periods=3, freq="5min")
+        local = pd.DataFrame({
+            "open": [90.0, 91.0, 100.0], "high": [91.0, 92.0, 101.0],
+            "low": [89.0, 90.0, 99.0], "close": [90.0, 91.0, 100.0],
+            "volume": [10.0] * 3, "open_oi": [1.0] * 3,
+            "close_oi": [1.0] * 3, "adj_factor": [0.9, 0.9, 1.0]}, index=idx)
+        # 天勤 K 线时间戳是 UTC 纳秒；本地库索引是北京时间 naive
+        ns = [pd.Timestamp(t).tz_localize("Asia/Shanghai").tz_convert("UTC").value
+              for t in idx]
+
+        def _serial(marked: bool):
+            ser = pd.DataFrame({
+                "datetime": ns, "open": [90.0] * 3, "high": [91.0] * 3,
+                "low": [89.0] * 3, "close": [90.5] * 3,
+                "volume": [12.0] * 3, "open_oi": [1.0] * 3,
+                "close_oi": [1.0] * 3})
+            if marked:
+                ser.attrs["live_is_adjusted"] = True
+            return ser
+
+        live = bars_from_serial(_serial(True), "5m")
+        if not live.attrs.get("live_is_adjusted"):
+            raise AssertionError("前复权标记没跟着活序列传过来")
+        merged = merge_live(local, live)
+        if abs(float(merged["close"].iloc[0]) - 90.5) > 1e-9:
+            raise AssertionError("柜台历史已前复权，不该再乘本地因子")
+
+        live2 = bars_from_serial(_serial(False), "5m")
+        merged2 = merge_live(local, live2)
+        if abs(float(merged2["close"].iloc[0]) - 90.5 * 0.9) > 1e-9:
+            raise AssertionError("天勤原始价仍要乘本地因子（老口径不能破）")
+        return "柜台历史=qfq，重叠段不二次复权；天勤老口径逐位不变"
+
+    check("行情源一致：CTP 历史与天勤同为前复权", _ctp_history_same_adjust_as_tq)
+
+    def _cross_fixed_clock():
+        """日线截面调仓时刻：全夜盘 21:05 / 无夜盘 09:05 / 含金融 09:35。"""
+        from ttrade import cross_live as XL
+        from ttrade import strategy_store as _SS
+
+        def _cfg(keys):
+            return _SS.StrategyConfig(name="时刻自检", family="cross",
+                                      period="1d", multi_symbols=list(keys))
+
+        cases = [
+            (["RB_SHFE", "CU_SHFE", "M_DCE"], (21, 5)),
+            (["RB_SHFE", "M_DCE", "JD_DCE"], (9, 5)),
+            (["LC_GFEX", "SI_GFEX"], (9, 5)),
+            (["IF_CFFEX", "IC_CFFEX"], (9, 35)),
+            (["RB_SHFE", "IF_CFFEX"], (9, 35)),
+        ]
+        got = []
+        for keys, want in cases:
+            actual = XL.scheduled_clock(_cfg(keys))
+            got.append(f"{'/'.join(keys)}={actual[0]:02d}:{actual[1]:02d}")
+            if actual != want:
+                raise AssertionError(f"{keys} 应 {want}，实得 {actual}")
+        return "；".join(got)
+
+    check("截面固定调仓时刻：21:05 / 09:05 / 09:35", _cross_fixed_clock)
+
+    def _cross_clock_param_and_5m_price():
+        """调仓时刻是策略参数；日线回测按那一刻的 5m 价成交。"""
+        import pandas as pd
+
+        from ttrade import cross as CX
+        from ttrade import cross_live as XL
+        from ttrade import replay as RP
+        from ttrade import strategy_store as _SS
+        from ttrade import tqdata
+
+        cfg = _SS.StrategyConfig(
+            name="时刻参数自检", family="cross", period="1d",
+            multi_symbols=["RB_SHFE", "CU_SHFE"], cross_rebalance_time="09:35")
+        if XL.scheduled_clock(cfg) != (9, 35):
+            raise AssertionError("显式时刻没有压过按品种自动推断")
+        bt = RP.make_bt(RP.market_of(cfg), RP.resolve_allow_short(cfg), cfg)
+        ccfg = RP.cross_config(cfg, bt, period="1d")
+        if ccfg.rebalance_time != "09:35":
+            raise AssertionError(f"回测配置漏了调仓时刻：{ccfg.rebalance_time!r}")
+
+        idx = pd.date_range("2026-11-20", periods=3, freq="B")
+        frames = {"RB_SHFE": pd.DataFrame({
+            "open": [3000.0] * 3, "high": [3010.0] * 3,
+            "low": [2990.0] * 3, "close": [3000.0, 3010.0, 3020.0],
+            "volume": [100.0] * 3}, index=idx)}
+        m5 = pd.DataFrame({
+            "open": [3100.0, 3110.0, 3120.0],
+            "high": [3105.0, 3115.0, 3125.0],
+            "low": [3095.0, 3105.0, 3115.0],
+            "close": [3102.0, 3112.0, 3122.0],
+            "volume": [100.0] * 3},
+            index=pd.DatetimeIndex([pd.Timestamp(d) + pd.Timedelta(hours=9, minutes=35)
+                                    for d in idx]))
+        orig = tqdata.load_main
+        tqdata.load_main = lambda *a, **k: m5
+        try:
+            px = CX._exec_close_panel(frames, ccfg, idx)
+        finally:
+            tqdata.load_main = orig
+        if px is None or "RB_SHFE" not in px.columns:
+            raise AssertionError("没取到 5m 调仓价")
+        if max(abs(float(px["RB_SHFE"].iloc[i]) - [3102.0, 3112.0, 3122.0][i])
+               for i in range(3)) > 1e-9:
+            raise AssertionError(f"5m 调仓价不对：{px['RB_SHFE'].tolist()}")
+        return "参数=09:35；回测取 5m 09:35 价 3102/3112/3122（不是日线 3000）"
+
+    check("截面参数：调仓时刻 + 回测 5m 成交价", _cross_clock_param_and_5m_price)
 
     def _factor_no_lookahead():
         """因子不许吃未来数据 —— **截断不变性**。

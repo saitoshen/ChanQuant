@@ -486,6 +486,20 @@ def session_ranges(symbol: str, exchange: str) -> tuple:
     return segs
 
 
+def has_night(symbol: str, exchange: str) -> bool:
+    """这个品种有没有夜盘。判据就是 `session_ranges()` 那张时段表
+    （用户改过的优先），不另写一份品种清单（2026-11-30）。
+    """
+    return any(a >= 21 * 60 for a, _b in session_ranges(symbol, exchange))
+
+
+def is_financial(symbol: str, exchange: str) -> bool:
+    """金融期货（股指 / 国债）= 中金所。夜盘没有、开盘 09:30，
+    定时动作要放到 09:35（2026-11-30 截面调仓时刻规则）。
+    """
+    return norm_exchange(exchange) == "CFFEX"
+
+
 def in_session(symbol: str, exchange: str, ts=None) -> bool:
     """此刻（或 `ts` 那一刻）这个品种是否在交易时段内。
 

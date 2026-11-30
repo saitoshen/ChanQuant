@@ -236,7 +236,12 @@ def bars_from_serial(serial, period: str = "") -> pd.DataFrame:
     out.index.name = "datetime"
     out = out[out.index > pd.Timestamp("1971-01-01")]
     out = out.dropna(subset=["close"])
-    return out[~out.index.duplicated(keep="last")]
+    out = out[~out.index.duplicated(keep="last")]
+    # 柜台源 `_seed()` 灌进来的历史段已经是前复权（见 broker_api._seed）：
+    # 标记要跟着活序列一起传到 merge_live，否则重叠 bar 会被再乘一次复权因子
+    if getattr(d, "attrs", {}).get("live_is_adjusted"):
+        out.attrs["live_is_adjusted"] = True
+    return out
 
 
 #: 复权要跟着价格一起缩放的列。成交量 / 持仓量不是价格，不参与缩放。
@@ -279,10 +284,13 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     if hi > lo:
         ov = local.index[lo:hi].intersection(live.index)
         if len(ov):
-            if "adj_factor" in out.columns:
-                f = out.loc[ov, "adj_factor"].astype(float).to_numpy()
-            else:
+            if (getattr(live, "attrs", {}).get("live_is_adjusted")
+                    or "adj_factor" not in out.columns):
+                # 柜台序列自己已经带前复权价 ⇒ 重叠段不能再乘本地因子。
+                # 天勤源仍然按老规矩乘（它的实时主连是原始价）
                 f = 1.0
+            else:
+                f = out.loc[ov, "adj_factor"].astype(float).to_numpy()
             for c in _PRICE_COLS:
                 if c in out.columns and c in live.columns:
                     out.loc[ov, c] = live.loc[ov, c].to_numpy() * f

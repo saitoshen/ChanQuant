@@ -233,6 +233,10 @@ class StrategyConfig:
     # 对冲模式仍然按根。存盘时要一起存 —— 只存数量的话，选品种策略重开一次
     # 就会从「每 5 天」变成「每 5 根」
     cross_rebalance_unit: str = "bar"
+    # 日线截面的**固定调仓时刻** `"HH:MM"`。空 = 按篮子成分自动定
+    # （全夜盘 21:05 / 含无夜盘商品 09:05 / 含金融期货 09:35，见
+    # cross_live.scheduled_clock）。回测也用这个时刻从 5m 取成交价。
+    cross_rebalance_time: str = ""
     cross_top_pct: float = 10.0         # 多头：选最强的百分比
     cross_bot_pct: float = 10.0         # 空头：选最弱的百分比（可以和上面不同）
     cross_weight: str = "risk"          # risk / equal / score / tier
@@ -749,6 +753,18 @@ class StrategyConfig:
         # 补一个合理的默认（选品种按天，对冲按根）
         if getattr(cfg, "cross_rebalance_unit", None) not in ("bar", "day", "month"):
             cfg.cross_rebalance_unit = "day" if cfg.cross_mode == "select" else "bar"
+        # 调仓时刻只认 HH:MM（0~23:00~59）；空串 = 自动。手改 JSON 写错
+        # 就清空退回自动，不要拿一个坏时刻把每天的下单全挡掉
+        ctime = str(getattr(cfg, "cross_rebalance_time", "") or "").strip()
+        if ctime:
+            try:
+                hh, mm = (int(x) for x in ctime.replace("：", ":").split(":")[:2])
+                if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                    raise ValueError
+                ctime = f"{hh:02d}:{mm:02d}"
+            except (TypeError, ValueError):
+                ctime = ""
+        cfg.cross_rebalance_time = ctime
         cfg.cross_top_pct = _clamp_pct(cfg.cross_top_pct, 10.0, 50.0)
         cfg.cross_bot_pct = _clamp_pct(getattr(cfg, "cross_bot_pct", 10.0), 10.0, 50.0)
         # 筛品种频率：数量夹到 1~240，单位只认 day / month（手改 JSON 写成
