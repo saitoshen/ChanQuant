@@ -107,10 +107,13 @@ jobs:
           echo "解释器：$PY"
           echo "::warning title=interpreter::$PY ($(python -V 2>&1))"
 
-          # 装依赖**必须可重试**：2026-11-30 这一轮 Windows 直接非零退出，
-          # 而实测所有钉住的版本都有 cp314 的 win_amd64 轮子（含 abi3 与
-          # `py3-none-win_amd64` 那种，见 `_tools/_check_wheels.py`）——
-          # 也就不是「缺轮子」，是拉包时的网络问题（PySide6 那几百兆最容易断）。
+          # 装依赖**必须可重试**：PySide6 那几百兆最容易在拉包时断。
+          # ⚠️ 一开始把 v4.0.6 Windows 的非零退出判成"网络问题"（因为当时实测
+          # requirements 里钉住的 19 个版本**全都**有 cp314 的 win_amd64 轮子，
+          # 含 abi3 和 `py3-none-win_amd64` 那种，见 `_tools/_check_wheels.py`）——
+          # 这个结论是错的：漏掉的是**没钉住的间接依赖** lxml。体检脚本现在只扫
+          # requirements，扫不到 pip 自己挑的间接依赖，这个缺口由下面的
+          # `--only-binary=:all:` 兜住。
           # 每轮把最后两行发成 warning，annotation 匿名可读，省得再去要 token。
           install() {
             local log; log="$(mktemp)"
@@ -134,7 +137,30 @@ jobs:
           }
 
           install --upgrade pip
-          install -r requirements.txt
+          # 🔴 Windows 上强制「只许装轮子」。v4.0.6 就是在这里卡了三轮：
+          # requirements 里没钉 lxml，pip 取到 6.2.x，而 6.2.x 只发了 **cp314t**
+          # （free-threaded）的 Windows 轮子、没有 cp314 的 GIL 版 ⇒ pip 找不到
+          # 匹配轮子就退化成**源码编译**，而 Windows runner 没有 MSVC ⇒
+          #   × Failed to build installable wheels for some pyproject.toml based projects
+          #   ERROR: Failed building wheel for lxml
+          # 报出来的是一句"构建失败"，跟"缺轮子"看起来完全不像，白烧 15 分钟。
+          #
+          # 现在两件事一起做：
+          #   ① requirements.txt 显式钉了 `lxml==6.1.0`（有 cp314 win 轮子）；
+          #   ② 这里加 `--only-binary=:all:`，将来再漏钉一个包，pip 会**秒报**
+          #      "No matching distribution" 而不是偷偷去编译。
+          # 加之前已经在本机按同一目标验过：
+          #   pip install --dry-run --only-binary=:all: --platform win_amd64 \
+          #     --python-version 3.14 --implementation cp --abi cp314 -r requirements.txt
+          # ⇒ 68 个包（含全部间接依赖）**全是 win_amd64 轮子**，一个都不用编。
+          #
+          # macOS / Linux **绝不能加**：lxml 在那边一直没有 cp314 的 GIL 轮子，
+          # 一直是靠 runner 自带的 clang/gcc + libxml2 头文件源码编译装成功的。
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            install --only-binary=:all: -r requirements.txt
+          else
+            install -r requirements.txt
+          fi
           install pyinstaller
           "$PY" -m pip --version
           # 装完当场自证一次：这一步再绿、探针再红，就说明不是安装的问题

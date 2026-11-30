@@ -20,6 +20,11 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 plat = sys.argv[1] if len(sys.argv) > 1 else "win_amd64"
 PY_TAG = sys.argv[2] if len(sys.argv) > 2 else "cp314"
 
+# 有些包在非 Windows 平台上**只有源码包**（或只发 cp314t 轮子），靠 runner 自带的
+# clang/gcc + libxml2 头文件现编，CI 一直是成功的。只有在 Windows 上「缺轮子」
+# 才是致命问题（runner 没编译器），所以这颗白名单**只对非 Windows 平台生效**。
+SDIST_OK_NONWIN = {"lxml"}
+
 
 def pins() -> list[tuple[str, str]]:
     out = []
@@ -84,6 +89,9 @@ for name, ver in pins():
         bad.append(name)
         continue
     ok = [n for n in names if usable(n, plat)]
+    if not ok and "win" not in plat and name.lower() in SDIST_OK_NONWIN:
+        print(f"OK  {name}=={ver}  非 Windows 平台照旧源码编译（runner 有编译器）")
+        continue
     tag = "OK  " if ok else "缺轮"
     print(f"{tag} {name}=={ver}  " + (", ".join(ok[:2]) if ok else
                                       f"（共 {len(names)} 个文件，无 {PY_TAG}/{plat} 可用轮子）"))
@@ -91,5 +99,11 @@ for name, ver in pins():
         bad.append(name)
 
 print()
+if bad and "win" not in plat:
+    # 源码编译只在 Windows 上致命（runner 没有 MSVC）。macOS / Linux 的 runner
+    # 都带编译器，历史上 lxml / tqsdk 这类就是在那边现编成功的，所以这里只提示。
+    print("需要源码编译的：" + ", ".join(bad))
+    print("（非 Windows 平台，runner 有编译器，不算失败）")
+    sys.exit(0)
 print("有问题的：" + (", ".join(bad) if bad else "无"))
 sys.exit(1 if bad else 0)

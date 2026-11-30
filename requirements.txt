@@ -49,6 +49,19 @@ tushare==1.4.29
 # （解开 PYZ 查过：tushare 57 个子模块在，six 一个都没有）。
 six==1.17.0
 
+# tushare / tqsdk 的**间接**依赖，但必须显式钉住 —— 这是 v4.0.6 的 Windows CI
+# 卡死的地方。lxml 的 6.2.x 只发了 **cp314t**（free-threaded）的 Windows 轮子，
+# 没有 cp314-cp314 的 GIL 版 ⇒ Python 3.14 上 pip 找不到匹配轮子就退化成
+# **源码编译**，而 Windows runner 没装 MSVC ⇒
+#   × Failed to build installable wheels for some pyproject.toml based projects
+#   ERROR: Failed building wheel for lxml
+# 6.1.0 有 `lxml-6.1.0-cp314-cp314-win_amd64.whl`，装得上。
+# 注意：6.1.0 在 macOS / Linux 上**没有** cp314 的 GIL 轮子，那边一直是靠
+# 源码编译装成功的（两个 runner 都带 clang/gcc 和 libxml2 头文件），所以钉这个
+# 版本不会把 macOS 弄坏 —— 别按「三平台都得有轮子」去理解它。
+# 升级前先跑 `python _tools/_check_wheels.py`（默认查 win_amd64 / cp314）。
+lxml==6.1.0
+
 # 因子策略里的机器学习多因子。三件套缺一不可：
 #   scikit-learn 提供高斯过程（GPR），同时 lightgbm / xgboost 的 sklearn
 #   接口也要它；scipy 是 sklearn 的硬依赖（以前在 spec 里被 excludes 掉了，
