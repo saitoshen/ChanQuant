@@ -9820,11 +9820,33 @@ def _run() -> tuple[bool, list[str]]:
         if r["ok"] or not r["error"]:
             raise RuntimeError(f"全是时段外的 bar 竟被当成补库成功：{r}")
 
-        # ⑤ 停机槽位也要继续补库（源码判据：这里没有真连接，只能看结构）
+        # ⑤ 🔴 2026-12-01 语义变了：**tick 里一律不写库**。
+        #
+        # 原来这里断言「停机槽位也要继续补库」（IF 停在 11-10 的现场）。但
+        # `topup.save()` 会和行情 tick 抢 DuckDB 写锁，几十条策略轮着来的时候
+        # 写锁冲突不断 —— 日志里那条「库被别的连接锁着」一整天在重试。用户定
+        # 的解耦方案是：
+        #   · 盘中「补到 T」→ `_shadow_segment()` 用天勤影子在内存里补，不写库；
+        #   · 「保鲜库」→ 数据管理页的盘后定时补数；
+        #   · 「换月」→ `_maybe_switch_topup()`，一天一次，写库 + 重读。
+        # 所以判据反过来：tick 的关键路径上**不许**再出现 `self._top_up(`。
+        # 库会不会停在旧数据，交给定时任务兜；万一没跑，界面上有
+        # `_shadow_segment()` 那行「天勤影子比本地库还旧，补不上」说明原因。
         src = inspect.getsource(R.PortfolioRunner.tick)
         i = src.find("if not st.running:")
-        if i < 0 or "_top_up" not in src[i:i + 500]:
-            raise RuntimeError("停机后不再补库：库会一直停在旧数据上（IF 就是这样停在 11-10）")
+        if i < 0:
+            raise RuntimeError("`tick()` 里找不到停机分支")
+        if "self._top_up(" in src[i:i + 900]:
+            raise RuntimeError(
+                "停机分支还在写库：会和行情 tick 抢 DuckDB 写锁（2026-12-01 定的"
+                "是交给盘后定时任务）")
+        sub = inspect.getsource(R.PortfolioRunner._subscribe)
+        if "self._top_up(" in sub:
+            raise RuntimeError("`_subscribe()` 还在每轮补库 —— 会和 tick 抢写锁")
+        # 但「换月必须写库」这条保底不能一起丢：因子要按新切换表全历史重刷
+        if "_maybe_switch_topup" not in inspect.getsource(
+                R.PortfolioRunner._shadow_segment):
+            raise RuntimeError("影子补数段没接换月兜底 —— 换月后因子不会重刷")
 
         # ⑥ bar 数不足要写出来，不许静默 return（否则界面上只剩「理论 0 手」）
         src2 = inspect.getsource(R.PortfolioRunner._refresh_signal)
@@ -9890,7 +9912,8 @@ def _run() -> tuple[bool, list[str]]:
                 f"应当是 {d_hole}")
 
         return ("缺口按交易日历判（长假不误报、0 列的帧也照判）；"
-                "补库不再静默成功；停机仍补库；bar 不足会写明原因；"
+                "补库不再静默成功；tick 路径上一律不写库（改内存补数 / 定时任务，"
+                "换月仍写库兜底）；bar 不足会写明原因；"
                 "增量起点 = 库尾/最早的洞 → 此刻，不受回溯区间夹取")
 
     check("K 线缺交易日 / 补库静默成功", _data_gap_gate)
@@ -12208,6 +12231,405 @@ def _run() -> tuple[bool, list[str]]:
                 "`positions_ready()` 能分清「账户真没仓」和「柜台没回」")
 
     check("柜台执行层（策略页跑 CTP / 融航）", _broker_api)
+
+    def _broker_kline_periods():
+        """柜台源「秒数 → 周期」映射必须覆盖引擎会订的**全部源周期**。
+
+        用户 2026-12-01 的现场：CTP / 融航只能推 tick，K 线靠 `_BarBuilder` 现攒。
+        `BrokerApi._REV_SEC` 原来只有 60/300/900/1800/3600/7200/14400，**没有
+        86400** ⇒ 日线策略的 `get_kline_serial(tq, 86400)` 静默落到 `"5m"`：
+
+        - `_seed` 给日线策略灌的是 5m 历史；
+        - 序列 key 变成 `(symbol, "5m")`，和真正的 5m 策略**共用同一个对象**；
+        - `bars_from_serial(kl, "1d_tq")` 里 `n = 1` 不再 resample ⇒ live 还是 5m；
+        - `merge_live(日线 base, 5m live)` 把几百根 5m 行追加进日线帧。
+
+        这里钉三件事：映射完整、日线按**交易日**归桶、归桶粒度不许落回 60 秒。
+        """
+        # 🔴 用例必须自己 import：`_tools/_check_one_strict.py` 单跑时只往命名空间
+        # 塞 `os/sys/json/time/traceback`，不会带模块级的 `pd`。
+        import pandas as pd
+
+        from ttrade import broker_api as _BA
+        from ttrade import ctp_live as _CL
+
+        # ① 完整性：引擎传进来的是**源周期**秒数（`_subscribe` 里 `dur = RT_SEC[src]`）
+        for name, sec in (("5m", 300), ("1h", 3600), ("1d", 86400)):
+            got = _BA._REV_SEC.get(sec)
+            assert got == name, (
+                f"柜台源的周期映射缺 {name}（{sec} 秒），实际给到 {got!r} —— "
+                "会静默落到 5m，日线策略和 5m 策略共用一条序列")
+
+        # ② 日线归桶：夜盘 21:05 属于**下一个交易日**；收盘后的快照要被门禁挡掉
+        #    （门禁用原始 tick 时刻判，不能用归桶后的 00:00 —— 那对不跨零点的
+        #      品种恒判「不在交易时段」，当天的 tick 会被全部丢掉）
+        b = _CL._BarBuilder(period="1d", symbol="RB", exchange="SHFE")
+        for t, px in (("20261201 14:30:00", 2990.0),
+                      ("20261201 21:05:00", 3000.0),
+                      ("20261202 09:05:00", 3010.0),
+                      ("20261202 14:55:00", 3020.0),
+                      ("20261201 15:30:00", 3999.0)):     # 收盘后：必须被挡
+            b.push({"datetime": t, "last": px, "volume": 1, "oi": 1})
+        f = b.frame()
+        want_idx = [pd.Timestamp("2026-12-01"), pd.Timestamp("2026-12-02")]
+        assert list(f.index) == want_idx, (
+            f"日线没按交易日归桶：{list(f.index)}（期望 {want_idx}）")
+        assert abs(float(f["close"].iloc[0]) - 2990.0) < 1e-9, (
+            "收盘后 15:30 的快照被攒进当根了 —— 交易时段门禁没生效")
+        assert abs(float(f["open"].iloc[1]) - 3000.0) < 1e-9, (
+            f"夜盘 21:05 没归到下一个交易日：{float(f['open'].iloc[1])}")
+        assert abs(float(f["close"].iloc[1]) - 3020.0) < 1e-9, (
+            f"日盘 tick 没接进同一根日线：{float(f['close'].iloc[1])}")
+
+        # ③ 归桶粒度：老写法 `PERIOD_SEC.get(period, 60)` 只认 5m/1h/1d，
+        #    15m/30m/2h/4h 会落到 60 秒（于是 15m 策略拿到 1m bar，再 resample×3）
+        want_hm = {"5m": "09:05", "15m": "09:00", "30m": "09:00",
+                   "1h": "09:00", "2h": "08:00", "4h": "08:00"}
+        for per, hm in want_hm.items():
+            bb = _CL._BarBuilder(period=per, symbol="RB", exchange="SHFE")
+            bb.push({"datetime": "20261201 09:07:00", "last": 3000.0,
+                     "volume": 1, "oi": 1})
+            ff = bb.frame()
+            assert len(ff) == 1, f"{per} 没攒出 bar"
+            got = ff.index[0].strftime("%H:%M")
+            assert got == hm, f"{per} 归桶到 {got}，期望 {hm}（落回 60 秒了？）"
+
+        return ("柜台源映射覆盖 5m/1h/1d；日线按交易日归桶（夜盘归次日、收盘后"
+                "快照被门禁挡）；5m/15m/30m/1h/2h/4h 归桶粒度全对")
+
+    check("柜台源：周期映射 / 日线归桶 / 归桶粒度", _broker_kline_periods)
+
+    def _shadow_tail_seed():
+        """柜台源的 T 半根：用天勤末根播种，接缝不许把量重复算一遍。
+
+        用户 2026-12-01 的判断：天勤是 websocket，能订 tick / 5m / 1h / 1d 且
+        `get_kline_serial` 的末根是**服务端从 bar 起点**攒的；CTP / 融航只能订
+        tick，bar 是 `_BarBuilder` **从订阅那一刻**才开始攒的。所以柜台源下
+        T 那根是残的 —— 5m 缺启动前几分钟，日线直接缺掉整段夜盘、`open` 变成
+        启动价（实测本地库 1d 库尾 11-30，14:41 启动的 `12-01` 那根 open 就是
+        14:41 的价）。
+
+        这里钉五件事：
+        ① 播种后 `open` 是天勤给的（bar 起点），不是第一笔 tick 的价；
+        ② **接缝不重复计量**：`_last_vol` 留 -1 ⇒ 第一笔柜台 tick 的 `dv` 算 0；
+        ③ 同一根 bar 只播一次（每轮覆盖会和 tick 打架）；
+        ④ 天勤源不播（它自己的末根就是全的）；
+        ⑤ `shadow_tail()` 的时间戳和 `bars_from_serial()` **同一根同一时刻**
+           （天勤 datetime 是 UTC 纳秒，差 8 小时会建出鬼 bar）。
+        """
+        import inspect
+
+        import pandas as pd
+
+        from ttrade import ctp_live as _CL
+        from ttrade import market_feed as _MF
+        from ttrade import strategy_runner as _SR
+        from ttrade import tqlive as _TL
+
+        # ① 播种：天勤给 open=09:00 首价、volume=整根累计 500
+        b = _CL._BarBuilder(period="5m", symbol="RB", exchange="SHFE")
+        ts = pd.Timestamp("2026-12-01 09:00:00")
+        assert b.seed_bar(ts, {"open": 3000.0, "high": 3005.0, "low": 2990.0,
+                               "close": 3002.0, "volume": 500.0, "oi": 1000.0}) is True
+        f = b.frame()
+        assert len(f) == 1, f"播种没建出 bar：{len(f)} 根"
+        assert abs(float(f["open"].iloc[0]) - 3000.0) < 1e-9, (
+            f"播种后 open 不是天勤的 bar 起点价：{float(f['open'].iloc[0])}")
+        assert abs(float(f["volume"].iloc[0]) - 500.0) < 1e-9, (
+            f"播种后 volume 不是天勤的整根量：{float(f['volume'].iloc[0])}")
+
+        # ② 接缝：第一笔柜台 tick 只更新价、**不加量**（_last_vol 还是 -1）
+        b.push({"datetime": "20261201 09:03:00", "last": 3003.0,
+                "volume": 8000, "oi": 1005})
+        f = b.frame()
+        assert abs(float(f["volume"].iloc[0]) - 500.0) < 1e-9, (
+            f"第一笔 tick 把当日累计量整段加进来了：{float(f['volume'].iloc[0])}"
+            "（播种后 _last_vol 必须留 -1，dv 才算 0）")
+        assert abs(float(f["close"].iloc[0]) - 3003.0) < 1e-9, "收盘价没跟上 tick"
+        assert abs(float(f["high"].iloc[0]) - 3005.0) < 1e-9, "high 被 tick 打掉了"
+        # 第二笔 tick 才开始正常差分（8002 - 8000 = 2）
+        b.push({"datetime": "20261201 09:04:00", "last": 3004.0,
+                "volume": 8002, "oi": 1006})
+        f = b.frame()
+        assert abs(float(f["volume"].iloc[0]) - 502.0) < 1e-9, (
+            f"第二笔 tick 没按差分累加：{float(f['volume'].iloc[0])}")
+
+        # ③ 同一根只播一次：再播一次必须拒绝，且不把 tick 的价改回去
+        assert b.seed_bar(ts, {"open": 1.0, "high": 9999.0, "low": 1.0,
+                               "close": 1.0, "volume": 9999.0, "oi": 0}) is False, (
+            "同一根 bar 播了两次 —— 会每轮把柜台的 tick 覆盖掉")
+        assert abs(float(b.frame()["open"].iloc[0]) - 3000.0) < 1e-9, (
+            "第二次播种把 open 改掉了")
+
+        # ④ 天勤源不播：影子=本体，覆盖一遍只会打掉天勤那份精度
+        src = (
+            "        if self.source == self.SHADOW_SOURCE:\n"
+            "            return False\n"
+        )
+        body = inspect.getsource(_MF.MarketFeed.seed_live_tail)
+        assert src in body, (
+            "`seed_live_tail()` 没挡住「当前源就是天勤」—— 天勤源会被自己的"
+            "末根覆盖一遍")
+        # 影子要连、要投订阅、要能被策略线程取末根
+        for name in ("warm_shadow", "request_shadow_kline", "shadow_tail",
+                     "shadow_ready"):
+            assert callable(getattr(_MF.MarketFeed, name, None)), f"缺 {name}()"
+        sel = inspect.getsource(_MF.MarketFeed.select)
+        assert "warm_shadow()" in sel, (
+            "切到柜台源时没预热天勤影子通道 —— T 半根永远补不上")
+        run = inspect.getsource(_SR.PortfolioRunner._subscribe)
+        assert "request_shadow_kline" in run, (
+            "柜台源下没订天勤影子序列 —— 没有末根可播")
+        assert "_seed_live_tail" in run, "`_subscribe` 没调用播种"
+
+        # ⑤ 柜台 api 的入口：同一根 bar 播两次，第二次返回 False
+        from ttrade.broker_api import BrokerApi
+
+        class _FakeMd:
+            def last(self, ins):
+                return {}
+
+        class _FakeHub:
+            md = _FakeMd()
+            trader = None
+
+        api = BrokerApi(spec=None, feed="ctp", hub=_FakeHub(),
+                        history=lambda *a: pd.DataFrame())
+        api._main["rb"] = "rb2701"
+        # 先按真实顺序建出序列（`get_kline_serial` 是引擎唯一的入口）
+        ser0 = api.get_kline_serial("KQ.m@SHFE.rb", 300, 10)
+        assert ser0 is not None and len(ser0) == 0, "初始序列该是空表"
+        got = api.seed_live_tail("KQ.m@SHFE.rb", 300,
+                                 {"datetime": ts, "open": 3000.0, "high": 3005.0,
+                                  "low": 2990.0, "close": 3002.0,
+                                  "volume": 500.0, "oi": 1000.0})
+        assert got is True, "`BrokerApi.seed_live_tail` 没把末根播进 builder"
+        ser = api._serials.get(("KQ.m@SHFE.rb", "5m"))
+        assert ser is not None and len(ser) == 1, (
+            f"播种后序列没被 `_extend` 追加：{None if ser is None else len(ser)} 行")
+        assert abs(float(ser["open"].iloc[0]) - 3000.0) < 1e-9
+        assert api.seed_live_tail("KQ.m@SHFE.rb", 300,
+                                  {"datetime": ts, "open": 1.0, "high": 1.0,
+                                   "low": 1.0, "close": 1.0,
+                                   "volume": 1.0, "oi": 0}) is False, (
+            "`BrokerApi.seed_live_tail` 每轮都播 —— 会和柜台 tick 打架")
+
+        # ⑥ 时间戳口径：`shadow_tail()` 必须和 `bars_from_serial()` **同一根同一个
+        #    时刻**。天勤的 `datetime` 是 UTC 纳秒，直接 `pd.Timestamp(ns)` 会早
+        #    8 小时（日线变成前一天 16:00、5m 变成 01:05），于是 `seed_bar()` 建出
+        #    一根时间戳错位的独立 bar，再被 `_append()` 当成新 bar 追进序列。
+        ns = int((pd.Timestamp("2026-12-01 09:05") - pd.Timedelta(hours=8)).value)
+        ser = pd.DataFrame({
+            "datetime": [ns], "open": [3000.0], "high": [3005.0],
+            "low": [2995.0], "close": [3002.0], "volume": [500.0],
+            "open_oi": [1.0], "close_oi": [1000.0],
+        })
+
+        class _Ch:
+            ready = True
+
+            def peek(self, tq, dur, kind="k"):
+                return ser
+
+        mf = _MF.MarketFeed()
+        mf._source = "ctp"
+        mf._chans = {"tq": _Ch()}
+        want_ts = _TL.bars_from_serial(ser, "5m").index[-1]
+        got = mf.shadow_tail("KQ.m@SHFE.rb", 300)
+        assert got is not None, "`shadow_tail()` 没取到末根"
+        assert got["datetime"] == want_ts, (
+            f"`shadow_tail()` 的时间是 {got['datetime']}，而 `bars_from_serial()` "
+            f"是 {want_ts} —— 天勤 datetime 是 UTC 纳秒，必须走 `local_time()`")
+        assert got["datetime"] == pd.Timestamp("2026-12-01 09:05"), (
+            f"末根时间该是北京 09:05，实际 {got['datetime']}")
+
+        return ("天勤末根播种后 open 取 bar 起点、第一笔 tick 不重复计量、"
+                "同一根只播一次；天勤源不播；切柜台源会预热影子并投订阅；"
+                "`shadow_tail()` 时间戳与 `bars_from_serial()` 同一根同一时刻")
+
+    check("柜台源 T 半根：天勤末根播种 + 接缝不重复计量", _shadow_tail_seed)
+
+    def _shadow_patch():
+        """柜台源的「补到 T」：天勤影子在内存里补，**不写库、不抢 DuckDB 锁**。
+
+        用户 2026-12-01 定的解耦方案（C）：
+
+        - **喂信号**：补数据到 T，补到的段直接并进内存合成帧，不走
+          「`topup.save()` 写库 + `_qfq_base` 整份重读」。省一次全量重读，也不
+          受写锁影响（冲突时那条「库被别的连接锁着」会一直重试）；
+        - **保鲜库**：`_top_up()` 不再每轮调，交给数据管理页的盘后定时任务；
+        - **换月**：仍走写库 + 重读（`adj_factor` 要按新切换表全历史重刷），
+          一天一个品种最多一次。
+
+        这里钉四条：切出来的段对不对、三条守卫各自拦不拦得住、合成后的帧
+        还带不带 `live_is_adjusted`（带错了复权因子就少乘一次）、每轮不再补库。
+        """
+        import inspect
+
+        import pandas as pd
+
+        from ttrade import strategy_runner as _SR
+        from ttrade import tqlive as _TL
+        from ttrade import strategy_store as SStore
+
+        def _ns(dt):
+            """北京时间 → 天勤那种 UTC 纳秒（`tqlive.local_time()` 会 +8h 转回来）。"""
+            return int((pd.Timestamp(dt) - pd.Timedelta(hours=8)).value)
+
+        def _ser(times, px0):
+            n = len(times)
+            return pd.DataFrame({
+                "datetime": [_ns(t) for t in times],
+                "open": [px0 + i for i in range(n)],
+                "high": [px0 + i + 5 for i in range(n)],
+                "low": [px0 + i - 5 for i in range(n)],
+                "close": [px0 + i for i in range(n)],
+                "volume": [100.0] * n,
+                "open_oi": [1.0] * n,
+                "close_oi": [1.0] * n,
+            })
+
+        day = ["2026-11-26 00:00", "2026-11-27 00:00", "2026-11-30 00:00"]
+        base = pd.DataFrame({
+            "open": 2900.0, "high": 2905.0, "low": 2895.0, "close": 2900.0,
+            "volume": 50.0, "open_oi": 1.0, "close_oi": 1.0, "adj_factor": 1.0,
+        }, index=pd.to_datetime(day))
+        last = base.index[-1]
+
+        class _Feed:
+            source = "ctp"
+
+            def __init__(self, ser, ready=True):
+                self._ser, self._ready = ser, ready
+
+            def shadow_ready(self):
+                return self._ready
+
+            def peek_shadow_kline(self, tq, dur):
+                return self._ser
+
+        r = _SR.PortfolioRunner()
+        r._log_fn = lambda _m: None
+        st = _SR.SlotState(cfg=SStore.StrategyConfig(
+            sid="t-shadow", name="t-shadow", symbol="RB", exchange="SHFE",
+            period="1d", family="rule", rule_key="ma_cross"))
+        # 换月表用桩：真库里 RB 的切换日会影响这一项，而这里要验的是分支逻辑
+        r._switch_between = lambda *_a: False
+        r._feed_is_tq = False
+
+        # ① 正常：影子比库新一天，切出「库尾及之后」两根（含库尾，好替掉半根）
+        #    影子首根 close 必须≈库尾（2900），否则会被价差守卫拦下
+        r.feed = _Feed(_ser(day + ["2026-12-01 00:00"], 2898.0))
+        seg = r._shadow_segment(st, base)
+        assert not seg.empty, "影子明明比库新，却没切出补数段"
+        assert list(seg.index) == [pd.Timestamp("2026-11-30"),
+                                   pd.Timestamp("2026-12-01")], (
+            f"切出来的段不对：{list(seg.index)}")
+        assert "adj_factor" not in seg.columns, (
+            "补数段必须是不带因子的原始价 —— 带 adj_factor 会让下游少乘一次")
+
+        # ② 影子没连上 ⇒ 空，并且要写一行日志（不能静默用残数据）
+        r.feed = _Feed(_ser(day, 2898.0), ready=False)
+        r._shadow_notes = {}
+        logged = []
+        r._log_fn = logged.append
+        assert r._shadow_segment(st, base).empty, "影子没连上还给出补数段"
+        assert logged and "天勤影子未就绪" in logged[0], (
+            f"影子没连上时没写人话：{logged}")
+
+        # ③ 换月守卫（在 `_signal_frame` 层，三个源统一）：库尾之后有换月 ⇒
+        #    本根不算信号 + 催一次写库。天勤源同样要拦 —— C 之后它也没有盘中
+        #    写库了，库落后 + 换月 一样会外推出错的因子
+        r._log_fn = lambda _m: None
+        r.feed = _Feed(_ser(day + ["2026-12-01 00:00"], 2898.0))
+        tl = pd.DataFrame({
+            "open": 2901.0, "high": 2906.0, "low": 2896.0, "close": 2901.0,
+            "volume": 10.0, "open_oi": 1.0, "close_oi": 1.0,
+        }, index=pd.to_datetime(["2026-12-01 00:00"]))
+        calls = []
+        q_tab = []
+        r._switch_between = lambda *_a: (q_tab.append(1), True)[1]
+        r._maybe_switch_topup = lambda _st: calls.append(1) or True
+        r._shadow_notes = {}
+        r._switch_seen = {}
+        assert r._switch_guard(st, base, tl) is False, (
+            "库尾之后有换月还让这一根算信号 —— 接缝会出假跳空")
+        assert calls, "换月时没催「写库 + 重读」"
+        # 同一库尾 5 分钟内不重复查表（查表是 DuckDB IO，几十条策略每根 bar 一次）
+        r._switch_guard(st, base, tl)
+        assert len(q_tab) == 1, f"同一库尾反复查换月表：查了 {len(q_tab)} 次"
+        # 天勤源也要拦
+        r._feed_is_tq = True
+        r._switch_seen = {}
+        assert r._switch_guard(st, base, tl) is False, (
+            "天勤源没拦换月 —— 它也不再盘中写库了")
+        r._feed_is_tq = False
+        # 没有新增段就不用管（库已经保鲜到 T−1，live 不超出它）
+        r._switch_seen = {}
+        assert r._switch_guard(st, base, base) is True, (
+            "没有新增段还拦，策略会白停")
+
+        # ④ 价差守卫：切换表还没刷到这次换月，但价已经跳了 3.5% ⇒ 不补
+        r._switch_between = lambda *_a: False
+        calls.clear()
+        r.feed = _Feed(_ser(day + ["2026-12-01 00:00"], 3000.0))  # 首根 3002 vs 2900
+        r._shadow_notes = {}
+        assert r._shadow_segment(st, base).empty, (
+            "影子价比库尾高 3.5% 还补 —— 换月跳空会被当成真实涨跌算进因子")
+        assert calls, "价差对不上时没去催切换表刷新"
+
+        # ⑤ 天勤源不补（它自己的 live 本来就带历史，再叠一次会重复）
+        r._feed_is_tq = True
+        assert r._shadow_segment(st, base).empty, "天勤源不该走影子补数"
+        r._feed_is_tq = False
+
+        # ⑥ 合成后的帧**必须不带** `live_is_adjusted`：柜台序列的历史段是 qfq
+        #    （带标记），影子是原始价 —— 标记留着，下游 `merge_live` 就不乘
+        #    base 的复权因子，换月那里会少缩放一次
+        r.feed = _Feed(_ser(day + ["2026-12-01 00:00"], 2898.0))
+        r._shadow_notes = {}
+        live = pd.DataFrame({
+            "open": 2901.0, "high": 2906.0, "low": 2896.0, "close": 2901.0,
+            "volume": 10.0, "open_oi": 1.0, "close_oi": 1.0,
+            "adj_factor": 1.0,
+        }, index=pd.to_datetime(["2026-12-01 00:00"]))
+        live.attrs["live_is_adjusted"] = True
+        out = r._attach_shadow(st, base, live)
+        assert not out.attrs.get("live_is_adjusted"), (
+            "合成帧还带着 live_is_adjusted —— 复权因子会少乘一次")
+        # 库尾那根被影子的完整价覆盖，再乘上 base 的因子 0.9
+        b2 = base.copy()
+        b2["adj_factor"] = 0.9
+        m = _TL.merge_live(b2, out)
+        got = float(m.loc[pd.Timestamp("2026-11-30"), "close"])
+        assert abs(got - 2900.0 * 0.9) < 1e-6, (
+            f"重叠段没乘 base 的复权因子：{got:.2f}（期望 2610.00）")
+
+        # ⑦ `_top_up()` 不再每轮调：写库和 tick 抢 DuckDB 写锁，交给盘后定时任务
+        sub = inspect.getsource(_SR.PortfolioRunner._subscribe)
+        assert "self._top_up(" not in sub, (
+            "`_subscribe()` 还在每轮调 `_top_up()` —— 会和 tick 抢 DuckDB 写锁")
+        sig = inspect.getsource(_SR.PortfolioRunner._signal_frame)
+        assert "_attach_shadow" in sig, (
+            "`_signal_frame()` 没接上影子补数段 —— 柜台源下补不到 T")
+        core = inspect.getsource(_SR.PortfolioRunner._shadow_segment)
+        assert "SHADOW_PX_TOL" in core, "影子补数段缺价差守卫"
+        guard = inspect.getsource(_SR.PortfolioRunner._switch_guard)
+        assert "_switch_between" in guard, "换月守卫没查切换表"
+        assert "_maybe_switch_topup" in guard, "换月守卫没催写库"
+        frame = inspect.getsource(_SR.PortfolioRunner._signal_frame)
+        assert "_switch_guard" in frame, (
+            "`_signal_frame()` 没接换月守卫 —— 天勤源会在「库落后 + 换月」时算错")
+        sw = inspect.getsource(_SR.PortfolioRunner._maybe_switch_topup)
+        assert "trading_day()" in sw, (
+            "换月写库没按交易日节流 —— 会一天催很多次")
+
+        return ("补数段只切「库尾及之后」且不带因子；影子未就绪/价差>2% 都拦得住"
+                "并写人话；换月守卫在 `_signal_frame` 层对**三个源**统一生效、"
+                "按库尾缓存查表；合成帧不带 live_is_adjusted、重叠段照常乘因子；"
+                "`_subscribe` 不再每轮补库")
+
+    check("柜台源补到 T：天勤影子内存补数（不写库）+ 三条守卫", _shadow_patch)
 
     def _today_split():
         """上期所平今 / 平昨：今仓从 `TodayPosition` 认，别把 YdPosition 当昨仓。
@@ -18737,6 +19159,56 @@ def _run() -> tuple[bool, list[str]]:
         bt = _RP.make_bt(_RP.market_of(cfg), _RP.resolve_allow_short(cfg), cfg)
         out = CX.run(frames, _RP.cross_config(cfg, bt, period="1d"), bt)
         assert out.ok, out.error
+
+        # 🔴 冷启动理论仓 = 回测末笔手数（用户 2026-12-01 定稿）：
+        # 化工 SA 回测 112 手却显示 123 手，123 是「当前权重 ÷ 当前价 × 乘数」
+        # 现算出来的。这里先钉 helper 只认 to_result 的末笔整数手，再钉引擎
+        # 真的调用了它，而不是继续用 _mark_price 现算。
+        seed_pos = XL.backtest_terminal_positions(cfg, bt, frames)
+        assert seed_pos is not None, "回测末笔播种算不出来"
+        seed = {str(k): int((v or {}).get("lots", 0) or 0)
+                for k, v in seed_pos.items()}
+        assert XL.backtest_terminal_targets(cfg, bt, frames) == seed, \
+            "只取手数的薄封装和 backtest_terminal_positions 不一致"
+        term = {k: 0 for k in keys}
+        entry = {}
+        btres = CX.to_result(out, initial_cash=bt.initial_cash)
+        for t in (btres.trades or []):
+            k = str(getattr(t, "symbol", "") or "")
+            if k not in term:
+                continue
+            if bool(getattr(t, "open_position", False)):
+                term[k] = int(getattr(t, "direction", 0) or 0) * int(
+                    round(abs(float(getattr(t, "lots", 0) or 0))))
+                entry[k] = (float(getattr(t, "entry_price", 0) or 0),
+                            getattr(t, "entry_date", None))
+            else:
+                term[k] = 0
+        assert seed == term, f"末笔播种 {seed} ≠ 回测逐笔末态 {term}"
+        # 🔴 建仓价 / 建仓日也要一起播（用户 2026-12-01：截面腿的当日盈亏和
+        # 持仓盈亏按其余策略的口径显示）。少了这一半，`theo_day` 就只能被
+        # 「此刻」填，`_slot_pnl` 的两档基准永远判成「今天建的仓」。
+        for k, (epx, edate) in entry.items():
+            got = seed_pos.get(k) or {}
+            assert int(got.get("lots", 0) or 0) == term[k], f"{k} 手数不一致"
+            assert abs(float(got.get("entry_px", 0) or 0) - epx) < 1e-9, \
+                f"{k} 建仓价没带出来：{got.get('entry_px')} ≠ {epx}"
+            want_day = XL._td_of(edate)
+            assert want_day, f"{k} 建仓日折不出来"
+            assert str(got.get("entry_day", "") or "") == want_day, \
+                f"{k} 建仓日不一致：{got.get('entry_day')} ≠ {want_day}"
+            # 建仓日不许晚于最后一根 K 线的交易日（否则就是「未来建仓」）
+            assert want_day <= XL._td_of(out.weights.index[-1]), \
+                f"{k} 建仓日晚于末根 K 线：{want_day}"
+        w_last = out.weights.iloc[-1]
+        px_now = {k: float(frames[k]["close"].iloc[-1]) * 0.5 for k in keys}
+        mult_now = XL.CX.mult_vector(frames)
+        live_tg = XL.targets_from_weights(
+            w_last, [(k, 0) for k in keys], bt.initial_cash,
+            lambda k: px_now[k],
+            lambda k: float(mult_now.get(k, 1.0) or 1.0))
+        assert any(int(live_tg[k] or 0) != int(seed.get(k, 0) or 0) for k in keys), \
+            "现价折算与回测末笔一样，这条用例没有区分度"
         step = out.step
         last = ((len(out.weights) - 1) // step) * step
         want = out.weights.iloc[last]
@@ -18850,6 +19322,29 @@ def _run() -> tuple[bool, list[str]]:
         src3 = inspect.getsource(
             __import__("gui.portfolio_page", fromlist=["PortfolioPage"]).PortfolioPage._live_plan)
         assert "n_cross" not in src3
+        src4 = inspect.getsource(_SR.PortfolioRunner._cross_step)
+        assert "backtest_terminal_positions" in src4, "截面冷启动没读回测末笔"
+        assert "bt_targets is None" in src4, "回测末笔播种没有做成一次性"
+        # 用户 2026-12-01 定稿的最小闭环：回测末笔直接落成 based_target，
+        # 之后只发 target−based_target，发单成功再把 target 赋回 based_target。
+        seed_block = src4.split("if x.bt_targets is None:", 1)[1] \
+                         .split("sig = x.frame_sig()", 1)[0]
+        assert "s.based_target = want" in seed_block and "s.based = True" in seed_block, \
+            "回测末笔没落成发单基线，下一轮 delta 会误发"
+        assert "s.theo_px = px0" in seed_block and "s.theo_src = THEO_BT" in seed_block, \
+            "冷启动没把回测那一笔的建仓价/建仓日落进理论值，两档基准会退化成一档"
+        assert "s.theo_day = day0" in seed_block, \
+            "冷启动没落建仓日，当日盈亏会按「今天建的仓」算"
+        assert "x.sched_day = sched_td" in seed_block, \
+            "播种后没记当天已算过，下一 tick 会被现算覆盖"
+        cold_block = src4.split("if x.sig is None:", 1)[1] \
+                         .split("elif x.sched_day", 1)[0]
+        assert "sched_td = td" in cold_block, \
+            "冷启动晚于调仓时刻时没记当天，下一 tick 会重算现价手数"
+        _pp = __import__("gui.portfolio_page", fromlist=["PortfolioPage"]).PortfolioPage
+        src5 = inspect.getsource(_pp._render_child)
+        assert "回测最后一笔仍持仓的手数" in src5, \
+            "组合页 tooltip 还在说按权重和现价折手数"
 
         # 🔴 回测手数也要取整（用户 2026-11-25），且回测 / 实盘共用同一个
         # round_lots（定义在 cross.py，cross_live 只是别名导出）—— 两处各写
@@ -18858,15 +19353,105 @@ def _run() -> tuple[bool, list[str]]:
         assert "round_lots = CX.round_lots" in inspect.getsource(XL)
         # ML 缺产物不该显示成红色「错误」（用户 2026-11-25「ML 截面加载显示
         # 错误」）—— 组合页状态列要把它归到「待训练」
-        _pp = __import__("gui.portfolio_page", fromlist=["PortfolioPage"]).PortfolioPage
         _status_src = inspect.getsource(_pp._render)
         assert "待训练" in _status_src and "训练产物" in _status_src
         return (f"合成 6 品种 / 420 根，回测第 {last} 行权重与实盘逐位相同（maxΔ={d:g}）；"
                 f"2 品种（maxΔ={d2:g}）也能跑；非调仓日仍持仓且贴住回测最后一根"
                 f"（maxΔ={d_full:g}）；"
+                f"回测末笔播种 {seed} 与逐笔末态全等、建仓价 / 建仓日同步带出、"
+                f"现价折算确有差异（有区分度）；"
                 "筛池暂存、手数四舍五入、不支持口径拦截、引擎接线四项均通过")
 
     check("截面实盘：权重逐位对齐回测 + 手数 / 筛池 / 接线", _cross_live_weights)
+
+    def _cross_leg_pnl_two_tier():
+        """截面腿的「当日盈亏 / 持仓盈亏」必须走**其余策略那两档基准**。
+
+        用户 2026-12-01：截面策略的当日盈亏和持仓盈亏要和其余策略一个算法，
+        而且现场看（股指期货截面对冲2 的 IC / IF 两条腿）两个数字**一模一样**，
+        明显不对。
+
+        根因：`_cross_leg_state` → `_sync_theo_entry` → `_put_theo(..., "sig")`
+        把 `theo_day` 写成「此刻的交易日」、`theo_px` 写成「此刻的现价」，于是
+        `_slot_pnl` 里 `theo_day == _day_td()` 恒成立 ⇒ 两档基准退化成一档。
+
+        修法两半，这里都钉住：
+          ① 冷启动把回测那一笔的**真实建仓价 / 建仓日**播进去（`THEO_BT` 档）；
+          ② `bt` 和 `sig` 同档 ⇒ 同向时 `_sync_theo_entry` 盖不掉它；真翻向
+             （sig 变了）才允许用现价重记 —— 那确实是新开的一仓。
+        """
+        from ttrade import daylimit as _DL
+        from ttrade import strategy_runner as _R
+        from ttrade import strategy_store as _SS
+        from ttrade.tqlive import AccountSpec
+
+        # ① 档位：bt 不能比 sig 低，否则每拍都被现价刷掉；也不能高过 order，
+        #    真发出委托时价格必须能升上去
+        assert _R._THEO_RANK[_R.THEO_BT] >= _R._THEO_RANK[_R.THEO_SIG], \
+            "bt 档比 sig 还低，建仓价每拍都会被现价覆盖"
+        assert _R._THEO_RANK[_R.THEO_BT] < _R._THEO_RANK[_R.THEO_ORDER], \
+            "bt 档比 order 还高，真成交价改不动理论建仓价了"
+
+        spec = AccountSpec(name="__selftest_xleg__", kind="sim")
+        run = _R.PortfolioRunner(spec)
+        run.add(_SS.StrategyConfig(
+            sid="__xleg", name="截面腿盈亏自检", symbol="RB", exchange="SHFE",
+            period="1d", family="factor", factor_mode="single",
+            factor_keys=["rev_5"], account=spec.name))
+        st = run._slots["__xleg"]
+        st.underlying = "SHFE.rb2701"
+        # 冷启动播过种的样子：回测末笔 −4 手，建仓价 1180，建仓日是很多天前
+        st.target = -4
+        st.based_target = -4
+        st.theo_lots, st.theo_lots_sig, st.theo_lots_src = 4, -1, _R.THEO_BT
+        st.theo_px, st.theo_day = 1180.0, "2000-01-03"
+        st.theo_sig, st.theo_src = -1, _R.THEO_BT
+        run._today_realized_from_backtest = lambda s, t="": (0.0, "")
+
+        class _Q:
+            last_price = 1200.0
+            pre_close = 1000.0
+
+        run._contract_quote = lambda sym: _Q()      # noqa: ARG005
+        mult = run._volume_multiple(st)
+        assert mult > 0, "RB 的乘数读不到"
+
+        # ② 同向：`_cross_leg_state` 每拍都会用现价 1200 来「兜底」，必须被挡住
+        run._sync_theo_entry(st, 1200.0)
+        assert abs(float(st.theo_px) - 1180.0) < 1e-9, \
+            f"bt 档的建仓价被 _sync_theo_entry 刷成了现价：{st.theo_px}"
+        assert st.theo_day == "2000-01-03", \
+            f"bt 档的建仓日被刷成了今天：{st.theo_day}"
+
+        px, day, pos, note = run._slot_pnl(st)
+        assert abs(px - 1200.0) < 1e-9, f"品种价格要取最新价：{px}"
+        pos_want = (1200.0 - 1180.0) * -4 * mult
+        assert abs(pos - pos_want) < 1e-6, \
+            f"截面腿的持仓盈亏要按回测建仓价算：{pos} ≠ {pos_want}（{note}）"
+        day_want = (1200.0 - 1000.0) * -4 * mult          # 隔夜仓 ⇒ 昨收 1000
+        assert abs(day - day_want) < 1e-6, \
+            f"截面腿的当日盈亏要按昨收盯市：{day} ≠ {day_want}（{note}）"
+        assert abs(day - pos) > 1e-6, \
+            "截面腿的当日盈亏又和持仓盈亏一样了 —— 两档基准退化成一档"
+
+        # ③ 真翻向：sig 变了 ⇒ 允许用现价重记（新开的一仓），并记成今天
+        st.target = 4
+        run._sync_theo_entry(st, 1210.0)
+        assert abs(float(st.theo_px) - 1210.0) < 1e-9, \
+            f"翻向之后建仓价该按此刻的价重记：{st.theo_px}"
+        assert st.theo_day == _DL.trading_day(), \
+            f"翻向之后建仓日该是今天：{st.theo_day}"
+        # 翻向之后当日 ≡ 持仓（就是「今天建的仓」那一档，和其余策略一致）
+        _px4, day4, pos4, _n4 = run._slot_pnl(st)
+        assert abs(day4 - pos4) < 1e-6, \
+            f"今天建的仓当日盈亏必须等于持仓盈亏：day {day4} vs pos {pos4}"
+
+        return (f"bt 档不被 sig 覆盖（建仓价 1180 / 建仓日 2000-01-03 保持住）；"
+                f"隔夜仓当日盈亏 {day:,.0f} ≠ 持仓盈亏 {pos:,.0f}；"
+                f"翻向后建仓价重记 1210 且两档合一")
+
+    check("截面腿的当日 / 持仓盈亏走两档基准（不再同值）", _cross_leg_pnl_two_tier)
+
 
     def _cross_risk_vol_rebalance_row():
         """风险平价的波动率必须和分数取**同一根调仓行**（用户 2026-11-30）。

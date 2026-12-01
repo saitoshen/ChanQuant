@@ -417,6 +417,12 @@ class _Chan:
     # ---- 状态 ----
 
     @property
+    def api(self):
+        """底层 `TqApi` / `BrokerApi`（只给「影子行情」这类旁路读，别拿去下单）。"""
+        with self._cond:
+            return self._api
+
+    @property
     def ready(self) -> bool:
         return self._api is not None
 
@@ -624,7 +630,11 @@ class MarketFeed:
             save_settings(cfg)
         for ch in stale:
             ch.close()
-        return self.chan(source).start()
+        ok = self.chan(source).start()
+        # 柜台源：顺带把**天勤影子**通道连上（后台，不阻塞切换）。
+        # 只为了补 T 那根没走完的 bar，见 `seed_live_tail` 那段注释。
+        self.warm_shadow()
+        return ok
 
     def set_account(self, source: str, name: str) -> bool:
         """指定某个源用账户表里的哪个账户，顺带重连。"""
@@ -669,6 +679,137 @@ class MarketFeed:
             chans = list(self._chans.values())
         for ch in chans:
             ch.close()
+
+    # ---- 天勤影子行情（柜台源下补 T 那根没走完的 bar） ----
+    #
+    # 🔴 为什么需要（2026-12-01 用户）：天勤是 websocket 订阅，能订 tick / 5m /
+    # 1h / 1d，`get_kline_serial` 的末根是**服务端从 bar 起点**攒出来的；
+    # CTP / 融航只能订 tick，bar 由 `_BarBuilder` **从订阅那一刻**才开始攒。
+    # 于是柜台源下 T 那根是残的：5m 缺启动前那几分钟，日线更狠 —— 早上启动
+    # 就整段夜盘都没了、`open` 直接变成启动价。
+    #
+    # 所以柜台源要额外挂一条**天勤纯行情**序列（只要 `TqAuth`，不占资金账户），
+    # 只取它的末根给柜台 builder 播种。历史段一律不用它（口径会混）。
+
+    SHADOW_SOURCE = "tq"
+
+    def shadow_ready(self) -> bool:
+        """天勤影子通道连上没有。"""
+        if self.source == self.SHADOW_SOURCE:
+            return True                     # 当前源就是天勤，影子=本体
+        ch = self._chans.get(self.SHADOW_SOURCE)
+        return ch is not None and ch.ready
+
+    def warm_shadow(self) -> None:
+        """后台把天勤纯行情通道连上（柜台源下才需要）。
+
+        🔴 必须后台：`TqApi` 登录要 3~4 秒，放主线程会把「切行情源」卡成假死。
+        失败不抛 —— 影子连不上只是退化回「T 半根不全」，不该影响交易。
+        """
+        if self.source == self.SHADOW_SOURCE or self.shadow_ready():
+            return
+
+        def _run() -> None:
+            try:
+                self.chan(self.SHADOW_SOURCE).start()
+            except Exception:                    # noqa: BLE001
+                pass
+
+        threading.Thread(target=_run, daemon=True,
+                         name="feed-shadow-warm").start()
+
+    def request_shadow_kline(self, tq: str, duration_sec: int,
+                             length: int = 300) -> None:
+        """投递一条天勤订阅请求（非阻塞）。影子没连上就什么也不做。"""
+        ch = self._chans.get(self.SHADOW_SOURCE)
+        if ch is None or not ch.ready:
+            return
+        try:
+            ch.request(tq, int(duration_sec), int(length), "k")
+        except Exception:                        # noqa: BLE001
+            pass
+
+    def shadow_tail(self, tq: str, duration_sec: int):
+        """天勤影子序列的**末根**（正在走的 T），归一化成内部口径；拿不到 → None。
+
+        列名按 tq 原始序列取（`open/high/low/close/volume/close_oi`），
+        时间从 `datetime` 纳秒列转 —— 天勤的序列是 RangeIndex，没有时间索引。
+        """
+        if self.source == self.SHADOW_SOURCE:
+            return None                  # 天勤源自带完整 T，无需影子
+        ch = self._chans.get(self.SHADOW_SOURCE)
+        if ch is None or not ch.ready:
+            return None
+        try:
+            ser = ch.peek(tq, int(duration_sec), "k")
+            if ser is None or not len(ser):
+                return None
+            row = ser.iloc[-1]
+            ns = int(row.get("datetime") or 0)
+            if ns <= 0:
+                return None
+            # 🔴 天勤的 `datetime` 是 **UTC 纳秒**，必须走 `local_time()` 换成北京
+            # 时间（+8h）—— 和 `tqlive.bars_from_serial()` 完全同一个口径。
+            # 直接 `pd.Timestamp(ns)` 拿到的是 UTC 时刻：日线会变成**前一天
+            # 16:00**、5m 会变成 01:05 而不是 09:05。后果不是「差一点」而是
+            # `_BarBuilder.seed_bar()` 建出一根**时间戳错位的独立 bar**，再被
+            # `_append()` 当成新 bar 追加进柜台序列 —— 序列里插进一根鬼 bar。
+            # 2026-12-01 补。
+            from ttrade.tqfetch import local_time
+
+            ts = local_time([ns])[0]
+            o = float(row.get("open") or 0.0)
+            h = float(row.get("high") or 0.0)
+            lo = float(row.get("low") or 0.0)
+            c = float(row.get("close") or 0.0)
+            if c <= 0 or o <= 0:
+                return None
+            return {
+                "datetime": ts,
+                "open": o, "high": h, "low": lo, "close": c,
+                "volume": float(row.get("volume") or 0.0),
+                "oi": float(row.get("close_oi") or row.get("open_oi") or 0.0),
+            }
+        except Exception:                        # noqa: BLE001
+            return None
+
+    def peek_shadow_kline(self, tq: str, duration_sec: int):
+        """取天勤影子的**整条**活序列（没订上 / 没连 → None）。不阻塞。
+
+        和 `shadow_tail()` 的区别：那个只要末根（补 T 半根），这个要**全段**
+        （柜台源下当历史基底用，见 `strategy_runner._shadow_segment`）。
+        """
+        if self.source == self.SHADOW_SOURCE:
+            return None                  # 天勤源自己就是本体，别绕一圈
+        ch = self._chans.get(self.SHADOW_SOURCE)
+        if ch is None or not ch.ready:
+            return None
+        try:
+            return ch.peek(tq, int(duration_sec), "k")
+        except Exception:                        # noqa: BLE001
+            return None
+
+    def seed_live_tail(self, tq: str, duration_sec: int) -> bool:
+        """柜台源：用天勤影子末根给当前这根 bar 播种。返回有没有真播。
+
+        天勤源直接返回 False（它自己的末根就是全的，不要去覆盖）；影子没连上
+        也返回 False —— 调用方据此在日志里写「T 半根不完整」。
+        """
+        if self.source == self.SHADOW_SOURCE:
+            return False
+        ch = self._chans.get(self.source)
+        if ch is None or not ch.ready:
+            return False
+        seed = getattr(ch.api, "seed_live_tail", None)
+        if seed is None:
+            return False
+        bar = self.shadow_tail(tq, duration_sec)
+        if bar is None:
+            return False
+        try:
+            return bool(seed(tq, duration_sec, bar))
+        except Exception:                        # noqa: BLE001
+            return False
 
     # ------------------------------------------------------------------ 转发
 

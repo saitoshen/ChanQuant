@@ -289,12 +289,16 @@ def atr(df: pd.DataFrame, n: int = 14) -> float:
 
 # ------------------------------------------------------------------ 状态
 
-#: 理论建仓价的三个来源，值越大越可信（见 `SlotState.theo_src`）。
+#: 理论建仓价的四个来源，值越大越可信（见 `SlotState.theo_src`）。
 #: `order` —— 策略实际下发的限价（对手价，已含滑点）；
 #: `ib`    —— K 线内触发价（`ib_entry_long/short`）；
-#: `sig`   —— 没有委托可查时按信号序列倒推的「下一根开盘 + 成本」。
-THEO_SIG, THEO_IB, THEO_ORDER = "sig", "ib", "order"
-_THEO_RANK = {THEO_SIG: 1, THEO_IB: 2, THEO_ORDER: 3}
+#: `sig`   —— 没有委托可查时按信号序列倒推的「下一根开盘 + 成本」；
+#: `bt`    —— 截面腿冷启动：回测最后一笔仍持仓那一笔的建仓价 / 建仓日。
+#:           和 `sig` 同档（都是「推断值」），但同向不许被 `sig` 覆盖 ——
+#:           截面腿每拍都会跑一次 `_sync_theo_entry`，档位一样高才能挡住它把
+#:           建仓价刷成「此刻的现价」。真发出委托照样升到 `order`。
+THEO_SIG, THEO_IB, THEO_ORDER, THEO_BT = "sig", "ib", "order", "bt"
+_THEO_RANK = {THEO_SIG: 1, THEO_BT: 1, THEO_IB: 2, THEO_ORDER: 3}
 
 
 def _as_float_seq(v, n: int):
@@ -1059,6 +1063,9 @@ class PortfolioRunner:
         self._top_try: dict[tuple[str, str, str], float] = {}
         # 每轮 tick 允许多少次补库 IO，见 `TOPUP_PER_TICK`
         self._topup_left = TOPUP_PER_TICK
+        #: 当前行情源是不是天勤。柜台源（CTP / 融航）要额外挂天勤影子补历史，
+        #: 这个标记在 `_subscribe()` 里维护，`_shadow_segment()` 靠它分流。
+        self._feed_is_tq = True
         # (品种_交易所@周期) -> 上次真去订阅/维护的时刻。日线截面腿按
         # `DAILY_CROSS_POLL_SEC` 节流，中间 tick 只读活引用，不重复 IO
         self._sub_at: dict[str, float] = {}
@@ -1888,15 +1895,12 @@ class PortfolioRunner:
         order = _due() if callable(_due) else list(self._slots.values())
         for st in order:
             if not st.running:
-                # 停机**不等于**不补数据。补库只依赖那条订阅，和策略在不在跑无关；
-                # 而库里停在几天前，回测、详情页、下次启动读到的全是旧数据。
-                # 2026-11-17 的现场就是这样：IF 在 11:45 被拒单停机，之后补库
-                # 也一起停了，5m 库一直卡在 11-10。
-                try:
-                    if self._skey(st.cfg) in self._klines:
-                        self._top_up(st)
-                except Exception:  # noqa: BLE001
-                    pass
+                # 🔴 2026-12-01 起停机策略也**不再**顺手补库：`topup.save()` 会和
+                # tick 抢 DuckDB 写锁，几十条策略轮着来的时候写锁冲突不断，日志
+                # 里那条「库被别的连接锁着」一整天在重试。库的保鲜交给数据管理
+                # 页的盘后定时补数；盘中要「补到 T」由 `_shadow_segment()` 在内存
+                # 里做（不写库）。换月那种必须重刷全历史因子的，走
+                # `_maybe_switch_topup()`，一天一次。
                 continue
             if done >= SIG_BUDGET_MAX or spent >= SIG_BUDGET_SEC:
                 # 这一轮时间预算（或条数硬上限）用完了。重算分摊到后面几轮，
@@ -2086,16 +2090,80 @@ class PortfolioRunner:
         # 2026-11-23 棕榈油就是这样拿到别人订的 1h 序列、日线策略按小时线算信号。
         self.feed.request_kline(tq, dur, length)
         self.feed.request_quote(tq)
+        # 🔴 柜台源额外订一条**天勤影子**序列（2026-12-01 用户）：CTP / 融航只能
+        # 订 tick，bar 是 `_BarBuilder` 从订阅那一刻才开始攒的，所以 T 那根缺了
+        # 启动之前那一段 —— 5m 缺几分钟，日线直接缺掉整段夜盘、`open` 变成
+        # 启动价。天勤能订 5m / 1h / 1d 且末根是服务端从 bar 起点攒的，用它播种。
+        # 纯行情通道、只要 `TqAuth`，不占资金账户，也不写库。
+        self._feed_is_tq = (str(getattr(self.feed, "source", "tq") or "tq") == "tq")
+        if not self._feed_is_tq:
+            self.feed.request_shadow_kline(tq, dur, length)
         kl = self.feed.peek_kline(tq, dur)
         if kl is not None:
             # 只缓存拿得到的：没回填时 `_klines` 不写空值，否则上面那句
             # `if key in self._klines` 会以为「已经订好了」，再也不重试
             self._klines[key] = kl
+            self._seed_live_tail(st, tq, dur, kl)
         q = self.feed.peek_quote(tq)
         if q is not None:
             self._quotes[key] = q
-        self._top_up(st)
+        # 🔴 `_top_up()` 2026-12-01 起**不再每轮调**（用户定）：补历史交给
+        # ① 内存：`_shadow_segment()` 用天勤影子把库尾补到 T，不写库；
+        # ② 保鲜库：数据管理页那个盘后定时补数；
+        # ③ 换月：`_maybe_switch_topup()` 当天一次，写库 + 重读。
+        # `topup.save()` 会和 tick 抢 DuckDB 写锁，写锁冲突时那条
+        # 「库被别的连接锁着」会一整天反复重试。
         self._ensure_live_data(st)
+
+    def _seed_live_tail(self, st: SlotState, tq: str, dur: int, kl) -> None:
+        """柜台源：用天勤影子末根给当前这根 bar 播种（同一根 bar 只播一次）。
+
+        🔴 只在柜台源做。天勤源的 `get_kline_serial` 末根本来就是服务端从 bar
+        起点攒的，再覆盖一遍纯属多余，还会把天勤那份更高的精度打掉。
+
+        节流两层：
+        - **成功**：按「序列末根的纳秒」记，同一根 bar 只播一次（`seed_bar`
+          自己也有 `_seeded` 兜底，这里少取一次 `shadow_tail`）；
+        - **失败**：30 秒再试。影子通道要后台登录（3~4 秒），刚切源那几轮
+          必然拿不到，不能每个 tick 都白问一遍。
+        """
+        if getattr(self, "_feed_is_tq", True):
+            return
+        key = self._skey(st.cfg)
+        rec = getattr(self, "_tail_seed", None)
+        if rec is None:
+            rec = self._tail_seed = {}
+        try:
+            cur_ns = int(kl["datetime"].iloc[-1])
+        except Exception:                        # noqa: BLE001
+            return
+        if not cur_ns:
+            return
+        now = time.time()
+        done_ns, done_at = rec.get(key, (0, 0.0))
+        if done_ns == cur_ns:
+            return                               # 这根 bar 已经播过
+        if done_ns == 0 and now - done_at < 30.0:
+            return                               # 上次没播成，等影子就绪
+        try:
+            ok = bool(self.feed.seed_live_tail(tq, dur))
+        except Exception as exc:                 # noqa: BLE001
+            ok = False
+            self._log(f"{st.title()}：T 半根播种失败（{type(exc).__name__}: {exc}）")
+        rec[key] = (cur_ns if ok else 0, now)
+        notes = getattr(self, "_tail_note", None)
+        if notes is None:
+            notes = self._tail_note = {}
+        if ok:
+            if notes.pop(key, None):
+                self._log(f"{st.title()}：天勤影子恢复，T 半根已补齐")
+            return
+        msg = (f"行情源是{self._feed_label()}且天勤影子行情未就绪 —— "
+               f"T 那根 {st.cfg.period} bar 只有订阅之后的 tick"
+               "（日线会缺掉整段夜盘）。天勤通道恢复后自动补齐")
+        if notes.get(key) != msg:
+            notes[key] = msg
+            self._log(f"{st.title()}：{msg}")
 
     def _ensure_live_data(self, st: SlotState) -> None:
         """启动时检查这条策略用到的行情 / 因子数据够不够新。
@@ -2304,6 +2372,12 @@ class PortfolioRunner:
         st.theo_lots, st.theo_lots_sig, st.theo_lots_src = 0, 0, ""
         # 方向变了才记建仓价；同向不加价（`_put_theo` 的同级不覆盖规则）。
         # 父那一轮算失败时 df 可能是 None —— 此时仍能拿合约最新价记一笔
+        #
+        # 🔴 冷启动播种过的腿（`theo_src == "bt"`）在这里**不会被盖掉**：`bt`
+        # 和 `sig` 同档，`_put_theo` 的「同档不覆盖」正好挡住这一句，建仓价
+        # 保持回测那一笔的真实值。真翻向（sig 变了）才允许用现价重记 —— 那确实
+        # 是新开的一仓。2026-12-01 之前这里没有档位保护，每拍都把建仓价刷成
+        # 现价、建仓日刷成今天，`_slot_pnl` 的两档基准就永远退化成一档。
         px = (self._mark_price(st, df) if df is not None and len(df)
               else self._last_px(st.underlying))
         self._sync_theo_entry(st, px)
@@ -2493,6 +2567,10 @@ class PortfolioRunner:
             sched_td = ""
             if x.sig is None:
                 allowed = True          # 冷启动：先按回测末态播种理论仓
+                # 冷启动发生在调仓时刻**之后**时也要记下今天已算过，否则下一 tick
+                # 会被当成「今天还没调仓」重新现算，把刚播种的回测末笔覆盖掉。
+                if at >= want:
+                    sched_td = td
             elif x.sched_day != td:
                 if at >= want:
                     allowed = True
@@ -2535,6 +2613,75 @@ class PortfolioRunner:
                 if s.running:
                     self._note_once(s, why)
             return
+        # 🔴 冷启动理论仓 = 回测末笔手数（用户 2026-12-01 定稿）。
+        # 以前这里直接用 `targets_from_weights(w, ..., _mark_price(...))` 现算，
+        # 而现价 / 杠杆 / 调仓行在盘中都会飘：化工 SA 回测末笔 112 手，界面按
+        # w=-0.609 + 当前价折出 123 手，用户看到的就是「理论仓不对」。
+        # 只在 CrossLive 建好后播种一次；播完把 at_row 钉在当前行，下一 tick
+        # 不会因 frame_sig 变化又重算；真到下一个调仓行才允许改 target。
+        if x.bt_targets is None:
+            s1, s2, extra = self._cross_other_frames(
+                x.cfg, cross_live.union_index(frames))
+            seed = cross_live.backtest_terminal_positions(
+                x.cfg, x.bt, frames,
+                step1_frames=s1, step2_frames=s2,
+                factor_extra=extra, timing_extra=extra)
+            if seed is not None:
+                x.bt_targets = {str(k): int((v or {}).get("lots", 0) or 0)
+                                for k, v in seed.items()}
+                x.bt_at = pd.Timestamp.now()
+                applied = 0
+                overnight = 0
+                today_td = daylimit.trading_day()
+                for s in sts:
+                    key = s.cfg.key()
+                    if key not in seed:
+                        continue
+                    info = seed.get(key) or {}
+                    want = int(info.get("lots", 0) or 0)
+                    prev = int(s.target or 0)
+                    s.target = want
+                    # 用户 2026-12-01 定稿的最小闭环：回测末笔直接落成发单基线。
+                    # 理论仓取这个已播种值；下一次真调仓发 target−based_target，
+                    # 发单成功后由 `_rebalance` 把 target 赋回 based_target。
+                    s.based_target = want
+                    s.based = True
+                    s.theo_lots = abs(want)
+                    s.theo_lots_sig = 1 if want > 0 else (-1 if want < 0 else 0)
+                    s.theo_lots_src = THEO_BT
+                    s.sig_ok = True
+                    # 🔴 建仓价 / 建仓日也一并落成**回测那一笔的真实值**（用户
+                    # 2026-12-01：「当日盈亏和持仓盈亏要按其余策略的方式显示」）。
+                    # 以前这里什么都不写，留给 `_sync_theo_entry` 用「此刻的现价 +
+                    # 今天的交易日」补 —— 于是 `_slot_pnl` 里「这笔仓是不是今天
+                    # 建的」恒判「是」，两档基准退化成一档，两个数字一模一样。
+                    px0 = float(info.get("entry_px", 0.0) or 0.0)
+                    day0 = str(info.get("entry_day", "") or "")
+                    if want and px0 > 0:
+                        s.theo_px = px0
+                        s.theo_day = day0
+                        s.theo_sig = 1 if want > 0 else -1
+                        s.theo_src = THEO_BT
+                        # 建仓日不是今天 ⇒ 这一腿算隔夜仓，当日盈亏按昨收盯市
+                        if day0 and day0 < today_td:
+                            overnight += 1
+                    else:
+                        # 这一腿回测末态是空仓：理论仓 0，建仓价一起清掉
+                        s.theo_px, s.theo_day, s.theo_sig, s.theo_src = \
+                            0.0, "", 0, ""
+                    if want != prev:
+                        applied += 1
+                if sched_td:
+                    x.sched_day = sched_td
+                x.due(frames)          # 只为拿到 x.row，随后钉住当前调仓行
+                if x.row is not None:
+                    x.at_row = x.row
+                x.sig = x.frame_sig()
+                x.last_calc_at = pd.Timestamp.now()
+                self._diagw("XSEC", f"{x.cfg.title()}：按回测末笔播种理论仓 "
+                                    f"{applied} 条腿（不再按现价折算）；"
+                                    f"{overnight} 条是隔夜仓（当日盈亏按昨收）")
+                return
         sig = x.frame_sig()
         if sig == x.sig:
             return                              # 一篮子一根 bar 只算一次
@@ -2582,6 +2729,9 @@ class PortfolioRunner:
             new = int(target.get(key, prev))
             if new != prev:
                 s.target = new
+                # 回测末笔播种只管冷启动那一次；后面真调仓了就不再是 bt 档
+                if str(getattr(s, "theo_lots_src", "") or "") == THEO_BT:
+                    s.theo_lots_src = ""
                 changed += 1
                 prog = getattr(x.cfg, "note", "") or ""
                 self._diagw("XTG", f"{x.cfg.title()}{prog}：{key} "
@@ -3039,6 +3189,206 @@ class PortfolioRunner:
             self._qfq_base.clear()
             self._log("本地行情库有更新，已重读前复权历史（不用重启程序）")
 
+    #: 影子补数段与库尾的价格容差（相对差）。超了就当「口径对不上」，不补。
+    SHADOW_PX_TOL = 0.02
+
+    def _shadow_note(self, st: SlotState, msg: str) -> None:
+        """同一个原因只说一次（换成别的原因才再说）。"""
+        key = self._skey(st.cfg)
+        rec = getattr(self, "_shadow_notes", None)
+        if rec is None:
+            rec = self._shadow_notes = {}
+        if rec.get(key, "") == msg:
+            return
+        rec[key] = msg
+        if msg:
+            self._log(f"{st.title()}：{msg}")
+
+    def _switch_between(self, sym: str, ex: str, after) -> bool:
+        """`after` 之后（不含）有没有发生过主力换月。"""
+        try:
+            from ttrade import tqstore
+
+            sw = tqstore.load_switch(sym, ex)
+        except Exception:                        # noqa: BLE001 - 读不到表就不拦
+            return False
+        if sw is None or not len(sw) or "switch_date" not in sw.columns:
+            return False
+        try:
+            ds = pd.to_datetime(sw["switch_date"], errors="coerce").dropna()
+            if ds.empty:
+                return False
+            return bool((ds > pd.Timestamp(after)).any())
+        except Exception:                        # noqa: BLE001
+            return False
+
+    def _maybe_switch_topup(self, st: SlotState) -> bool:
+        """换月那一下只能写库 + 重读：`adj_factor` 要对**整段历史**重刷。
+
+        一天一个品种最多催一次。补完之后 `_refresh_db_stamp()` 靠库 mtime 让
+        `_qfq_base` 作废，下一次 `_signal_frame` 自然读到新的因子链。
+        """
+        if is_stock(st.cfg.symbol, st.cfg.exchange):
+            return False
+        key = f"{st.cfg.symbol}_{st.cfg.exchange}"
+        rec = getattr(self, "_switch_topup", None)
+        if rec is None:
+            rec = self._switch_topup = {}
+        today = daylimit.trading_day()
+        if rec.get(key) == today:
+            return False
+        rec[key] = today
+        src = topup.source_of(st.cfg.period)
+        if src not in topup.SOURCE_PERIODS:
+            return False
+        live_data.SupplementThread.get().submit(
+            st.cfg.symbol, st.cfg.exchange,
+            {"price_tq": True, "price_period": src}, log=self._log)
+        self._log(f"{st.title()}：库尾之后有换月 —— 叫天勤写库并按新切换表重刷"
+                  "复权因子（这一轮走写库 + 重读，之后恢复内存补数）")
+        return True
+
+    def _shadow_segment(self, st: SlotState, base: pd.DataFrame) -> pd.DataFrame:
+        """柜台源：天勤影子里「库尾及之后」那一段，给 `merge_live` 当历史基底。
+
+        🔴 为什么要它（2026-12-01 用户）：柜台只能订 tick，`BrokerApi._seed()`
+        灌进序列的历史是**启动那一刻**从库里读的。库要是没到 T−1（前一天盘后
+        补数没跑 / 失败了 / 写锁被占），这段缺口以前只能靠 `topup.save()` 写库
+        再整份重读来补 —— 那要抢 DuckDB 写锁，写锁冲突时 `_top_err` 会一整天
+        反复重试「库被别的连接锁着」。
+
+        而天勤影子序列本来就连着「到 T−1 的历史 + T 半根」，从内存里切一段
+        接上就行：**不写库、不重读、不碰锁**。
+
+        **三条守卫**（任一不过就返回空表，退回老行为并写一行日志）：
+
+        ① 影子没连上 / 没订上这个合约 ⇒ 空；
+        ② 库尾之后发生过**换月** ⇒ 空。换月要把整段历史的 `adj_factor` 按切换表
+           重算，只在内存补一段会在接缝处造一次假跳空，这种躲不掉，只能写库；
+        ③ 影子段和库尾的重叠处价格对不上（相对差 > `SHADOW_PX_TOL`）⇒ 空。这一条
+           兜「切换表还没刷到新换月」：表里没记，但价已经跳了。
+
+        返回**原始价**（没有 `adj_factor` 列）：下游 `merge_live` 会把重叠段乘上
+        base 的因子、新增段记 1.0，和天勤源那条路完全同口径。
+        """
+        if base is None or base.empty:
+            return pd.DataFrame()
+        if getattr(self, "_feed_is_tq", True):
+            return pd.DataFrame()          # 天勤源的 live 本来就带历史
+        feed = self.feed
+        if feed is None:
+            return pd.DataFrame()
+        try:
+            ready = feed.shadow_ready()
+        except Exception:                        # noqa: BLE001
+            return pd.DataFrame()
+        if not ready:
+            self._shadow_note(st, "行情源是柜台且天勤影子未就绪 —— 历史只能用到"
+                                  "本地库为止（补到 T−1 要等影子连上）")
+            return pd.DataFrame()
+        tq = trade_symbol(st.cfg.symbol, st.cfg.exchange)
+        src, n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))
+        dur = RT_SEC[src]
+        try:
+            ser = feed.peek_shadow_kline(tq, dur)
+        except Exception:                        # noqa: BLE001
+            ser = None
+        if ser is None or not len(ser):
+            self._shadow_note(st, "天勤影子还没回填这个合约的 K 线 —— 本根只用本地库")
+            return pd.DataFrame()
+        seg = bars_from_serial(ser, st.cfg.period)
+        if n > 1:
+            seg = tqdata.resample(seg, n)
+        if seg.empty:
+            return pd.DataFrame()
+        # 只取「库尾及之后」：库尾那根带上，好让影子的完整那根替掉库里的半根
+        seg = seg[seg.index >= base.index[-1]]
+        if seg.empty:
+            self._shadow_note(st, "天勤影子比本地库还旧，补不上")
+            return pd.DataFrame()
+
+        # ② 换月守卫不在这里做 —— 它和行情源无关（天勤源同样会外推因子），
+        #    统一在 `_signal_frame` 里由 `_switch_guard()` 拦。
+
+        # ③ 重叠处价格校验：切换表可能还没刷到这次换月，但价已经跳了
+        try:
+            ref = float(base["close"].iloc[-1])
+            got = float(seg["close"].iloc[0])
+        except Exception:                        # noqa: BLE001
+            return pd.DataFrame()
+        if ref > 0 and abs(got - ref) / ref > self.SHADOW_PX_TOL:
+            self._shadow_note(
+                st, f"影子和库尾价差 {got - ref:+.2f}（{ref:.2f} → {got:.2f}），"
+                    "口径对不上 —— 本根只用本地库，等切换表刷新")
+            self._maybe_switch_topup(st)
+            return pd.DataFrame()
+        self._shadow_note(st, "")
+        return seg
+
+    def _switch_guard(self, st: SlotState, base: pd.DataFrame,
+                      live: pd.DataFrame) -> bool:
+        """库尾之后有新增段时，检查这一段有没有**跨换月**。跨了就返回 False。
+
+        🔴 为什么三个源都要管（2026-12-01）：`merge_live()` 给新增段一律赋
+        `adj_factor = 1.0` —— 这是拿「库尾那根」当复权基准（`load_main` 的
+        `adj_factor[-1]` 恒为 1.0）。库尾之后要是换了月，新合约的价和旧基准
+        不在一个尺度上，1.0 就等于不折算 ⇒ 接缝处一根假跳空，60 根动量被推到
+        `entry_z` 另一侧，信号直接翻向。
+
+        原来这条靠 `_top_up()` 写库把因子整段重算解决；C 方案把盘中补数改成
+        内存之后，写库只剩「换月」这一条路，所以判据要显式提出来 —— 否则
+        天勤源（它也没有盘中写库了）在「库落后 + 换月」时会算错，而且
+        `_hole_days` 查不出来（live 段把缺口感填上了）。
+
+        缓存按 `(品种, 库尾时刻)` 建键：库尾一变就重查（补库完成后立刻放行），
+        同一个库尾 5 分钟内不重复查表。
+        """
+        if base is None or base.empty or live is None or live.empty:
+            return True
+        try:
+            if live.index[-1] <= base.index[-1]:
+                return True             # 没有新增段，因子不需要外推
+            tail = base.index[-1]
+        except Exception:                        # noqa: BLE001
+            return True
+        key = f"{st.cfg.symbol}_{st.cfg.exchange}"
+        cache = getattr(self, "_switch_seen", None)
+        if cache is None:
+            cache = self._switch_seen = {}
+        ck = (key, tail)
+        now = time.time()
+        hit = cache.get(ck)
+        if hit is not None and now - hit[0] < 300.0:
+            crossed = hit[1]
+        else:
+            crossed = self._switch_between(st.cfg.symbol, st.cfg.exchange, tail)
+            cache[ck] = (now, crossed)
+            # 键里带库尾，老键留着只会越堆越多
+            if len(cache) > 400:
+                cache.clear()
+                cache[ck] = (now, crossed)
+        if not crossed:
+            return True
+        self._shadow_note(st, "库尾之后有换月 —— 复权因子要按新切换表重刷整段历史，"
+                              "本根不算信号（已叫天勤补库，补完自动恢复）")
+        self._maybe_switch_topup(st)
+        return False
+
+    def _attach_shadow(self, st: SlotState, base: pd.DataFrame,
+                       live: pd.DataFrame) -> pd.DataFrame:
+        """把影子补数段接在柜台 tick 段**前面**（tick 覆盖重叠那几根）。"""
+        seg = self._shadow_segment(st, base)
+        if seg is None or seg.empty:
+            return live
+        if live is None or live.empty:
+            return seg
+        # 🔴 柜台序列的历史段带 `live_is_adjusted`（`_seed` 灌的是 qfq），影子是
+        # 原始价 —— 合并出来的表必须**不带**这个标记，否则下一次 `merge_live(base,
+        # ...)` 就不会乘 base 的复权因子，换月跳空会被当真实跌幅算进因子。
+        out = merge_live(seg, live)
+        out.attrs.pop("live_is_adjusted", None)
+        return out
+
     def _signal_frame(self, st: SlotState, kl) -> pd.DataFrame:
         """算信号用的行情：**本地前复权历史 + 实时 bar**。
 
@@ -3114,6 +3464,19 @@ class PortfolioRunner:
             # 记成 11-13 建仓的）。空表只当「这次没读到」，下一次 tick 再读。
         if base is None or base.empty:
             return _degrade(f"没有本地历史，用实时原始价 {len(live)} 根")
+        # 🔴 柜台源：先用**天勤影子**把「库尾 → T」补上，全程在内存里做。
+        # 不走「topup.save() 写库 + _qfq_base 整份重读」那一套 —— 那样要抢
+        # DuckDB 写锁（冲突了 `_top_err` 会一直重试「库被别的连接锁着」），
+        # 而且 17 万根表每次重读都是秒级。2026-12-01 用户定的解耦方案。
+        live = self._attach_shadow(st, base, live)
+        if live is None or live.empty:
+            return _degrade("天勤影子补数后实时段仍为空")
+        # 🔴 三个源统一：库尾之后跨了换月就**不算这一根**。`merge_live()` 给新增段
+        # 一律赋 `adj_factor = 1.0`（拿库尾当基准），跨换月时这个 1.0 是错的，
+        # 接缝会出现假跳空。修法只有「写库让因子整段重算」，所以这一根等库更新。
+        if not self._switch_guard(st, base, live):
+            return _degrade("库尾之后有换月，复权因子待重刷，本根不算信号 "
+                            f"（本地止于 {base.index[-1]:%m-%d %H:%M}）")
         if live.index[0] > base.index[-1]:
             # 本地历史太旧，和实时段接不上（中间断了一截）。硬拼会在断口造一次
             # 假跳空，比用原始价更糟 —— 退回实时原始价，并记一条日志
@@ -3176,7 +3539,9 @@ class PortfolioRunner:
         if merged is None or len(merged) < 2:
             return _degrade(f"本地历史切片后不足 2 根，用实时原始价 {len(live)} 根")
         st.frame_ok = True
-        st.frame_note = (f"前复权本地 {len(base)} 根 + 实时 {len(live)} 根"
+        # 柜台源下 `live` 里已经掺了天勤影子补的那一段（见 `_attach_shadow`），
+        # 所以这里不再写「实时 N 根」，写成「实时/补数」才和实际对得上
+        st.frame_note = (f"前复权本地 {len(base)} 根 + 实时/补数 {len(live)} 根"
                          f"（合并后 {len(merged)} 根，起点 "
                          f"{merged.index[0]:%Y-%m-%d %H:%M}）")
         return merged
@@ -4246,6 +4611,13 @@ class PortfolioRunner:
           日内策略（IC / IM 那种当天进当天出的）永远落在这一档，用户 11-29
           的原话就是「持仓盈亏和当日盈亏应该一样的」。
         · 隔夜仓 ⇒ 基准 = 昨收，当日盈亏只算「这一天」的变动。
+
+        🔴 **截面腿同样走这两档**（2026-12-01 用户：「截面策略的当日盈亏和持仓
+        盈亏，也要按照其余策略的当日盈亏和持仓盈亏计算方式来显示」）。它的
+        `theo_px / theo_day` 由冷启动播种成**回测最后一笔仍持仓那一笔的真实
+        建仓价 / 建仓日**（见 `CrossLive.bt_targets` 与
+        `cross_live.backtest_terminal_positions`），不是「冷启动那一刻的现价 +
+        今天」。以前是后者，于是 `theo_day == 当日` 恒成立，两个数字永远一模一样。
         """
         price = self._last_px(st.underlying)
         qty = self._theo_qty(st)

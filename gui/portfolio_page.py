@@ -4394,9 +4394,10 @@ class PortfolioPage(QWidget):
                         pass
                     it5.setToolTip(
                         f"{key} 的理论净仓 {theo:+d} 手\n\n"
-                        f"父级截面策略按调仓日一篮子权重 {w:+.3f} 算出名义额，"
-                        "再按真实价 × 合约乘数折手数（四舍五入）。\n"
-                        "和回测最后一根调仓日的权重逐位一致；这一腿自己不算信号")
+                        "冷启动把回测最后一笔仍持仓的手数落成 based_target，"
+                        "和交易记录末笔一致；不再按当前权重 × 现价 × 合约乘数现算。\n"
+                        "下次调仓发 target−based_target 的差额，发完再把 target 赋回 based_target。\n"
+                        f"父级当前权重 {w:+.3f} 只用于下一次真调仓；这一腿自己不算信号")
                 elif slot.get("intrabar"):
                     it5.setToolTip(
                         f"{key} 的理论净仓 {theo:+d} 手\n\n"

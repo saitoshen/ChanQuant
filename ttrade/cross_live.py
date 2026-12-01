@@ -30,6 +30,10 @@
 
 价格取**能成交的真实价**（`_mark_price`：合约最新价，没有才用收盘），不是前复权
 价 —— 前复权只用来算因子和收益，钱是按真实价付的。
+
+🔴 **冷启动例外（2026-12-01）**：策略刚加载时理论仓**不**走上面这套现算，而是
+直接取回测最后一笔仍持仓的整数手数。现价、权重、调仓行在盘中都会飘，用户对照
+交易记录看到的就是「回测 112 手、界面 123 手」。真到下一个调仓行才允许切回现算。
 """
 
 from __future__ import annotations
@@ -174,6 +178,98 @@ def union_index(frames: dict) -> pd.DatetimeIndex:
 round_lots = CX.round_lots
 
 
+def _td_of(ts) -> str:
+    """把回测里的成交时刻折成**交易日**字符串（夜盘 21:05 归下一个工作日）。
+
+    不能直接 `strftime("%Y-%m-%d")`：`trades_from_weights` 给出的 `entry_date`
+    在日线固定调仓时刻那条路上是 5m 那根的时间（21:05 / 09:05），取自然日会把
+    周五夜盘记成周五，于是「是不是今天建的仓」永远判错。
+    """
+    try:
+        t = pd.Timestamp(ts)
+    except Exception:  # noqa: BLE001
+        return ""
+    if pd.isna(t):
+        return ""
+    try:
+        return daylimit.trading_day(t.to_pydatetime())
+    except Exception:  # noqa: BLE001 - 日历读不出来就退回自然日
+        return t.strftime("%Y-%m-%d")
+
+
+def backtest_terminal_positions(cfg, bt, frames, **kwargs):
+    """冷启动理论仓：**回测最后一笔仍持仓的手数 + 它的建仓价 / 建仓日**。
+
+    截面腿不能拿「当前权重 ÷ 当前价 × 乘数」现算理论仓。用户在 2026-12-01
+    明确纠正：理论仓就该等于回测最后一笔仍持仓的手数（截图里化工 SA 回测
+    112 手、界面却显示 123 手，123 正是按当时权重和现价现算出来的）。
+    现价、杠杆、甚至调仓行在盘中都会飘，只有回测末笔是定死的。
+
+    顺带把**建仓价 / 建仓交易日**一起带出来（2026-12-01 用户第二个要求）：
+    「截面策略的当日盈亏和持仓盈亏，也要按照其余策略的当日盈亏和持仓盈亏
+    计算方式来显示」。其余策略是两个基准 —— 持仓盈亏按理论建仓价、当日盈亏
+    按「今天建的仓用建仓价、隔夜仓用昨收」。截面腿以前拿冷启动那一刻的现价
+    当建仓价、把建仓日写成「今天」，于是两档基准永远退化成一档，两个数字
+    一模一样。有了这里给出的真实建仓日，`_slot_pnl` 的两档判定才有意义。
+
+    🔴 建仓价用**帧里的前复权价原值**，不折回原始价：`load_main` 的 qfq 是
+    `raw × adj_factor / adj_factor[-1]`，末根因子恒为 1 ⇒ **前复权价和实时
+    报价是同一个价格空间**，可以直接相减。折回原始价反而会把换月跳空当成
+    盈亏（MEMORY 「不复权 888 跳空不是成本」）。
+
+    返回 `{品种键: {"lots": 有符号手数, "entry_day": "YYYY-MM-DD",
+    "entry_px": float}}`；整段算不出来返回 None，调用方退回老路径（此时理论
+    仓保持上次值，不动手）。
+    """
+    if not frames:
+        return None
+    try:
+        period = str(getattr(cfg, "period", "") or "")
+        ccfg = replay.cross_config(
+            cfg, bt, period=period,
+            step1_frames=kwargs.get("step1_frames"),
+            step2_frames=kwargs.get("step2_frames"))
+        out = CX.run(
+            frames, ccfg, bt,
+            step1_frames=kwargs.get("step1_frames"),
+            step2_frames=kwargs.get("step2_frames"),
+            factor_extra=kwargs.get("factor_extra"),
+            timing_extra=kwargs.get("timing_extra"))
+        if getattr(out, "error", "") or not getattr(out, "ok", False):
+            return None
+        res = CX.to_result(
+            out, label=str(getattr(cfg, "title", "") or ""),
+            step=out.step, bpy=bt.bars_per_year,
+            initial_cash=bt.initial_cash)
+        term = {str(k): {"lots": 0, "entry_day": "", "entry_px": 0.0}
+                for k in frames}
+        for t in (getattr(res, "trades", None) or []):
+            key = str(getattr(t, "symbol", "") or "")
+            if key not in term:
+                continue
+            lots = int(round(abs(float(getattr(t, "lots", 0) or 0))))
+            if not bool(getattr(t, "open_position", False)):
+                term[key] = {"lots": 0, "entry_day": "", "entry_px": 0.0}
+                continue
+            px = float(getattr(t, "entry_price", 0.0) or 0.0)
+            term[key] = {
+                "lots": int(getattr(t, "direction", 0) or 0) * lots,
+                "entry_day": _td_of(getattr(t, "entry_date", None)),
+                "entry_px": px if (px == px and px > 0) else 0.0,
+            }
+        return term
+    except Exception:  # noqa: BLE001 - 算不出来就别动仓，交给老路径
+        return None
+
+
+def backtest_terminal_targets(cfg, bt, frames, **kwargs):
+    """`backtest_terminal_positions()` 的薄封装：只要手数（老调用 / 自检用）。"""
+    pos = backtest_terminal_positions(cfg, bt, frames, **kwargs)
+    if pos is None:
+        return None
+    return {str(k): int((v or {}).get("lots", 0) or 0) for k, v in pos.items()}
+
+
 @dataclass
 class CrossLive:
     """一条截面策略的实盘状态机。**每根 bar 调一次 `decide()`**。"""
@@ -212,6 +308,11 @@ class CrossLive:
     sched_hm: tuple = (0, 0)
     sched_day: str = ""          # 上一次按点算过的交易日（夜盘那天归下一交易日）
     last_calc_at: object = None  # 上一次真跑 `_cross_step` 的挂钟时间
+    row: int | None = None       # due() 算出的最近一个调仓行号
+    #: 🔴 冷启动理论仓直接取回测末笔手数（用户 2026-12-01 定稿）。None = 还没播种；
+    #: {} = 回测末态是空仓（也播种过，不许下一 tick 再算一遍）。
+    bt_targets: dict[str, int] | None = None
+    bt_at: object = None         # 播种时刻，只用于日志 / 自检
     #: 截面 ML 实盘预测器（离线产物，只预测不训练）。由 `PortfolioRunner`
     #: 在启用时挂上；单因子 / 多因子策略这里是 None。
     ml: object | None = None
@@ -257,6 +358,7 @@ class CrossLive:
         # 就永远不算权重，冷启动后 target 一直是 0 —— 界面上理论持仓全 0，
         # 而回测最后一根明明有仓。有色恰好 2445%5==0 才没暴露。
         row = max(0, (L - 1) // self.step) * self.step
+        self.row = row
         if self.at_row is not None and row == self.at_row:
             return False, f"调仓行没变（第 {row} 根，每 {self.step} 根一次）"
         return True, ""

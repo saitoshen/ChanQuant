@@ -40,6 +40,7 @@ dict 会原地更新，引擎每轮 `wait_update()` 之后直接读缓存就行�
 
 from __future__ import annotations
 
+import threading
 import time
 
 import numpy as np
@@ -51,7 +52,11 @@ from ttrade.ctp_live import (_EX_SHORT, _BarBuilder, ctp_instrument, exchange_of
                              variety_exchange)
 from ttrade.tqlive import BACKEND_LABELS
 
-#: `get_kline_serial` 的第二个参数是秒，反过来要认出周期名
+#: `get_kline_serial` 的第二个参数是秒，反过来要认出周期名。
+#: 🔴 这张表必须覆盖**引擎会订的全部周期**（`barclock.RT_SEC` 的键）。少一档
+#: 就会静默落到默认值 `"5m"`：日线策略拿到的是一条 5m 序列，还和真正的 5m
+#: 策略共用同一个缓存对象（`_serials[(symbol, "5m")]`），`merge_live` 把几百根
+#: 5m 行追加进日线帧，指标全跨周期。2026-12-01 补上 `86400`。
 _REV_SEC = {
     60: "1m",
     300: "5m",
@@ -60,6 +65,7 @@ _REV_SEC = {
     3600: "1h",
     7200: "2h",
     14400: "4h",
+    86400: "1d",
 }
 
 #: 主连 → 具体合约，多久重新解析一次。查的是本地文件（切换表 / 衍生数据），
@@ -190,6 +196,10 @@ class BrokerApi:
         self.last_error = ""
         self._serials: dict[tuple, pd.DataFrame] = {}
         self._builders: dict[tuple, _BarBuilder] = {}
+        # 🔴 builder / 序列的两把入口线程：`_loop` 里 `_pump()` 按 tick 推进；
+        # 策略线程会走 `seed_live_tail()` 把天勤的 T 半根播进去。两条路同时改
+        # `_bars` 和 `df.loc[...]`（后者不是原子的）会串行化成坏帧。
+        self._bar_lock = threading.RLock()
         #: `(合约, 周期)` → 用它的序列键。一个合约的 bar 要接进**它自己那些**
         #: 序列，早期版本按周期匹配，结果 5m 的 bar 会同时写进所有品种的 5m 序列
         self._links: dict[tuple, list[tuple]] = {}
@@ -566,7 +576,12 @@ class BrokerApi:
             return
         bkey = (ins, period)
         if bkey not in self._builders:
-            self._builders[bkey] = _BarBuilder(period=period)
+            # 🔴 `symbol` / `exchange` 必须传：`_BarBuilder.push()` 用它们过
+            # 「交易时段」门禁（`symbols_info.in_session`）。不传时是空串 ⇒
+            # `in_session` 返回 True（不限制）⇒ 收盘后柜台继续推的最后一次快照
+            # 会把当根 bar 一直往前改，策略在非交易时段也能算出新信号。
+            self._builders[bkey] = _BarBuilder(period=period, symbol=code,
+                                               exchange=ex)
         keys = self._links.setdefault(bkey, [])
         if key not in keys:
             keys.append(key)
@@ -580,24 +595,27 @@ class BrokerApi:
         hub = self.hub
         if hub is None or getattr(hub, "md", None) is None or not self._builders:
             return
-        by_ins: dict[str, list[_BarBuilder]] = {}
-        for (ins, _period), b in self._builders.items():
-            by_ins.setdefault(ins, []).append(b)
-        for ins, builders in by_ins.items():
-            try:
-                tick = hub.md.last(ins)
-            except Exception as exc:  # noqa: BLE001
-                self.last_error = f"取行情失败：{exc}"
-                continue
-            if not tick:
-                continue
-            stamp = str(tick.get("datetime") or "")
-            if stamp and self._tick_at.get(ins) == stamp:
-                continue            # 同一条 tick，别重复累加
-            self._tick_at[ins] = stamp
-            for b in builders:
-                b.push(tick)
-        self._extend()
+        # 整段持锁：`_extend` 会**原地改**序列（`df.loc[len(df)] = ...` / `df.at`），
+        # 而策略线程可能正在 `seed_live_tail()` 里改同一个 builder。两处必须串起来。
+        with self._bar_lock:
+            by_ins: dict[str, list[_BarBuilder]] = {}
+            for (ins, _period), b in self._builders.items():
+                by_ins.setdefault(ins, []).append(b)
+            for ins, builders in by_ins.items():
+                try:
+                    tick = hub.md.last(ins)
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = f"取行情失败：{exc}"
+                    continue
+                if not tick:
+                    continue
+                stamp = str(tick.get("datetime") or "")
+                if stamp and self._tick_at.get(ins) == stamp:
+                    continue            # 同一条 tick，别重复累加
+                self._tick_at[ins] = stamp
+                for b in builders:
+                    b.push(tick)
+            self._extend()
 
     def _extend(self) -> None:
         """把 builder 里已经走完的 bar 接进**它对应的**那些序列。"""
@@ -648,6 +666,37 @@ class BrokerApi:
                 last = n
         if last is not None:
             self._last_ns[key] = last
+
+    def seed_live_tail(self, symbol: str, duration_sec: int, bar: dict) -> bool:
+        """把天勤影子序列的**末根**播进这根 bar 的桶里。返回有没有改动。
+
+        🔴 柜台只能订 tick，bar 是 `_BarBuilder` 从订阅那一刻开始攒的；天勤能订
+        5m / 1h / 1d 且末根是服务端从 bar 起点攒出来的。不播种的话：
+
+        - 5m：09:03 启动 ⇒ 这根 `open` 是 09:03 的价，前 3 分钟的量丢了；
+        - 日线：早上 09:00 启动 ⇒ 夜盘 21:00 起整段丢失，`open` 变成启动价。
+
+        只在**同一个周期、同一根 bar** 上播种（`(合约, 周期)` 的键 + builder 自己
+        判时间戳），对不上就什么也不做 —— 宁可少补一次，不能把别的周期的价塞进来。
+
+        `bar` 是归一化后的字典（`open/high/low/close/volume/oi`），由
+        `market_feed.MarketFeed.shadow_tail()` 从 tq 原始列名转好。
+        """
+        period = _REV_SEC.get(int(duration_sec or 300), "5m")
+        ex, code = _split(symbol)
+        ins = self._main_of(code, ex)
+        if not ins:
+            return False
+        with self._bar_lock:
+            b = self._builders.get((ins, period))
+            if b is None:
+                return False
+            ts = bar.get("datetime") if isinstance(bar, dict) else None
+            ok = b.seed_bar(ts, bar)
+            if ok:
+                # builder 的桶变了，立刻接进序列（否则要等下一笔 tick 才 `_extend`）
+                self._extend()
+            return ok
 
     def _seed(self, code: str, ex: str, period: str, n: int) -> pd.DataFrame:
         """本地天勤历史 → 序列。读不到就返回空表（引擎会判「没数据」不动仓）。"""

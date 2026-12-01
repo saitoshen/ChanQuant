@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from ttrade import ctp_channel, hubreg, symbols_info
+from ttrade import barclock, ctp_channel, daylimit, hubreg, symbols_info
 from ttrade import ctp_client as ctp_client_mod
 from ttrade.ctp_client import (
     ALIVE_STATUS,
@@ -310,9 +310,11 @@ class _BarBuilder:
     exchange: str = ""
     _bars: dict = field(default_factory=dict)
     _last_vol: float = -1.0
+    # 已经用天勤末根播过种的 bar（同一根只播一次，见 `seed_bar`）
+    _seeded: set = field(default_factory=set)
 
-    def _bucket(self, stamp: str) -> pd.Timestamp | None:
-        """`20261101 14:35:12` → 对齐到周期起点的 Timestamp。
+    def _parse(self, stamp: str) -> pd.Timestamp | None:
+        """`20261101 14:35:12` → **原始时刻**的 Timestamp（不归桶）。
 
         不要按固定下标切 `HH:MM:SS` —— 冒号也占位，`s[11:13]` 拿到的是 `:3`。
         按空格和冒号分开取，顺便容忍带毫秒的 `14:35:12.500`。
@@ -324,33 +326,57 @@ class _BarBuilder:
             if " " in s:                          # YYYYMMDD HH:MM:SS
                 day, _, clock = s.partition(" ")
                 hh, mm, ss = (clock.split(".")[0].split(":") + ["0", "0", "0"])[:3]
-                ts = pd.Timestamp(
+                return pd.Timestamp(
                     f"{day[0:4]}-{day[4:6]}-{day[6:8]} {int(hh):02d}:{int(mm):02d}:{int(ss):02d}"
                 )
-            elif ":" in s:                        # HH:MM:SS，没有日期就用今天
+            if ":" in s:                          # HH:MM:SS，没有日期就用今天
                 hh, mm, ss = (s.split(".")[0].split(":") + ["0", "0", "0"])[:3]
-                ts = pd.Timestamp(
+                return pd.Timestamp(
                     f"{pd.Timestamp.now():%Y-%m-%d} {int(hh):02d}:{int(mm):02d}:{int(ss):02d}"
                 )
-            else:
-                return None
         except (ValueError, TypeError):
             return None
-        sec = PERIOD_SEC.get(self.period, 60)
+        return None
+
+    def _bucket(self, stamp: str) -> pd.Timestamp | None:
+        """`20261101 14:35:12` → 对齐到周期起点的 Timestamp。"""
+        ts = self._parse(stamp)
+        if ts is None:
+            return None
+        sec = barclock.rt_sec(self.period) or PERIOD_SEC.get(self.period, 60)
         if sec >= 86400:
-            return ts.normalize()
+            # 🔴 日线按**交易日**归桶，不能 `normalize()`：夜盘 21:00 属于下一个
+            # 交易日（周五夜盘归下周一），`normalize()` 会把它算到当天 ⇒ 同一根
+            # 日线被拆成两根，而当天那根永远只有日盘半天。库里日线的索引就是
+            # 「交易日 00:00」（`tqstore.load_bars` 实测），要和它对齐。
+            # ⚠️ 归出来的 `00:00` 是**交易日标签**，不是「零点这个时刻」：夜盘
+            # 21:05 与次日 09:05/14:55 全部并入同一根（`open` 取夜盘首笔、
+            # `close` 取日盘尾笔），只在索引上写成那天 00:00 好和库、和
+            # `merge_live()` 的重叠段判断对齐。
+            try:
+                return pd.Timestamp(daylimit.trading_day(ts.to_pydatetime()))
+            except Exception:            # noqa: BLE001 - 日历算不出来就退回自然日
+                return ts.normalize()
         return ts.floor(f"{sec}s")
 
     def push(self, tick: dict) -> None:
-        ts = self._bucket(tick.get("datetime", ""))
-        if ts is None:
+        raw = self._parse(tick.get("datetime", ""))
+        if raw is None:
             return
         # 🔴 交易时段门禁：收盘之后柜台还会继续推最后一次快照（模拟环境尤其
         # 明显：`last` 停在那、`volume` 却还变），不挡的话 bar 会一直往前长，
         # 策略就跟着在非交易时段算出新信号、发新单。判据只有一条 ——
         # 品种信息表里的「交易时段」（`symbols_info.in_session`）。
+        #
+        # 🔴 必须用**原始 tick 时刻**判，不能用归桶后的 bar 时刻：日线归桶到
+        # 「交易日 00:00」，而 00:00 对 RB 这种夜盘只到 23:00 的品种不在任何
+        # 时段里（`in_session` 判 False）⇒ 拿归桶时间去判会把当天的 tick 全挡掉，
+        # 日线 bar 永远是空的。2026-12-01 一起修。
         if not symbols_info.in_session(self.symbol, self.exchange,
-                                       ts.to_pydatetime()):
+                                       raw.to_pydatetime()):
+            return
+        ts = self._bucket(tick.get("datetime", ""))
+        if ts is None:
             return
         price = float(tick.get("last") or 0.0)
         if price <= 0:
@@ -377,6 +403,57 @@ class _BarBuilder:
         bar["close"] = price
         bar["volume"] += dv
         bar["oi"] = float(tick.get("oi") or bar["oi"])
+
+    def seed_bar(self, ts, bar: dict) -> bool:
+        """用天勤那条同周期序列的**末根**给当前这根 bar 播种。返回有没有改动。
+
+        🔴 为什么需要它（2026-12-01 用户）：天勤是 websocket 订阅，`get_kline_serial`
+        的末根是**服务端从 bar 起点**攒出来的；CTP / 融航只能订 tick，bar 是
+        `_BarBuilder` **从订阅那一刻**才开始攒的。于是启动前那段全丢：
+
+        - 5m：09:03 启动 ⇒ 09:00~09:05 这根 `open` 变成 09:03 的价、前 3 分钟的量没了；
+        - 日线：早上 09:00 启动 ⇒ 夜盘 21:00 起一整段都没了，`open` 是启动价。
+
+        播种之后柜台的 tick 照常往上累加，接缝是**自动对**的：`_last_vol` 仍留 -1，
+        所以第一笔柜台 tick 的 `dv` 算 0（见 `push`），不会把「当日累计量」整段
+        重复加进这根 bar 的成交量。
+
+        `volume` 取两者较大值：天勤给的是 bar 内累计（覆盖从 bar 起点到现在），
+        柜台那份只是后半段；万一柜台反而更大（天勤推送滞后），以柜台的为准。
+
+        同一根只播一次 —— 每轮覆盖会和柜台 tick 打架，而 T 半根播完之后
+        本来就应该由 tick 主导。
+        """
+        if ts is None or not isinstance(bar, dict):
+            return False
+        try:
+            ts = pd.Timestamp(ts)
+        except (ValueError, TypeError):
+            return False
+        if ts in self._seeded:
+            return False
+        o = float(bar.get("open") or 0.0)
+        h = float(bar.get("high") or 0.0)
+        lo = float(bar.get("low") or 0.0)
+        c = float(bar.get("close") or 0.0)
+        if c <= 0 or o <= 0:
+            return False
+        v = float(bar.get("volume") or 0.0)
+        oi = float(bar.get("oi") or 0.0)
+        self._seeded.add(ts)
+        cur = self._bars.get(ts)
+        if cur is None:
+            self._bars[ts] = {"open": o, "high": max(h, o, c), "low": min(lo or o, o, c),
+                              "close": c, "volume": max(v, 0.0), "oi": oi}
+            return True
+        # 桶里已经有几笔柜台 tick（订阅后先到的）：取并集，量取大的那份
+        cur["open"] = o
+        cur["high"] = max(cur["high"], h, o, c)
+        cur["low"] = min(cur["low"], lo or o, o, c)
+        cur["volume"] = max(cur["volume"], v)
+        if oi > 0:
+            cur["oi"] = oi
+        return True
 
     def frame(self, limit: int = 400) -> pd.DataFrame:
         if not self._bars:
