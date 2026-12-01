@@ -12605,7 +12605,47 @@ def _run() -> tuple[bool, list[str]]:
         assert abs(got - 2900.0 * 0.9) < 1e-6, (
             f"重叠段没乘 base 的复权因子：{got:.2f}（期望 2610.00）")
 
-        # ⑦ `_top_up()` 不再每轮调：写库和 tick 抢 DuckDB 写锁，交给盘后定时任务
+        # ⑦ 30m：**合成必须在「影子段 + 柜台 tick」合完之后做**。
+        #    用户 2026-12-01 现场：融航源 NR 30m 比天勤源少最后两根 K 线、
+        #    理论仓对不上。根因是 `merge_bars()` 按「交易日内 cumcount()//n」
+        #    切组 —— 柜台源周期从**订阅那一刻**才开始攒，先合成再补影子 ⇒
+        #    整段边界错位（09:00-09:30 变成 10:05-10:30），和库里一根都对不上。
+        sig = inspect.getsource(_SR.PortfolioRunner._signal_frame)
+        i_att = sig.find("_attach_shadow(")
+        i_res = sig.find("tqdata.resample(")
+        assert 0 < i_att < i_res, (
+            "`_signal_frame()` 先 resample 再补影子 —— 柜台源合成会整段错位")
+        # 实战：影子 5m 从交易日第一根 09:00 起，柜台只有 10:10 之后那几根
+        from ttrade import tqdata as _TQ
+
+        t5 = pd.date_range("2026-12-01 09:00", "2026-12-01 10:25", freq="5min")
+        r.feed = _Feed(_ser([t.strftime("%Y-%m-%d %H:%M") for t in t5], 2999.0))
+        r._switch_between = lambda *_a: False
+        r._shadow_notes = {}
+        st30 = _SR.SlotState(cfg=SStore.StrategyConfig(
+            sid="t-shadow30", name="t-shadow30", symbol="NR", exchange="INE",
+            period="30m", family="rule", rule_key="ma_cross"))
+        b30 = pd.DataFrame({
+            "open": 3000.0, "high": 3005.0, "low": 2995.0, "close": 3000.0,
+            "volume": 60.0, "open_oi": 1.0, "close_oi": 1.0, "adj_factor": 1.0,
+            "trading_day": pd.to_datetime(["2026-12-01", "2026-12-01"]),
+        }, index=pd.to_datetime(["2026-12-01 09:25", "2026-12-01 09:55"]))
+        live5 = pd.DataFrame({
+            "open": 3001.0, "high": 3016.0, "low": 3001.0, "close": 3016.0,
+            "volume": 4.0, "open_oi": 1.0, "close_oi": 1.0,
+        }, index=pd.date_range("2026-12-01 10:10", "2026-12-01 10:25",
+                               freq="5min"))
+        out5 = r._attach_shadow(st30, b30, live5)
+        got30 = _TQ.resample(out5, 6)
+        idx30 = [t.strftime("%H:%M") for t in got30.index]
+        assert idx30 == ["09:25", "09:55", "10:25"], (
+            f"30m 合成边界错了：{idx30}（期望 09:25 / 09:55 / 10:25）—— "
+            "影子段没从交易日第一根接上，cumcount 错位")
+        # 最后两根必须在（这正是用户「少最后两根 K 线」的现场）
+        assert len(got30) >= 2 and idx30[-1] == "10:25", (
+            f"30m 帧尾丢了：{idx30}")
+
+        # ⑧ `_top_up()` 不再每轮调：写库和 tick 抢 DuckDB 写锁，交给盘后定时任务
         sub = inspect.getsource(_SR.PortfolioRunner._subscribe)
         assert "self._top_up(" not in sub, (
             "`_subscribe()` 还在每轮调 `_top_up()` —— 会和 tick 抢 DuckDB 写锁")
@@ -12626,8 +12666,9 @@ def _run() -> tuple[bool, list[str]]:
 
         return ("补数段只切「库尾及之后」且不带因子；影子未就绪/价差>2% 都拦得住"
                 "并写人话；换月守卫在 `_signal_frame` 层对**三个源**统一生效、"
-                "按库尾缓存查表；合成帧不带 live_is_adjusted、重叠段照常乘因子；"
-                "`_subscribe` 不再每轮补库")
+                "按库尾缓存查表；30m 先补影子段再合成（边界 09:25/09:55/10:25，"
+                "不再少最后两根 K 线）；合成帧不带 live_is_adjusted、重叠段照常乘"
+                "因子；`_subscribe` 不再每轮补库")
 
     check("柜台源补到 T：天勤影子内存补数（不写库）+ 三条守卫", _shadow_patch)
 

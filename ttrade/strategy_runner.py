@@ -3287,7 +3287,7 @@ class PortfolioRunner:
                                   "本地库为止（补到 T−1 要等影子连上）")
             return pd.DataFrame()
         tq = trade_symbol(st.cfg.symbol, st.cfg.exchange)
-        src, n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))
+        src, _n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))
         dur = RT_SEC[src]
         try:
             ser = feed.peek_shadow_kline(tq, dur)
@@ -3297,31 +3297,51 @@ class PortfolioRunner:
             self._shadow_note(st, "天勤影子还没回填这个合约的 K 线 —— 本根只用本地库")
             return pd.DataFrame()
         seg = bars_from_serial(ser, st.cfg.period)
-        if n > 1:
-            seg = tqdata.resample(seg, n)
         if seg.empty:
             return pd.DataFrame()
-        # 只取「库尾及之后」：库尾那根带上，好让影子的完整那根替掉库里的半根
-        seg = seg[seg.index >= base.index[-1]]
+        # 🔴 **这里绝不 resample**（2026-12-01 用户现场：融航源 NR 30m 少最后两根
+        # K 线、理论仓与天勤源不一致）。15m/30m/2h/4h 是 `merge_bars()` 按
+        # 「交易日内 `cumcount() // n`」切的，**切点必须落在交易日第一根**。
+        # 柜台源的 5m 是从**订阅那一刻**开始攒的，先合成再切「库尾之后」，
+        # 段首就落在半根 30m 的中间 ⇒ 整段错位（09:00-09:30 那根变成 10:05-10:30），
+        # 和库里那份的边界一根都对不上，于是最后几根被当成「新 bar」重复追加、
+        # 或者干脆缺失。统一由 `_signal_frame()` 在「影子段 + 柜台 tick 段」
+        # 合完之后**合成一次**。
+        #
+        # 同理，切点也不能是「库尾那根」—— 要从**库尾所属交易日的第一根**开始，
+        # 这样 cumcount 才和库里那份同口径。
+        if "trading_day" in base.columns:
+            try:
+                td0 = pd.Timestamp(base["trading_day"].iloc[-1])
+                # 🔴 必须 `.to_numpy()`：`trading_days()` 回的是 RangeIndex 的 Series，
+                # 拿它直接当布尔索引用会按 DatetimeIndex 重新对齐 ⇒ 几乎全是 False
+                td = pd.to_datetime(tqdata.trading_days(seg.index)).to_numpy()
+                seg = seg[td >= td0.to_datetime64()]
+            except Exception:                    # noqa: BLE001 - 算不出就退回按时刻切
+                seg = seg[seg.index >= base.index[-1]]
+        else:
+            seg = seg[seg.index >= base.index[-1]]
         if seg.empty:
             self._shadow_note(st, "天勤影子比本地库还旧，补不上")
             return pd.DataFrame()
 
-        # ② 换月守卫不在这里做 —— 它和行情源无关（天勤源同样会外推因子），
-        #    统一在 `_signal_frame` 里由 `_switch_guard()` 拦。
-
-        # ③ 重叠处价格校验：切换表可能还没刷到这次换月，但价已经跳了
+        # ③ 重叠处价格校验：切换表可能还没刷到这次换月，但价已经跳了。
+        #    拿影子在「库尾那一刻」的价和库尾比 —— 同一时刻才可比（目标周期下
+        #    库尾那根 = 该组最后一根源周期 bar，close 天然相等）。
         try:
-            ref = float(base["close"].iloc[-1])
-            got = float(seg["close"].iloc[0])
+            ref_ts = base.index[-1]
+            if ref_ts in seg.index:
+                ref = float(base["close"].iloc[-1])
+                got = float(seg.loc[ref_ts, "close"])
+                if ref > 0 and abs(got - ref) / ref > self.SHADOW_PX_TOL:
+                    self._shadow_note(
+                        st, f"影子和库尾价差 {got - ref:+.2f}（{ref:.2f} → "
+                            f"{got:.2f}），口径对不上 —— 本根只用本地库，"
+                            "等切换表刷新")
+                    self._maybe_switch_topup(st)
+                    return pd.DataFrame()
         except Exception:                        # noqa: BLE001
-            return pd.DataFrame()
-        if ref > 0 and abs(got - ref) / ref > self.SHADOW_PX_TOL:
-            self._shadow_note(
-                st, f"影子和库尾价差 {got - ref:+.2f}（{ref:.2f} → {got:.2f}），"
-                    "口径对不上 —— 本根只用本地库，等切换表刷新")
-            self._maybe_switch_topup(st)
-            return pd.DataFrame()
+            pass
         self._shadow_note(st, "")
         return seg
 
@@ -3407,13 +3427,12 @@ class PortfolioRunner:
         """
         self._refresh_db_stamp()
         live = bars_from_serial(kl, st.cfg.period)
-        # 柜台源灌进来的历史段自带前复权标记，resample 可能丢 attrs，补回去
-        adjusted = bool(getattr(live, "attrs", {}).get("live_is_adjusted", False))
+        # 目标周期倍数。🔴 **合成放到 `_attach_shadow()` 之后**（2026-12-01 用户
+        # 现场：融航源 NR 30m 比天勤源少最后两根 K 线、理论仓对不上）：
+        # 15m/30m/2h/4h 走 `merge_bars()`，按「交易日内 `cumcount() // n`」切，
+        # 切点必须落在交易日第一根。柜台源的源周期序列是从**订阅那一刻**开始攒
+        # 的，先合成再补影子 ⇒ 整段错位、和库里那份边界一根都对不上。
         n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[1]
-        if n > 1:
-            live = tqdata.resample(live, n)
-        if adjusted:
-            live.attrs["live_is_adjusted"] = True
         if live.empty:
             return live
         key = self._skey(st.cfg)
@@ -3471,6 +3490,16 @@ class PortfolioRunner:
         live = self._attach_shadow(st, base, live)
         if live is None or live.empty:
             return _degrade("天勤影子补数后实时段仍为空")
+        # 源周期层面合完影子段之后，才合成到目标周期（见上面 `n` 那段注释）
+        keep_adj = bool(getattr(live, "attrs", {}).get("live_is_adjusted", False))
+        if n > 1:
+            live = tqdata.resample(live, n)
+            if keep_adj:
+                # `resample` 会丢 attrs；柜台序列自带前复权标记的要补回去，
+                # 否则 `merge_live()` 的重叠段会再乘一次本地因子
+                live.attrs["live_is_adjusted"] = True
+        if live is None or live.empty:
+            return _degrade("合成目标周期后行情帧为空")
         # 🔴 三个源统一：库尾之后跨了换月就**不算这一根**。`merge_live()` 给新增段
         # 一律赋 `adj_factor = 1.0`（拿库尾当基准），跨换月时这个 1.0 是错的，
         # 接缝会出现假跳空。修法只有「写库让因子整段重算」，所以这一根等库更新。
