@@ -2547,11 +2547,11 @@ class ResultView(QObject):
                 vals.append(str(getattr(t, "symbol", "") or name))
             vals += [
                 d,
-                f"{t.entry_date:%Y-%m-%d %H:%M}" if not tqdata.is_daily(self.period)
-                else f"{t.entry_date:%Y-%m-%d}",
+                # 日线截面配了固定调仓时刻后，成交时刻来自那根 5m（21:05 / 09:05
+                # 等），不能再按「日线=00:00」把时间藏掉（2026-12-01 用户要求）
+                f"{t.entry_date:%Y-%m-%d %H:%M}",
                 f"{t.entry_price:,.2f}",
-                f"{t.exit_date:%Y-%m-%d %H:%M}" if not tqdata.is_daily(self.period)
-                else f"{t.exit_date:%Y-%m-%d}",
+                f"{t.exit_date:%Y-%m-%d %H:%M}",
                 f"{t.exit_price:,.2f}",
                 _lots_text(t.lots),
                 money(t.pnl),

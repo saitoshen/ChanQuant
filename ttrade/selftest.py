@@ -1619,6 +1619,52 @@ def _run() -> tuple[bool, list[str]]:
 
     check("K 线内进出场（触发价 / 进场当根不出场 / 老路径不变）", _intrabar)
 
+    def _risk_sizing_uses_prev_atr():
+        """按止损金额定仓：T+1 开盘成交只能用 T 根已收完的 ATR。
+
+        2026-12-01 用户问「多因子 / 规则策略是否也有截面那种当根数据问题」：
+        经典 T+1 路径原来写 `atr_arr[i]`，而 i 根开盘时这根的 high/low/close
+        还没走完 —— 手数偷看了未来。这里用「把进场那根的高点改到 200」做
+        截断不变性反证：正确口径下手数逐位不变。
+        """
+        import inspect
+
+        import pandas as pd
+
+        from ttrade.backtest import BacktestConfig, run_backtest
+        from ttrade import strategies
+
+        idx = pd.bdate_range("2026-11-20", periods=8)
+        base = pd.DataFrame({
+            "open": [100.0] * 8, "high": [101.0] * 8,
+            "low": [99.0] * 8, "close": [100.0] * 8,
+            "signal": [0, 0, 0, 0, 1, 1, 1, 1]}, index=idx)
+        wild = base.copy()
+        # 开仓根（T+1 那根）的振幅改成极端值。开盘时无法知道，不能进 ATR
+        wild.loc[idx[5], ["high", "low"]] = [200.0, 99.0]
+        cfg = BacktestConfig(
+            initial_cash=1_000_000.0, sizing="risk", risk_amount=10_000.0,
+            stop_mult=2.0, stop_atr_n=3, multiplier=10.0,
+            fee_per_lot=0.0, tick_size=0.0, slippage=0.0)
+        r1, r2 = run_backtest(base, cfg), run_backtest(wild, cfg)
+        if not r1.trades or not r2.trades:
+            raise RuntimeError("按 ATR 定仓用例没开出仓，判据失效")
+        lots1, lots2 = int(r1.trades[0].lots), int(r2.trades[0].lots)
+        if lots1 != lots2:
+            raise RuntimeError(
+                f"开仓当根 ATR 影响了手数：{lots1} vs {lots2}（应只取上一根）")
+        if lots1 != 250:
+            raise RuntimeError(f"上一根 ATR=2 时应 250 手，实得 {lots1}")
+
+        # K 线内那族（sbbox_ib）的 stop_dist 也必须 shift(1)，
+        # 不能拿触发那根自己的 ATR 定手数
+        src = inspect.getsource(strategies.strat_sbbox_ib)
+        if "atr(out, int(atr_n)).shift(1)" not in src:
+            raise RuntimeError("sbbox_ib 的 stop_dist 没按上一根 ATR 算")
+        return f"T+1 开盘手数 {lots1} 手，改当根振幅后仍 {lots2} 手；sbbox_ib stop_dist shift(1)"
+
+    check("手数不偷看当根 ATR：T+1 开盘只认上一根", _risk_sizing_uses_prev_atr)
+
     def _ib_theo():
         """K 线内策略的回测末态 = signal × lots，加载首轮补进 `target`。
 
@@ -6618,6 +6664,11 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("交易记录没有按「策略」腿分流过滤")
         if "str(nt[0]) == leg" not in src:
             raise RuntimeError("「策略」腿没按 nt[0]（策略名）过滤交易")
+        # 2026-12-01 用户要求：交易记录开/平仓都显示具体时刻。日线截面现在
+        # 按 5m 调仓时刻成交（21:05 / 09:05 / 09:35），按周期藏时间会显示 00:00
+        if 'f"{t.entry_date:%Y-%m-%d %H:%M}"' not in src \
+                or 'f"{t.exit_date:%Y-%m-%d %H:%M}"' not in src:
+            raise RuntimeError("交易记录开/平仓时间没带时分（日线也要显示）")
         leg_src = inspect.getsource(RV.ResultView._leg_key)
         if "cb.currentData()" not in leg_src:
             raise RuntimeError("腿选择不再读下拉 currentData")
@@ -19339,6 +19390,50 @@ def _run() -> tuple[bool, list[str]]:
 
     check("截面固定调仓时刻：21:05 / 09:05 / 09:35", _cross_fixed_clock)
 
+    def _cross_night_trading_day():
+        """固定时刻用的「交易日」必须夜盘顺延 —— 单根时间戳的老写法会落回当天。
+
+        2026-12-01 用户报 11-30 夜盘统一调仓：根因之一是昨天新加的
+        `td = tqdata.trading_days(DatetimeIndex([now]))[0]`。那套映射靠同批
+        输入里的日盘 bar 找「下一交易日」，只给一根 21:05 时 day_session 为空，
+        夜盘分支根本不进，11-30 21:05 被算成交易日 11-30（应为 12-01）。
+        """
+        import inspect
+
+        import pandas as pd
+
+        from ttrade import cross_live as XL
+        from ttrade import strategy_runner as SR
+        from ttrade import tqdata
+
+        cases = [
+            ("2026-11-30 09:05", "2026-11-30"),   # 日盘：当天
+            ("2026-11-30 21:05", "2026-12-01"),   # 夜盘：次日
+            ("2026-11-27 21:05", "2026-11-30"),   # 周五夜盘 → 周一
+            ("2026-12-05 21:05", "2026-12-07"),   # 周六夜盘 → 周一
+        ]
+        got = []
+        for stamp, want in cases:
+            actual = XL.scheduled_trading_day(pd.Timestamp(stamp))
+            got.append(f"{stamp}={actual}")
+            if actual != want:
+                raise AssertionError(f"{stamp} 应归交易日 {want}，实得 {actual}")
+
+        # 反证老写法确实会错，免得以后又改回去
+        old = tqdata.trading_days(
+            pd.DatetimeIndex([pd.Timestamp("2026-11-30 21:05")]))[0]
+        if str(pd.Timestamp(old).date()) != "2026-11-30":
+            raise AssertionError("老写法的反证失效，请重查夜盘交易日口径")
+
+        src = inspect.getsource(SR.PortfolioRunner._cross_step)
+        if "scheduled_trading_day(now)" not in src:
+            raise AssertionError("_cross_step 没用修正后的交易日口径")
+        if "tqdata.trading_days(pd.DatetimeIndex([now]))" in src:
+            raise AssertionError("_cross_step 又用回单根时间戳的老写法")
+        return "；".join(got) + "；_cross_step 已改走 daylimit 口径"
+
+    check("截面夜盘交易日：21:05 归下一交易日", _cross_night_trading_day)
+
     def _cross_clock_param_and_5m_price():
         """调仓时刻是策略参数；日线回测按那一刻的 5m 价成交。"""
         import pandas as pd
@@ -19375,7 +19470,7 @@ def _run() -> tuple[bool, list[str]]:
         orig = tqdata.load_main
         tqdata.load_main = lambda *a, **k: m5
         try:
-            px = CX._exec_close_panel(frames, ccfg, idx)
+            px, tpx = CX._exec_close_panel(frames, ccfg, idx, return_times=True)
         finally:
             tqdata.load_main = orig
         if px is None or "RB_SHFE" not in px.columns:
@@ -19383,9 +19478,74 @@ def _run() -> tuple[bool, list[str]]:
         if max(abs(float(px["RB_SHFE"].iloc[i]) - [3102.0, 3112.0, 3122.0][i])
                for i in range(3)) > 1e-9:
             raise AssertionError(f"5m 调仓价不对：{px['RB_SHFE'].tolist()}")
-        return "参数=09:35；回测取 5m 09:35 价 3102/3112/3122（不是日线 3000）"
+        if tpx is None or "RB_SHFE" not in tpx.columns:
+            raise AssertionError("没带出 5m 调仓时刻面板")
+        bad_t = [str(t) for t in tpx["RB_SHFE"].tolist()
+                 if (t.hour, t.minute) != (9, 35)]
+        if bad_t:
+            raise AssertionError(f"交易时刻不是 09:35：{bad_t}")
+
+        # 交易记录要用这根 5m 的真实时刻，不是日线 00:00
+        w = pd.DataFrame({"RB_SHFE": [1.0, 1.0, 0.0]}, index=idx)
+        tr = CX.trades_from_weights(w, px, dates=tpx)
+        if len(tr) != 1:
+            raise AssertionError(f"手数/时刻用例应只有一笔，实得 {len(tr)}")
+        if (tr[0].entry_date.hour, tr[0].entry_date.minute) != (9, 35) \
+                or (tr[0].exit_date.hour, tr[0].exit_date.minute) != (9, 35):
+            raise AssertionError(
+                f"交易记录时刻没用 5m：{tr[0].entry_date} → {tr[0].exit_date}")
+        return ("参数=09:35；回测取 5m 09:35 价 3102/3112/3122（不是日线 3000）；"
+                "交易记录开平时刻同样是 09:35")
 
     check("截面参数：调仓时刻 + 回测 5m 成交价", _cross_clock_param_and_5m_price)
+
+    def _cross_night_5m_exec_price():
+        """21:05 那根 5m 必须归到**下一交易日**；否则 5m 价永远对不上日线索引。
+
+        2026-12-01 用户问「具体价格有从 5m 数据获取吗」：全夜盘篮子按 tqdata
+        的老分组只会拿到 11-27（夜盘当日），日线索引却是 11-30 ⇒ 静默回落到
+        日线收盘。这里钉死价格与成交时刻都来自 11-27 21:05 那根。
+        """
+        import pandas as pd
+
+        from ttrade import cross as CX
+        from ttrade import replay as RP
+        from ttrade import strategy_store as _SS
+        from ttrade import tqdata
+
+        cfg = _SS.StrategyConfig(
+            name="夜盘 5m 自检", family="cross", period="1d",
+            multi_symbols=["RB_SHFE"], cross_rebalance_time="21:05")
+        bt = RP.make_bt(RP.market_of(cfg), RP.resolve_allow_short(cfg), cfg)
+        ccfg = RP.cross_config(cfg, bt, period="1d")
+
+        idx = pd.DatetimeIndex([pd.Timestamp("2026-11-30")])
+        frames = {"RB_SHFE": pd.DataFrame({
+            "open": [3000.0], "high": [3010.0], "low": [2990.0],
+            "close": [3000.0], "volume": [100.0]}, index=idx)}
+        m5 = pd.DataFrame({
+            "open": [3105.0], "high": [3120.0], "low": [3100.0],
+            "close": [3110.0], "volume": [100.0]},
+            index=pd.DatetimeIndex([pd.Timestamp("2026-11-27 21:05")]))
+        orig = tqdata.load_main
+        tqdata.load_main = lambda *a, **k: m5
+        try:
+            px, tpx = CX._exec_close_panel(frames, ccfg, idx, return_times=True)
+        finally:
+            tqdata.load_main = orig
+        if px is None or float(px["RB_SHFE"].iloc[0]) != 3110.0:
+            raise AssertionError(
+                f"夜盘 5m 价没对上日线交易日：{px['RB_SHFE'].tolist() if px is not None else None}")
+        if pd.Timestamp(tpx["RB_SHFE"].iloc[0]) != pd.Timestamp("2026-11-27 21:05"):
+            raise AssertionError(f"成交时刻不是前一夜 21:05：{tpx['RB_SHFE'].tolist()}")
+
+        w = pd.DataFrame({"RB_SHFE": [1.0]}, index=idx)
+        tr = CX.trades_from_weights(w, px, dates=tpx)
+        if len(tr) != 1 or pd.Timestamp(tr[0].entry_date) != pd.Timestamp("2026-11-27 21:05"):
+            raise AssertionError(f"交易记录没写夜盘时刻：{[str(t.entry_date) for t in tr]}")
+        return "11-27 21:05 的 5m 价 3110 → 交易日 11-30；交易记录时刻=11-27 21:05"
+
+    check("截面夜盘 5m 成交价与时刻：21:05 归下一交易日", _cross_night_5m_exec_price)
 
     def _factor_no_lookahead():
         """因子不许吃未来数据 —— **截断不变性**。

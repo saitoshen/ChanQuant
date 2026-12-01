@@ -2479,8 +2479,11 @@ class PortfolioRunner:
                 x.sched_hm = cross_live.scheduled_clock(x.cfg)
             now = pd.Timestamp.now()
             try:
-                td = str(pd.Timestamp(
-                    tqdata.trading_days(pd.DatetimeIndex([now]))[0]).date())
+                # 🔴 单根夜盘时间戳不能喂 tqdata.trading_days()——那套映射依赖
+                # 同批输入里的日盘时间戳，只有 21:05 一根时 day_session 为空，
+                # 会落回当天（11-30 夜盘被写成 11-30，本该是 12-01）。统一走
+                # cross_live.scheduled_trading_day()（daylimit 口径）。
+                td = cross_live.scheduled_trading_day(now)
             except Exception:  # noqa: BLE001
                 td = now.strftime("%Y-%m-%d")
             hm = tuple(x.sched_hm)
@@ -3724,7 +3727,10 @@ class PortfolioRunner:
                 # 分支就是 `max(1, lots_round(risk_amount / (stop_dist × 乘数)))`）
                 return int(size_lots_intrabar(bt_cfg(cfg), float(px), 0.0, d, m))
         try:
-            cut = df.iloc[: j + 1]
+            # 🔴 j 是 T+1 成交那根；回测在开盘成交时只认 T 根已收完的 ATR
+            # （`atr_arr[i-1]`），不能把 j 这根自己的 high/low/close 算进去。
+            # 2026-12-01 起与 `backtest.run_backtest` / `run_level_backtest` 同口径。
+            cut = df.iloc[:j] if j > 0 else df.iloc[:1]
             a = atr(cut, cfg.stop_atr_n)
         except Exception:                    # noqa: BLE001 - 算不出就退回本根
             return 0

@@ -39,7 +39,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from ttrade import costs, factors, symbols_info
+from ttrade import costs, daylimit, factors, symbols_info
 from ttrade import factor_strategy as fstrat
 from ttrade.backtest import BacktestConfig, Trade
 from ttrade.strategies import STRATEGIES, run_strategy
@@ -782,7 +782,8 @@ def trades_from_weights(weights: pd.DataFrame,
                         cvec: pd.Series | None = None,
                         eq_prev: pd.Series | None = None,
                         mults: pd.Series | None = None,
-                        scales: pd.DataFrame | None = None) -> list[Trade]:
+                        scales: pd.DataFrame | None = None,
+                        dates: pd.DataFrame | None = None) -> list[Trade]:
     """把权重矩阵翻成逐笔交易：每个品种「同向连续持仓」算一笔。
 
     截面策略没有「一次开一手、一次平一手」的成交，仓位是按权重挂着的。要给出
@@ -830,6 +831,10 @@ def trades_from_weights(weights: pd.DataFrame,
     取「开仓那一根」的权重和价格，不是段内平均值 —— 用户要的是「这笔开了多少
     手」，段内调仓会让名义额变，那属于加仓，不是这一笔的开仓量（同一个判据
     见 MEMORY #203）。
+
+    `dates` 是可选的「按品种的成交时刻面板」。日线截面配了固定调仓时刻后，
+    价格来自那根 5m，交易记录也该写 21:05 / 09:05 而不是日线的 00:00。
+    不给就沿权重索引（老口径，逐位不变）。
     """
     out: list[Trade] = []
     if weights is None or weights.empty:
@@ -842,6 +847,13 @@ def trades_from_weights(weights: pd.DataFrame,
             continue
         w = weights[sym].to_numpy(dtype=float)
         px = close[sym].to_numpy(dtype=float)
+        # 成交时刻：日线截面用 5m 调仓那根的真实时间（21:05 等），不是 00:00
+        out_idx = (dates[sym].reindex(idx)
+                   if dates is not None and sym in getattr(dates, "columns", ())
+                   else idx)
+
+        def _at(seq, j):
+            return seq.iloc[j] if hasattr(seq, "iloc") else seq[j]
         # 这个品种的合约乘数 / 逐根复权因子（手数用，见上面「手数」那段）
         mt = float((mults.get(sym, 1.0) if mults is not None else 1.0) or 1.0)
         if mt <= 0:
@@ -912,7 +924,7 @@ def trades_from_weights(weights: pd.DataFrame,
             else:
                 why = "权重归零"
             out.append(Trade(
-                entry_date=idx[i], exit_date=idx[k],
+                entry_date=_at(out_idx, i), exit_date=_at(out_idx, k),
                 entry_price=p0, exit_price=p1, ret=float(ret),
                 bars=int(k - i), direction=int(s), open_position=bool(opened),
                 lots=float(lots),   # 占本金的比例，`to_result` 乘回本金（同 gross/cost）
@@ -1023,31 +1035,40 @@ def _clip_to_bt(obj, cfg):
 
 
 def _exec_close_panel(frames: dict[str, pd.DataFrame], cfg: CrossConfig,
-                      idx: pd.DatetimeIndex) -> pd.DataFrame | None:
+                      idx: pd.DatetimeIndex,
+                      return_times: bool = False):
     """日线截面：用**调仓时刻那根 5m** 的价格代替日线收盘作为成交价。
 
     2026-11-30 用户要求：实盘固定时刻调仓（21:05 / 09:05 / 09:35），
     回测不能还按 15:00 日线收盘成交。只配了 `rebalance_time` 才启用；
     没配、不是日线、或某个品种没有 5m 库时保持原口径，不静默造价。
+
+    `return_times=True` 时同时返回「每个交易日对应的**真实 5m 时间戳**」面板，
+    供交易记录显示 21:05 这类具体时刻（夜盘 21:05 归属下一交易日，所以不能
+    拿交易日日期 + 调仓时分拼一个假时间）。默认仍只返回价格面板，老调用不变。
     """
+    def _none():
+        return (None, None) if return_times else None
+
     raw = str(getattr(cfg, "rebalance_time", "") or "").strip()
     if not raw or not isinstance(idx, pd.DatetimeIndex) or len(idx) == 0:
-        return None
+        return _none()
     try:
         hh, mm = (int(x) for x in raw.replace("：", ":").split(":")[:2])
         if not (0 <= hh <= 23 and 0 <= mm <= 59):
-            return None
+            return _none()
     except (TypeError, ValueError):
-        return None
+        return _none()
     from ttrade import barclock, tqdata
 
     try:
         if int(barclock.rt_sec(str(getattr(cfg, "period", "") or ""))) < 86400:
-            return None
+            return _none()
     except Exception:  # noqa: BLE001
-        return None
+        return _none()
     want = (hh, mm)
     out: dict[str, pd.Series] = {}
+    tout: dict[str, pd.Series] = {}
     for key, df in frames.items():
         sym, _, exn = str(key).rpartition("_")
         if not sym:
@@ -1063,20 +1084,38 @@ def _exec_close_panel(frames: dict[str, pd.DataFrame], cfg: CrossConfig,
         if not hit.any():
             continue
         sub = m5.loc[hit]
-        td = tqdata.trading_days(sub.index)
+        # 🔴 sub 里全是要找的那个时刻（21:05 就是一根根 21:05），
+        # tqdata.trading_days() 靠同批输入里的日盘时间戳找下一交易日，
+        # 这里 day_session 必为空 ⇒ 夜盘永远落回当日，5m 价对不上日线索引，
+        # 于是悄悄退回日线收盘（2026-12-01 用户问「价格真从 5m 取吗」）。
+        # 直接用全系统统一的 daylimit 口径：21:05 归下一交易日、周末顺延。
+        td = pd.Series(
+            pd.to_datetime([daylimit.trading_day(t.to_pydatetime())
+                            for t in sub.index]),
+            index=sub.index)
         px = pd.to_numeric(sub["close"], errors="coerce").groupby(td.to_numpy()).last()
         ser = px.reindex(idx)
-        if ser.notna().any():
-            out[key] = ser
+        if not ser.notna().any():
+            continue
+        out[key] = ser
+        if return_times:
+            # 同一交易日可能对应前一夜的 21:05；取那根的真实时间戳，不自己拼
+            tm = pd.Series(sub.index, index=td.to_numpy()).groupby(level=0).last()
+            tout[key] = tm.reindex(idx)
     if not out:
-        return None
+        return (None, None) if return_times else None
     panel = pd.DataFrame(out).reindex(idx)
-    # 缺的那一两根沿用同列日线收盘：宁可局部旧口径，也不能凭空造价
+    tpanel = pd.DataFrame(tout).reindex(idx) if return_times else None
+    # 缺的那一两根沿用同列日线收盘 / 原索引：宁可局部旧口径，也不能凭空造价
     daily_close = close_panel(frames)
     for key in panel.columns:
         if key in daily_close.columns:
             panel[key] = panel[key].fillna(daily_close[key])
-    return panel
+    if tpanel is not None:
+        fallback = pd.Series(idx, index=idx)
+        for key in tpanel.columns:
+            tpanel[key] = tpanel[key].where(tpanel[key].notna(), fallback)
+    return (panel, tpanel) if return_times else panel
 
 
 def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
@@ -1190,7 +1229,8 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
     close_all = close
     # 日线截面配了固定调仓时刻：收益和成交都按那根 5m 的价算，
     # 否则日线收盘（15:00）和实盘 21:05/09:05 成交对不上
-    exec_close = _exec_close_panel(frames, cfg, close.index)
+    exec_close, exec_dates = _exec_close_panel(
+        frames, cfg, close.index, return_times=True)
     if exec_close is not None:
         close_all = close.copy()
         for _c in exec_close.columns:
@@ -1280,7 +1320,8 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
             "trades": trades_from_weights(
                 weights[[sym]], close[[sym]], rets=rets[[sym]],
                 cvec=pd.Series({sym: cv}, dtype=float), eq_prev=ones,
-                mults=mults, scales=scales),
+                mults=mults, scales=scales,
+                dates=exec_dates[[sym]] if exec_dates is not None else None),
         }
     return CrossResult(
         equity=equity, weights=weights, metrics=m,
@@ -1290,7 +1331,8 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
         # `eq_prev` 给常数 1.0（= 本金）：单利下每根的盈亏都按本金算，
         # 不是按当时权益算
         trades=trades_from_weights(weights, close, rets=rets, cvec=cvec,
-                                   eq_prev=ones, mults=mults, scales=scales),
+                                   eq_prev=ones, mults=mults, scales=scales,
+                                   dates=exec_dates),
         per_symbol=per_symbol,
         score=score,
         # 第二步自己的时钟（因子分析页要用它算横截面 IC）。以前这里只有第一步

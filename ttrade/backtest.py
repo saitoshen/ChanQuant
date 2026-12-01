@@ -1101,7 +1101,11 @@ def run_level_backtest(data: pd.DataFrame, cfg: "BacktestConfig",
 
         if want_dir != 0:
             if not legs:
-                a = float(atr_arr[i]) if atr_arr is not None else 0.0
+                # T 日收盘信号 → T+1 开盘成交：这根 bar 的 ATR 要等收盘才知道，
+                # 不能拿来定开盘的手数（2026-12-01 用户：ATR 要用开仓时刻之前的）。
+                # 与 `target = roll(sig,1)` 同一根，取上一根已收完的 ATR。
+                j = i - 1 if i > 0 else 0
+                a = float(atr_arr[j]) if atr_arr is not None else 0.0
                 sp = _slip(open_[i], i)
                 fill = open_[i] + sp if want_dir > 0 else open_[i] - sp
                 unit_q = size_lots(cfg, fill, cash, a if a == a else 0.0)
@@ -1653,7 +1657,10 @@ def run_backtest(df: pd.DataFrame, cfg: BacktestConfig | None = None, label: str
             if want != 0:
                 sp = cfg.slip_amount(open_[i], scale[i] if scale is not None else 1.0)
                 price = open_[i] + sp if want > 0 else open_[i] - sp
-                a = float(atr_arr[i]) if atr_arr is not None else 0.0
+                # 同 `run_level_backtest`：T+1 开盘成交只能用 T 日那根已收完的
+                # ATR，不能吃当根（开盘时还没收盘）的高/低/收。
+                j = i - 1 if i > 0 else 0
+                a = float(atr_arr[j]) if atr_arr is not None else 0.0
                 q = size_lots(cfg, price, cash, a if a == a else 0.0)
                 if q > 0:
                     fee = cfg.fee_amount(q, mult, price)      # 开仓手续费

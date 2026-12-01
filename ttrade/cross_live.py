@@ -42,6 +42,7 @@ import numpy as np
 import pandas as pd
 
 from ttrade import cross as CX
+from ttrade import daylimit
 from ttrade import factor_strategy as fstrat
 from ttrade import replay
 
@@ -89,6 +90,22 @@ def scheduled_clock(cfg) -> tuple[int, int]:
     if all_night:
         return 21, 5
     return 9, 5
+
+
+def scheduled_trading_day(now) -> str:
+    """挂钟时刻 → 调仓用的交易日（YYYY-MM-DD），夜盘 20:00 后归下一工作日。
+
+    🔴 不能拿 `tqdata.trading_days(pd.DatetimeIndex([now]))` 干这件事：那套映射
+    要靠**同一批输入里的日盘时间戳**找「下一个交易日」。只塞一根 21:05 的时间
+    戳时 `day_session` 是空的，夜盘分支直接跳过，会原样落回当天 —— 2026-12-01
+    用户报「11-30 夜盘就调仓」时，新代码正是这么把 12-01 写成了 11-30。
+
+    这里改用 `daylimit.trading_day()`：它本来就是全系统「此刻属于哪个交易日」
+    的唯一口径（撤单额度 / 当日盈亏都用它），周末自然顺延到周一。
+    """
+    if isinstance(now, pd.Timestamp):
+        now = now.to_pydatetime()
+    return daylimit.trading_day(now)
 
 
 class CrossRefused(Exception):
