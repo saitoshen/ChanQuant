@@ -250,7 +250,7 @@
     "end": "2026-11-30",
     "med_amount": 3364787.5,
     "adj_factor_end": 0.955707,
-    "adj_factor_span": 1.4757,
+    "adj_factor_span": 1.4896,
     "adjusted": true,
     "file": "MA_CZCE.csv"
   },
@@ -325,7 +325,7 @@
     "end": "2026-11-30",
     "med_amount": 525267.9,
     "adj_factor_end": 1.219792,
-    "adj_factor_span": 1.2289,
+    "adj_factor_span": 1.2526,
     "adjusted": true,
     "file": "PL_CZCE.csv"
   },
@@ -370,7 +370,7 @@
     "end": "2026-11-30",
     "med_amount": 1076734.4,
     "adj_factor_end": 0.983803,
-    "adj_factor_span": 1.0854,
+    "adj_factor_span": 1.0949,
     "adjusted": true,
     "file": "PX_CZCE.csv"
   },
@@ -640,7 +640,7 @@
     "end": "2026-11-30",
     "med_amount": 513039.7,
     "adj_factor_end": 2.954716,
-    "adj_factor_span": 3.8297,
+    "adj_factor_span": 3.8507,
     "adjusted": true,
     "file": "B_DCE.csv"
   },
@@ -730,7 +730,7 @@
     "end": "2026-11-30",
     "med_amount": 2360029.0,
     "adj_factor_end": 0.902343,
-    "adj_factor_span": 1.3413,
+    "adj_factor_span": 1.3733,
     "adjusted": true,
     "file": "EG_DCE.csv"
   },
@@ -985,7 +985,7 @@
     "end": "2026-11-30",
     "med_amount": 159487.8,
     "adj_factor_end": 0.969379,
-    "adj_factor_span": 1.0004,
+    "adj_factor_span": 1.0316,
     "adjusted": true,
     "file": "PD_GFEX.csv"
   },
@@ -1044,7 +1044,7 @@
     "start": "2020-11-19",
     "end": "2026-11-30",
     "med_amount": 329079.2,
-    "adj_factor_end": 1.037593,
+    "adj_factor_end": 1.049614,
     "adj_factor_span": 1.0621,
     "adjusted": true,
     "file": "BC_INE.csv"
@@ -1090,7 +1090,7 @@
     "end": "2026-11-30",
     "med_amount": 1041722.6,
     "adj_factor_end": 0.671734,
-    "adj_factor_span": 1.4887,
+    "adj_factor_span": 1.4942,
     "adjusted": true,
     "file": "NR_INE.csv"
   },
@@ -1120,7 +1120,7 @@
     "end": "2026-11-30",
     "med_amount": 183860.7,
     "adj_factor_end": 0.982646,
-    "adj_factor_span": 1.0177,
+    "adj_factor_span": 1.025,
     "adjusted": true,
     "file": "AD_SHFE.csv"
   },
@@ -1285,7 +1285,7 @@
     "end": "2026-11-30",
     "med_amount": 70799.5,
     "adj_factor_end": 1.012449,
-    "adj_factor_span": 1.0153,
+    "adj_factor_span": 1.0194,
     "adjusted": true,
     "file": "OP_SHFE.csv"
   },
