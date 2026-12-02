@@ -4,9 +4,9 @@
     "name": "苹果",
     "exchange": "NASDAQ",
     "secid": "105.AAPL",
-    "rows": 5063,
+    "rows": 5064,
     "start": "2006-10-12",
-    "end": "2026-11-27",
+    "end": "2026-11-30",
     "file": "AAPL.csv",
     "source": "tushare",
     "adjusted": false
