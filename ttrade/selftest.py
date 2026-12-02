@@ -4438,6 +4438,10 @@ def _run() -> tuple[bool, list[str]]:
             def make():
                 run = R.PortfolioRunner(spec)
                 run._contract_quote = lambda sym: _Q()      # noqa: ARG005
+                # 这条用例用盘口的 pre_close=1000 当昨收；真昨收那两条路要桩掉，
+                # 否则会去读 RB 的真实日线（3078 左右），整条用例变成测行情数据。
+                run._live_prev_close = lambda st, td: 0.0
+                run._db_prev_close = lambda st, td: 0.0
                 run._last_px = lambda sym: 1200.0           # noqa: ARG005
                 run.add(cfg)
                 return run, run._slots["__theory_a"]
@@ -16450,6 +16454,9 @@ def _run() -> tuple[bool, list[str]]:
 
         # 不连行情：直接把盘口换成固定值。乘数走真实品种信息表（和下单同源）
         run._contract_quote = lambda sym: _Q()      # noqa: ARG005
+        # 昨收 1000 由盘口 _Q.pre_close 给；真昨收那两条路桩掉，别读 RB 真行情
+        run._live_prev_close = lambda st, td: 0.0
+        run._db_prev_close = lambda st, td: 0.0
         mult = run._volume_multiple(st)
         if mult <= 0:
             raise RuntimeError("RB 的乘数读不到，品种信息表没维护")
@@ -16962,6 +16969,9 @@ def _run() -> tuple[bool, list[str]]:
             st = run._slots[sid]
             st.underlying = "CZCE.SR701"
             run._contract_quote = lambda sym: _Q()      # noqa: ARG005
+            # 昨收 1000 由盘口 _Q.pre_close 给；真昨收那两条路桩掉
+            run._live_prev_close = lambda st, td: 0.0
+            run._db_prev_close = lambda st, td: 0.0
             return run, st
 
         def stub(run, st, ts):
@@ -17216,6 +17226,116 @@ def _run() -> tuple[bool, list[str]]:
 
     check("理论仓只在下一根开盘才变（收盘不改 / 不重复下单）",
           _target_at_next_open)
+
+    def _day_pnl_split_today():
+        """当日盈亏必须**分今仓 / 昨仓**（2026-12-02 用户）。
+
+        现场一（账户透视持仓框）：lc2701 净多 2、`今多 2`、`昨多 0`，开仓均价
+        86120、现价 87240 ⇒ 浮动盈亏 +2240，却显示当日盈亏 **+5440**。多出的
+        3200 = (86120 − 84520) × 2，那是**昨天**那段，被一刀切按昨收算了进去。
+
+        现场二（组合页 NR 30m / 2h）：两条腿当日 −6103 / −3603、持仓都是
+        −3250。它们是隔夜仓，基准「昨收」却取了 `_pre_px()` 的 `pre_close`
+        —— 天勤 / CTP 那个字段是**昨结算**，NR 昨天收盘 16280、结算 16244.7，
+        差 35.3 点 × 1 手 × 乘数 10 = 353，正好就是 −3603 与 −3250 的差。
+        """
+        import inspect
+        from ttrade import ctp_live as CL
+        from ttrade import strategy_runner as SR
+
+        # ① 全今多：当日盈亏必须等于浮动盈亏，不能再多算昨收→今开那一段
+        got = CL.day_pnl_by_side(87240.0, 84520.0, 1.0,
+                                 0, 0, 2, 0, 86120.0, 0.0)
+        if abs(got - 2240.0) > 1e-6:
+            raise RuntimeError(f"lc2701 全今多当日盈亏应是 +2240：{got}")
+        old = (87240.0 - 84520.0) * 2 * 1
+        if abs(old - 5440.0) > 1e-6:
+            raise RuntimeError("复现旧口径失败，用例失去意义")
+        if got == old:
+            raise RuntimeError("今仓仍按昨收算了")
+
+        # ② 全昨空：仍是老口径 (现价 − 昨收) × 净手
+        got2 = CL.day_pnl_by_side(16605.0, 16280.0, 10.0,
+                                  0, 1, 0, 0, 0.0, 0.0)
+        if abs(got2 - (-3250.0)) > 1e-6:
+            raise RuntimeError(f"全昨空当日盈亏应是 −3250：{got2}")
+
+        # ③ 混合：昨多 1 按昨收 + 今多 1 按今开
+        got3 = CL.day_pnl_by_side(16605.0, 16280.0, 10.0,
+                                  1, 0, 1, 0, 16405.0, 0.0)
+        if abs(got3 - 5250.0) > 1e-6:
+            raise RuntimeError(f"混合多仓当日盈亏应是 +5250：{got3}")
+
+        # ④ 混合成本剥离：CTP 总成本里昨仓按昨结算重置，剥出来必须是今开价
+        cost = 1 * 16280.0 * 10 + 1 * 16405.0 * 10
+        avg = CL.today_open_avg(cost, 1, 1, 16342.5, 16280.0, 10.0)
+        if abs(avg - 16405.0) > 1e-6:
+            raise RuntimeError(f"混合成本里没剥出今开价：{avg}")
+        if abs(CL.today_open_avg(cost, 0, 2, 16405.0, 16280.0, 10.0)
+               - 16405.0) > 1e-6:
+            raise RuntimeError("全今仓时今开价应直接用混合均价")
+
+        # ⑤ 端到端：持仓表那一行走 `_positions()` 也要变成 +2240
+        hub = object.__new__(CL.CtpHub)
+        hub._mult = lambda ins: 1
+        hub._ex_of = lambda ins: "GFEX"
+        hub.md = type("_Md", (), {"last": lambda self, ins: {
+            "last": 87240.0, "pre_close": 84520.0}})()
+        src = {"lc2701": {
+            "long": 2, "short": 0, "long_today": 2, "short_today": 0,
+            "long_yd": 0, "short_yd": 0,
+            "price": 172240.0, "cost_long": 172240.0, "cost_short": 0.0,
+            "profit": 2240.0, "margin": 18390.0}}
+        rows = hub._positions(src, {})
+        if abs(rows[0]["position_profit"] - 2240.0) > 1e-6:
+            raise RuntimeError(f"持仓表 lc2701 当日盈亏应是 +2240："
+                               f"{rows[0]['position_profit']}")
+
+        # ⑥ 昨收基准：真昨收优先，`pre_close`（昨结算）只能兜底且必须留话
+        r = object.__new__(SR.PortfolioRunner)
+        r._live_prev_close = lambda st, td: 16280.0
+        r._db_prev_close = lambda st, td: 16280.0
+        r._pre_px = lambda sym: 16244.7
+        _fake_st = type("_St", (), {"underlying": "INE.nr2701"})()
+        v, note = r._day_base(_fake_st, "2026-12-02")
+        if abs(v - 16280.0) > 1e-6 or note:
+            raise RuntimeError(f"昨收没优先取到日盘收盘：{v} / {note!r}")
+        r._live_prev_close = lambda st, td: 0.0
+        r._db_prev_close = lambda st, td: 0.0
+        v, note = r._day_base(_fake_st, "2026-12-02")
+        if abs(v - 16244.7) > 1e-6 or not note:
+            raise RuntimeError(f"昨结算兜底没留说明：{v} / {note!r}")
+
+        # ⑦ 三处调用点都必须走同一条链，谁都不许再把 _pre_px 排第一
+        for name in ("_slot_pnl", "_note_order_close",
+                     "_today_realized_from_backtest"):
+            src_txt = inspect.getsource(getattr(SR.PortfolioRunner, name))
+            if "_day_base(" not in src_txt:
+                raise RuntimeError(f"{name} 没走 _day_base() 昨收链")
+        src_txt = inspect.getsource(SR.PortfolioRunner._day_base)
+        i_live = src_txt.find("lambda: self._live_prev_close(st, today)")
+        i_pre = src_txt.find("v = self._pre_px(st.underlying)")
+        if i_live < 0 or i_pre < 0 or i_live > i_pre:
+            raise RuntimeError("_day_base 仍把昨结算排在真昨收前面")
+
+        # ⑧ 天勤账户那张持仓表也要走同一口径（helper 复制在此，避开循环导入）
+        from ttrade import tqlive as TQ
+        got4 = TQ.day_pnl_split_today(2, 0, 2, 0, 86120.0, 0.0,
+                                      87240.0, 84520.0, 1.0, 9999.0)
+        if abs(got4 - 2240.0) > 1e-6:
+            raise RuntimeError(f"天勤账户持仓表全今多应是 +2240：{got4}")
+        if abs(TQ.day_pnl_split_today(2, 0, 2, 0, 86120.0, 0.0,
+                                      0.0, 84520.0, 1.0, 9999.0)
+               - 9999.0) > 1e-6:
+            raise RuntimeError("天勤拿不到现价时要退回 SDK 原值，不许写 0")
+
+        return ("昨仓按昨收、今仓按今日开仓价：lc2701 全今多 +2240（旧算法"
+                " +5440）；全昨空仍按昨收；混合多空分腿；CTP 混合成本能剥出"
+                "今开价；持仓表端到端一致；组合页昨收优先日盘收盘、昨结算只兜底"
+                "且留 note")
+
+    check("当日盈亏分今仓昨仓（持仓框 + 组合页昨收口径）",
+          _day_pnl_split_today)
 
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
@@ -19748,6 +19868,9 @@ def _run() -> tuple[bool, list[str]]:
             pre_close = 1000.0
 
         run._contract_quote = lambda sym: _Q()      # noqa: ARG005
+        # 昨收 1000 由盘口 _Q.pre_close 给；真昨收那两条路桩掉，别读 RB 真行情
+        run._live_prev_close = lambda st, td: 0.0
+        run._db_prev_close = lambda st, td: 0.0
         mult = run._volume_multiple(st)
         assert mult > 0, "RB 的乘数读不到"
 

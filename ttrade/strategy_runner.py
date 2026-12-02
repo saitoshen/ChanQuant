@@ -4010,9 +4010,40 @@ class PortfolioRunner:
             return 0.0
         return p if p > 0 and math.isfinite(p) else 0.0
 
+    def _day_base(self, st: "SlotState", today: str) -> tuple[float, str]:
+        """**昨收基准**（当日盈亏 / 已落袋那一半共用）—— 真昨收优先。
+
+        🔴 **不能把 `_pre_px()` 排第一**（2026-12-02 用户报 NR 30m / 2h）：
+        `_pre_px()` 读的 `pre_close` 在**天勤和 CTP 两边都是「昨结算价」**，不是
+        「昨日收盘价」（见 `broker_api._fill_quotes()` 的注释）。用户定的口径是
+        「昨仓按 **当前价 − 昨日收盘价**」——结算价和收盘价能差几十点，NR 那两条
+        腿就差出 353 元（昨收 16280、昨结算 16244.7，1 手 × 乘数 10）。
+
+        真昨收只能从行情里取「`today` 之前、最后一根**日盘** bar 的 close」：
+        `_prev_close()` 明确要求 `hour < 18`（夜盘 21:00 那根属于次日，不能当
+        昨收）。所以顺序是 实时序列 → 本地库 → 昨结算兜底。
+
+        返回 `(基准价, 说明)`；说明非空表示**退到了昨结算**，调用方必须写进
+        note / 日志 —— 不能让用户把一个不同口径的数字当成昨收看。
+        """
+        for fn in (lambda: self._live_prev_close(st, today),
+                   lambda: self._db_prev_close(st, today)):
+            try:
+                v = float(fn() or 0)
+            except Exception:                  # noqa: BLE001 - 只影响显示
+                v = 0.0
+            if v > 0 and math.isfinite(v):
+                return v, ""
+        v = self._pre_px(st.underlying)
+        if v > 0 and math.isfinite(v):
+            return v, "昨收没取到，退用昨结算价（口径不同，去数据管理补该品种历史）"
+        return 0.0, ""
+
     def _pre_px(self, symbol: str) -> float:
         """昨结算价。天勤叫 `pre_close`（它就是昨结算），CTP / 融航叫
-        `pre_settlement` / `pre_close` —— 都试一遍，取到就用。"""
+        `pre_settlement` / `pre_close` —— 都试一遍，取到就用。
+
+        🔴 它是**昨结算**，不是昨收。要昨收走 `_day_base()`。"""
         if not symbol:
             return 0.0
         q = self._contract_quote(symbol)
@@ -4794,18 +4825,20 @@ class PortfolioRunner:
         if theo_day and theo_day == td:
             pre = entry
         else:
-            # 隔夜仓 ⇒ 昨收。四级退路与 `_note_order_close` 完全一致：
-            # 买盘口 → 实时序列 → 本地库 → 建仓价（最后那级会写进 note）。
-            pre = (self._pre_px(st.underlying)
-                   or self._live_prev_close(st, td)
-                   or self._db_prev_close(st, td))
+            # 隔夜仓 ⇒ **昨收**（昨日日盘那根的 close），与 `_note_order_close`
+            # 完全同一条链：实时序列 → 本地库 → 昨结算兜底 → 建仓价。
+            # 🔴 顺序不能改：`_pre_px()` 的 `pre_close` 是昨结算，不是昨收 ——
+            # 2026-12-02 NR 30m/2h 就是把它排第一，当日盈亏比持仓多出 353 元。
+            pre, base_note = self._day_base(st, td)
             if pre <= 0:
                 # 三条路全废（刚加载、主连还没推来、库也没有）：退回建仓价兜底，
                 # 绝不因此把这一格写成 0（11-26 那三条「平仓盈亏为 0」的坑）
                 pre = entry
-                note = "买盘口/实时/库都拿不到昨收，当日盈亏暂按建仓价算"
+                note = "实时序列/库都拿不到昨收，当日盈亏暂按建仓价算"
             elif not theo_day:
                 note = "理论建仓日未知，当日盈亏按昨收算"
+            if base_note:
+                note = f"{note}；{base_note}" if note else base_note
         day = (px - pre) * qty * mult + real
         return price, day, pos, note
 
@@ -4852,17 +4885,18 @@ class PortfolioRunner:
             return
         # 昨收在**这一刻**定下来（事后结算价一改，这笔数就漂了）。
         # 四级退路，一律**原始价**口径（和发单价 `px` 同源）：
-        #   买盘口 `pre_close` → 实时序列「今天那根之前」最后一根 → 本地库
-        #   （`adjust="none"`）→ 理论建仓价。
-        # 🔴 最后那级是「整段持仓盈亏」不是当日盈亏，只在**前三级全废**时才用，
+        #   实时序列「今天那根之前」最后一根**日盘** → 本地库（`adjust="none"`）
+        #   → 昨结算兜底 → 理论建仓价。
+        # 🔴 `pre_close` 是**昨结算**不是昨收，只能垫底（`_day_base()`）；
+        # 最后那级是「整段持仓盈亏」不是当日盈亏，只在前面全废时才用，
         # 而且必须留日志（白糖 2026-11-29 的 −2030 就是无提示地退到了它）。
         day = daylimit.trading_day()
-        pre = (self._pre_px(st.underlying)
-               or self._live_prev_close(st, day)
-               or self._db_prev_close(st, day))
+        pre, base_note = self._day_base(st, day)
+        if base_note:
+            self._log(f"{st.title()}：{base_note}")
         if pre <= 0:
             pre = float(getattr(st, "theo_px", 0) or 0)
-            self._log(f"{st.title()}：买盘口、实时序列、本地库都拿不到昨收，"
+            self._log(f"{st.title()}：实时序列、本地库都拿不到昨收，"
                       f"这一笔已落袋暂用理论建仓价 {pre:.2f} 当基准 —— "
                       "那不是当日盈亏口径，去「数据管理」补一下该品种历史")
         # 记一条**内存腿**（用户 2026-11-29：流水只记在内存里，不落盘）。
@@ -4975,15 +5009,14 @@ class PortfolioRunner:
             return None, ""
 
         mult = self._volume_multiple(st)
-        # 🔴 基准只能是**昨收**：买盘口给的 `pre_close` > 日线里 today 之前那根的
-        # 收盘（`_db_prev_close` 直接读日线，不走策略自己的周期）。**绝不退到
-        # 开仓价** —— 那算的是整段持仓盈亏，不是当日盈亏（白糖 2026-11-29：
-        # 平 5221 / 开 5250 → 被算成 −2030）。
+        # 🔴 基准只能是**昨收**（昨日日盘那根 close），统一走 `_day_base()`：
+        # 实时序列 → 本地库 → 昨结算兜底。**绝不退到开仓价** —— 那算的是整段
+        # 持仓盈亏，不是当日盈亏（白糖 2026-11-29：平 5221 / 开 5250 → −2030）。
+        # 🔴 `pre_close` 是昨结算不是昨收，只能垫底（2026-12-02 NR 那两条腿）。
         # 🔴 也**不能**用手上这份 `df`（策略周期）的最后一根：4h 的末根是夜盘
         # 22:00 那根，夜盘属于下一个交易日，它的 close 不是昨收（甲醇 2026-11-29
         # 就是这么把 −2250 算成 +150 的）。
-        pre = (self._pre_px(st.underlying)
-               or self._db_prev_close(st, today))
+        pre, _ = self._day_base(st, today)
         out = 0.0
         for t in trades:
             if getattr(t, "open_position", False):

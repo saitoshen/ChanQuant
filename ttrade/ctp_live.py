@@ -270,6 +270,52 @@ def split_today_his(p: dict, side: str, total: int) -> tuple[int, int]:
     return total - today, today
 
 
+def today_open_avg(cost_total: float, his_q: int, today_q: int,
+                   avg_all: float, pre: float, mult: float) -> float:
+    """从柜台的**混合**开仓成本里剥出「今天开的那一半」的均价。
+
+    - 全今仓（`his_q == 0`）：`cost_total` 就是今天开的钱，`avg_all` 即答案（精确）；
+    - 混合：CTP 结算后**昨仓成本按昨结算重置**，所以
+      `今仓成本 = 总成本 − 昨仓手数 × 昨结算 × 乘数`。`pre` 用柜台 tick 的
+      `pre_close`（CTP 那边就是昨结算），正好对上；
+    - 剥不出来（没成本 / 没乘数）就退回 `avg_all`（混合均价），至少比全按昨收准。
+    """
+    if today_q <= 0:
+        return 0.0
+    if his_q <= 0 or mult <= 0 or pre <= 0:
+        return float(avg_all or 0.0)
+    try:
+        c = float(cost_total or 0.0) - his_q * pre * mult
+    except (TypeError, ValueError):
+        return float(avg_all or 0.0)
+    if c > 0:
+        v = c / (today_q * mult)
+        if v > 0:
+            return v
+    return float(avg_all or 0.0)
+
+
+def day_pnl_by_side(last: float, pre: float, mult: float,
+                    long_his: int, short_his: int,
+                    long_td: int, short_td: int,
+                    avg_td_long: float, avg_td_short: float) -> float:
+    """**当日盈亏 = 昨仓按昨收 + 今仓按今日开仓价**，多空分开算。
+
+    2026-12-02 用户：「昨仓就按照原来的计算 当前价格 − 昨日收盘价格，但是今仓
+    算当日盈亏，要 当前价格 − 今日开仓价格」。原来整仓一刀切按昨收，于是
+    lc2701 两手持仓全是**今多 2**（开仓均价 86120、现价 87240），浮动盈亏
+    +2240 却显示当日盈亏 +5440 —— 多出来的 3200 正是「昨收 84520 → 今开
+    86120」那一段，它属于**昨天**，不该算进今天。
+
+    多空分腿：多头 `现价 − 成本`，空头 `成本 − 现价`；再乘手数和乘数。
+    """
+    if not (last > 0 and pre > 0 and mult > 0):
+        raise ValueError("价格 / 昨收 / 乘数必须为正")
+    return ((float(last) - float(pre)) * (int(long_his) - int(short_his)) * float(mult)
+            + (float(last) - float(avg_td_long)) * int(long_td) * float(mult)
+            + (float(avg_td_short) - float(last)) * int(short_td) * float(mult))
+
+
 def spec_to_config(spec) -> CtpConfig:
     """`AccountSpec`（kind=ctp）→ `CtpConfig`。
 
@@ -1252,10 +1298,17 @@ class CtpHub:
     def _positions(self, src: dict, account: dict) -> list[dict]:
         """柜台持仓 → 交易页持仓表。
 
-        🔴 「当日盈亏」口径（2026-11-26 用户明确）：**持仓 vs 昨日收盘价**，不是
-        柜台逐日盯市那个 `PositionProfit`（它按**昨结算**算，两者在期货上差很多 ——
-        al2701 截图里昨结算口径 -4,050，按昨收是另一回事）。算不出昨收 / 最新价
-        时退回柜台值，不写 0、不写「—」。
+        🔴 「当日盈亏」口径（2026-11-26 用户明确，2026-12-02 补今昨仓）：
+        **昨仓按 现价 − 昨收；今仓按 现价 − 今日开仓价**，多空分开算。不是柜台
+        逐日盯市那个 `PositionProfit`（它按昨结算算，两者在期货上差很多 ——
+        al2701 截图里昨结算口径 -4,050，按昨收是另一回事）。
+
+        2026-12-02 的现场：lc2701 净多 2 全是**今多**，开仓均价 86120、现价
+        87240，浮动盈亏 +2240，旧算法却显示当日盈亏 +5440 —— 多出来的 3200
+        正是「昨收 84520 → 今开 86120」那段昨天的钱。按 `pos_*_today` 拆开后
+        当日盈亏 = 浮动盈亏 = +2240。
+
+        算不出昨收 / 最新价时退回柜台值，不写 0、不写「—」。
         """
         out = []
         for ins, p in src.items():
@@ -1279,17 +1332,24 @@ class CtpHub:
             cs = float(p.get("cost_short") or 0.0)
             avg_l = (cl / (long_q * mult)) if (long_q and cl > 0) else (avg if long_q else 0.0)
             avg_s = (cs / (short_q * mult)) if (short_q and cs > 0) else (avg if short_q else 0.0)
-            # 当日盈亏 = (现价 − 昨收) × 净手 × 乘数 × 方向。昨收优先 CTP tick 的
-            # `pre_close`（PreClosePrice），没订上的品种退回本地日线最后一根收盘。
-            # 两边都拿不到就用柜台的，绝不拿 0 当昨收硬算出一个「今日大赚」。
+            # 当日盈亏 = 昨仓 (现价 − 昨收) + 今多 (现价 − 今开) + 今空 (今开 − 现价)。
+            # 昨收优先 CTP tick 的 `pre_close`，没订上的品种退回本地日线最后一根
+            # 收盘。两边都拿不到就用柜台的，绝不拿 0 当昨收硬算「今日大赚」。
             tick = (self.md.last(ins) if self.md is not None else None) or {}
             last = float(tick.get("last") or 0.0)
             pre = float(tick.get("pre_close") or 0.0)
             if not pre:
                 pre = _last_daily_close(ins, self._ex_of(ins))
-            day = (float(p.get("profit") or 0.0)
-                   if (last <= 0 or pre <= 0 or mult <= 0)
-                   else (last - pre) * (long_q - short_q) * mult)
+            if last <= 0 or pre <= 0 or mult <= 0:
+                day = float(p.get("profit") or 0.0)
+            else:
+                avg_td_l = today_open_avg(cl, long_q - long_td, long_td,
+                                          avg_l, pre, mult)
+                avg_td_s = today_open_avg(cs, short_q - short_td, short_td,
+                                          avg_s, pre, mult)
+                day = day_pnl_by_side(last, pre, mult,
+                                      long_q - long_td, short_q - short_td,
+                                      long_td, short_td, avg_td_l, avg_td_s)
             out.append({
                 "symbol": ins,
                 "pos": long_q - short_q,

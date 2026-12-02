@@ -379,6 +379,30 @@ def _stamp(ns) -> str:
     return s
 
 
+def day_pnl_split_today(long_q: int, short_q: int,
+                        long_td: int, short_td: int,
+                        avg_long: float, avg_short: float,
+                        last: float, pre: float, mult: float,
+                        fallback: float = 0.0) -> float:
+    """持仓行当日盈亏：昨仓按昨收、今仓按今开（多空分腿）。
+
+    和 `ctp_live.day_pnl_by_side()` 同一个式子；放在这里是**为了避开循环导入**
+    （`ctp_live` 已经 import `tqlive`）。天勤账户的 `position_profit` 是 SDK
+    按昨结算算的，跟用户定的「昨仓昨收 / 今仓今开」口径不同，所以两张账户的
+    持仓表都要过这一道（2026-12-02 用户）。拿不到现价 / 昨收 / 乘数时退回
+    SDK 原值，不写 0。
+    """
+    if not (last > 0 and pre > 0 and mult > 0):
+        return float(fallback or 0.0)
+    his_l = max(0, int(long_q) - int(long_td))
+    his_s = max(0, int(short_q) - int(short_td))
+    td_l = max(0, min(int(long_td), int(long_q)))
+    td_s = max(0, min(int(short_td), int(short_q)))
+    return ((float(last) - float(pre)) * (his_l - his_s) * float(mult)
+            + (float(last) - float(avg_long or 0.0)) * td_l * float(mult)
+            + (float(avg_short or 0.0) - float(last)) * td_s * float(mult))
+
+
 def _mult_of(contract: str) -> float:
     """合约乘数，按合约代码推品种再查本地日线。查不到返回 1.0。
 
@@ -1519,6 +1543,21 @@ class LiveHub:
             pos = int(self._num(p, "pos"))
             if pos == 0 and not self._num(p, "pos_long") and not self._num(p, "pos_short"):
                 continue
+            # 当日盈亏必须分今仓 / 昨仓（2026-12-02 用户）：SDK 的
+            # `position_profit` 按昨结算算，全今仓时会把「昨收 → 今开」那段昨天
+            # 的钱算进今天。现价 / 昨收拿不到就退回 SDK 原值，不写 0。
+            last = 0.0
+            _q = self._watch.get(_sym)
+            if _q is not None:
+                last = float(self._num(_q, "last_price") or 0.0)
+            _day = day_pnl_split_today(
+                int(self._num(p, "pos_long")), int(self._num(p, "pos_short")),
+                int(self._num(p, "pos_long_today")),
+                int(self._num(p, "pos_short_today")),
+                float(self._num(p, "open_price_long") or 0.0),
+                float(self._num(p, "open_price_short") or 0.0),
+                last, self._pre_settle(_sym), _mult_of(_sym),
+                self._num(p, "position_profit"))
             out.append({
                 # `Position` 上没有 `symbol` 属性 —— 合约代码是 `get_position()`
                 # 返回的 dict 的 key。早先取 `p.symbol` 拿到空串，持仓表的「合约」
@@ -1536,7 +1575,7 @@ class LiveHub:
                 "float_profit": self._num(p, "float_profit"),
                 "float_profit_long": self._num(p, "float_profit_long"),
                 "float_profit_short": self._num(p, "float_profit_short"),
-                "position_profit": self._num(p, "position_profit"),
+                "position_profit": _day,
                 "margin": self._num(p, "margin"),
                 # Position 上没有 last_price（那是 SecurityPosition 的字段），
                 # 这里留着 0 只为了列名对齐，别拿它当盘口价用
