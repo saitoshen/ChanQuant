@@ -253,6 +253,31 @@ def default_margin_rate(symbol: str) -> float:
     return specs.margin_rate(symbol)
 
 
+def size_stamp(cfg) -> tuple:
+    """影响「手数 / 触发价」的那些配置项 —— 缓存键与「要不要重新播种」共用一份。
+
+    🔴 2026-12-02 现场：用户把 `sbbox多品种波段1h 基本面多` 的止损比例从 1.6%
+    改到 5%，回测手数从 17 手变成 20 手，可组合页「理论」还是 +17。原因是
+    `_ibt_cache` 的键只有 `(sid, 根数, 末根时间)` —— **少了会变的东西**（#220
+    那条红线）：同一份帧、改了参数，命中的还是旧参数算出来的那笔 `(哪根, 价, 手数)`。
+
+    这里把 `rule_key / rule_params / rule_reverse`（定触发价与止损距离）和
+    `sizing / capital_pct / risk_pct / principal / volume / stop_mult / stop_atr_n`
+    （定手数）一起塞进去。只是**多算一次**，不会因为「同值」产生副作用。
+    """
+    g = lambda n, d=0: getattr(cfg, n, d) or d        # noqa: E731
+    rp = getattr(cfg, "rule_params", None) or {}
+    try:
+        items = tuple(sorted((str(k), repr(v)) for k, v in dict(rp).items()))
+    except Exception:                        # noqa: BLE001 - 参数不是 dict 就当没有
+        items = ()
+    return (str(g("rule_key", "")), bool(getattr(cfg, "rule_reverse", False)),
+            items, str(g("sizing", "capital")).lower(),
+            float(g("capital_pct")), float(g("risk_pct")),
+            float(g("principal")), int(g("volume")),
+            float(g("stop_mult")), int(g("stop_atr_n")))
+
+
 def bt_cfg(cfg):
     """实盘策略配置 → **回测那一份** `BacktestConfig`（手数的唯一入口）。
 
@@ -1758,6 +1783,14 @@ class PortfolioRunner:
             # `st.target`** —— 清了目标仓，`_rebalance` 会在下一根 `_refresh_signal`
             # 之前把它当成「该平仓」，一笔冤枉单就出去了。
             st.theo_lots = 0
+            # 🔴 K 线内那一族还要**重新播种**（2026-12-02）：它的 `target` 只由
+            # 状态机 / `_seed_theo` 给，`theo_lots` 变了 target 不会跟 —— 用户把
+            # 止损比例 1.6%×5% 后回测手数 17→20，界面「理论」却一直是 +17。
+            # `_seed_theo` 会把 target 和 based_target **一起**摆成新的回测末态
+            # ⇒ delta 0、**这一笔不发单**（改参数的这一刻绝不碰仓），只是「理论」
+            # 跟着变成该持的手数；要不要把账户调过去由用户点「一键对齐」决定。
+            if self._ib_on(st):
+                st.based = False
         # 🔴 P1 去台账：**刷新配置一律不重算 target、不推进状态**。
         # 旧代码这里 `st.target = self._theo_lots_qty(st)` —— 用户改个名字 / 改个
         # 资金参数就当场重算目标，`_rebalance` 下一轮 `target − held` 立刻发单。
@@ -4248,9 +4281,12 @@ class PortfolioRunner:
         `BacktestConfig`（`replay.make_bt`，研究页 / 实盘共用这一个出口，免得
         两边乘数、保证金率、多空方向各写一遍）；② 同一帧只算一次。
 
-        缓存键是 `(策略, 根数, 末根时间)`：新 bar 才重算。不加缓存的话，2.6 万
-        根 1h 每次算信号都要扫一遍 —— 25 个品种每小时同一秒一起到点，界面会
-        卡一下。
+        缓存键是 `(策略, 根数, 末根时间, 参数指纹)`：新 bar 才重算。不加缓存的话，
+        2.6 万根 1h 每次算信号都要扫一遍 —— 25 个品种每小时同一秒一起到点，
+        界面会卡一下。
+
+        🔴 参数指纹（`size_stamp`）不能省：2026-12-02 用户改了止损比例，回测手数
+        从 17 变 20，可理论还是 17 —— 键里没有参数，命中的是旧参数算出来的那笔。
         """
         if len(df) < 2:
             return None
@@ -4261,7 +4297,7 @@ class PortfolioRunner:
         cache = getattr(self, "_ibt_cache", None)
         if cache is None:
             cache = self._ibt_cache = {}
-        key = (st.cfg.sid, len(df), df.index[-1])
+        key = (st.cfg.sid, len(df), df.index[-1], size_stamp(st.cfg))
         if key in cache:
             return cache[key]
         got = ib_open_trade(df, bt, e_long, e_short, x_long, x_short, stop_dist)

@@ -17674,6 +17674,54 @@ def _run() -> tuple[bool, list[str]]:
     check("K 线内策略：方向取状态机，不看 signal 列",
           _ib_direction_from_state)
 
+    def _ib_cache_param_key():
+        """改了止损比例，理论仓必须跟着变（2026-12-02 用户）。
+
+        现场：`sbbox多品种波段1h 基本面多` 把止损比例 1.6% 改成 5%，回测交易记录
+        的手数从 17 手涨到 20 手，可组合页「理论」还是 +17（仓位列出的是新手数）。
+
+        根因：`_ibt_cache` 的键只有 `(sid, 根数, 末根时间)` —— **少了会变的东西**
+        （#220 那条红线）。同一份帧、只改参数 ⇒ 命中的还是旧参数算出来的
+        `(哪根, 价, 手数)`，`theo_lots` 被写回旧值。
+
+        修两半：① 缓存键加参数指纹 `size_stamp()`；② 手数口径变了就让 K 线内那族
+        `based = False` 重新播种（`_seed_theo` 把 target 和 based_target **一起**
+        摆成新末态 ⇒ delta 0、不碰仓，只是「理论」跟着变）。
+        """
+        import inspect
+
+        from ttrade import strategy_runner as R
+        from ttrade import strategy_store as S
+
+        mk = lambda **kw: S.StrategyConfig(**{          # noqa: E731
+            "sid": "x", "name": "x", "symbol": "SA", "exchange": "CZCE",
+            "period": "1h", "family": "rule", "rule_key": "sbbox_ib",
+            "rule_params": {"entry_n": 20}, "sizing": "risk",
+            "risk_pct": 1.6, "principal": 250000.0, **kw})
+
+        a = R.size_stamp(mk())
+        if a == R.size_stamp(mk(risk_pct=5.0)):
+            raise RuntimeError("止损比例改了，参数指纹没变 —— 缓存会命中旧手数")
+        if a == R.size_stamp(mk(rule_params={"entry_n": 30})):
+            raise RuntimeError("规则参数改了，参数指纹没变")
+        if a != R.size_stamp(mk(name="改个名字")):
+            raise RuntimeError("只改名字不该让指纹变（会白算 + 抖动）")
+        s_cap = R.size_stamp(mk(capital_pct=0.3))
+        if a == s_cap:
+            raise RuntimeError(f"本金比例改了，指纹没变：{a}")
+
+        if "size_stamp(st.cfg)" not in inspect.getsource(
+                R.PortfolioRunner._ib_open_trade):
+            raise RuntimeError("_ibt_cache 的键里没有参数指纹")
+        src = inspect.getsource(R.PortfolioRunner._update_one)
+        if "st.based = False" not in src:
+            raise RuntimeError("改手数参数后 K 线内那族没有重新播种")
+        return ("参数指纹进了 _ibt_cache 键（止损比例/规则参数/本金比例变了就重算，"
+                "只改名字不变）；改手数后 K 线内策略重新播种（不碰仓）")
+
+    check("K 线内策略：改止损比例后理论仓要跟着变",
+          _ib_cache_param_key)
+
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
 
