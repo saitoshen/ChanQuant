@@ -326,6 +326,11 @@ def ib_open_trade(df: pd.DataFrame, bt, e_long=None, e_short=None,
 
     返回 `(开仓那根的下标, 不含滑点的成交基准价, 手数)`；走完整段还空仓 ⇒ `None`。
 
+    🔴 **手数带符号**（多头正、空头负，2026-12-02）：方向必须由状态机给，
+    不能让调用方拿 `signal` 列去猜 —— `sbbox_ib` 的 `signal` 列不是持仓状态，
+    只做多时还会被 `max(0, …)` 裁一刀。碳酸锂 2026-12-02 就是这么错的：状态机
+    说「09:00 开多 1 手」，`signal` 列是 −1、被裁成 0 ⇒ 冷启动种成 0 ⇒ 理论 +0。
+
     🔴 为什么必须是「同一台状态机」而不是「从信号段起点倒推」：K 线内那一族的
     `signal` 列**不是持仓状态**。实测（7 品种 / 1h / 真实配置）——
 
@@ -452,7 +457,10 @@ def ib_open_trade(df: pd.DataFrame, bt, e_long=None, e_short=None,
 
     if pos == 0 or entry_bar < 0:
         return None
-    return (int(entry_bar), float(entry_raw), int(round(abs(lots))))
+    # 🔴 手数**带符号**返回（2026-12-02）：方向是「最近一笔未平开仓」的一半信息，
+    # 原来只回 `abs(lots)`，调用方只能拿 `signal` 列去猜方向 —— 而 `sbbox_ib`
+    # 那一列本来就不是持仓状态（见上面那段），猜错就把只做多的腿种成空头/0。
+    return (int(entry_bar), float(entry_raw), int(round(lots)))
 
 
 
@@ -2984,6 +2992,11 @@ class PortfolioRunner:
             st.signal = min(0, st.signal)     # 禁止做多：+1 砍成空仓，只留空头
         st.lots = self._lots(st, self._mark_price(st, df), atr(df, st.cfg.stop_atr_n))
         if self._ib_on(st):
+            # 🔴 方向以**状态机**为准（`theo_sig` 由 `_note_theo_entry` 从
+            # `ib_open_trade` 写进来）。`signal` 列对 `sbbox_ib` 不是持仓状态，
+            # 只做多时还被上面那行 `max(0, …)` 裁成 0 —— 碳酸锂 2026-12-02 就是
+            # 这样把「09:00 已开多」显示成「理论 +0」。见 `_ib_signal()`。
+            st.signal = self._ib_signal(st)
             # K 线内那一族**不用 signal 定下单目标** —— 入场 / 止损由盘中触发价
             # 决定（见 `_intrabar_tick`）。这根 bar 在这里只做三件事：
             # ① 算「理论持仓」；② 重算本根的触发价；③ 执行上一根收盘留下的
@@ -4364,6 +4377,7 @@ class PortfolioRunner:
             k -= 1                       # 信号段起点（只在状态机给不出时兜底用）
         filled = k + 1 <= n - 1
         got = 0
+        ib_dir = 0          # 状态机给的方向（K 线内那族）；0 = 没这一说
         j = min(k + 1, n - 1)
         try:
             ref = float(df["open" if filled else "close"].iloc[j])
@@ -4376,6 +4390,9 @@ class PortfolioRunner:
                                       x_long, x_short, stop_dist)
             if hit is not None:
                 j, ref, got = hit
+                # 🔴 状态机给的方向才是真的（`ib_open_trade` 现在返回带符号手数）
+                ib_dir = 1 if got > 0 else (-1 if got < 0 else 0)
+                got = abs(int(got))
         # 🔴 价格**不折回原始价**（和 `theo_px` 那里相反），因为要跟回测对齐：
         # 回测就是用这份（前复权）帧算 `size_lots(cfg, open[i], ...)` 的。前后复权
         # 只差一个常数因子，`risk` 口径（ATR 也在同一空间）逐位相等；`capital`
@@ -4395,9 +4412,10 @@ class PortfolioRunner:
             # 🔴 它可以盖掉 `ib` 档：`ib` 档记的是「盘中触发那一刻 `st.lots` 是多少」，
             # 而 `st.lots` 是按**当根** ATR 重算的 —— 正是用户说不许拿来当显示值的
             # 那个数（2026-11-23：AG 理论 −1、回测 −2，其余 6 个品种都对上）。
-            if int(got) != prev_lots or prev_sig != sig or prev_src != THEO_SIG:
+            dir_eff = int(ib_dir or sig)
+            if int(got) != prev_lots or prev_sig != dir_eff or prev_src != THEO_SIG:
                 st.theo_lots = int(got)
-                st.theo_lots_sig = int(sig)
+                st.theo_lots_sig = dir_eff
                 st.theo_lots_src = THEO_SIG
                 # 只在**变了**的时候落一行，方便事后核「这一笔到底怎么来的」
                 # （自检里的精简桩没有 `_diagw`，所以 getattr 兜一下）
@@ -4418,7 +4436,8 @@ class PortfolioRunner:
 
         # 同一波已经拿到策略自己的价（`order`/`ib`）⇒ 推断出的开盘价原地作废，
         # 不许覆盖。覆盖了就会出现「持仓盈亏按对手价、当日盈亏按开盘价」两套。
-        if (int(getattr(st, "theo_sig", 0) or 0) == sig
+        dir_eff = int(ib_dir or sig)
+        if (int(getattr(st, "theo_sig", 0) or 0) == dir_eff
                 and self._theo_rank(st) >= _THEO_RANK[THEO_ORDER]):
             return
         # 🔴 **价格每根 bar 都重算**，不搞「方向没变就沿用上次」。
@@ -4470,7 +4489,9 @@ class PortfolioRunner:
             theo_day = pd.Timestamp(df.index[j]).strftime("%Y-%m-%d")
         st.theo_px = px
         st.theo_day = theo_day
-        st.theo_sig = sig
+        # 🔴 方向用**状态机**给的（`ib_dir`），不是 `signal` 列：`sbbox_ib` 那一列
+        # 不是持仓状态，只做多时还会被裁一刀（2026-12-02 碳酸锂）
+        st.theo_sig = int(dir_eff)
         st.theo_src = THEO_SIG
 
     # ---- 理论建仓价：由策略自己写（主口径） ----
@@ -4676,6 +4697,10 @@ class PortfolioRunner:
         界面会说「策略空仓」、一键对齐也看不见这些腿（2026-11-23 用户报的
         「34 个品种理论持仓全是 0、回测里 29 个品种有仓」）。
 
+        K 线内那族的回填值走 `_theo_lots_qty()`（方向 × 手数），而方向由
+        `_ib_signal()` 从**状态机**取 —— 不是 `signal` 列（那一列对 `sbbox_ib`
+        不是持仓状态，只做多时还会被裁一刀）。
+
         🔴 **一次性**：进来先把 `based` 立起来。否则盘中出了离场信号、`target`
         被状态机改成 0 之后，下一拍"补种"又会把它补回老仓 —— 平仓单永远发不出去
         （没接账户时 `_rebalance` 不走，这个坑必现）。
@@ -4707,6 +4732,39 @@ class PortfolioRunner:
         st.based_target = int(st.target or 0)
         st.based = True
         return int(st.target or 0)
+
+    def _ib_signal(self, st: SlotState) -> int:
+        """K 线内那族的「当前持仓方向」—— 以**状态机**为准，不信 `signal` 列。
+
+        🔴 2026-12-02 碳酸锂 `sbbox多品种波段1h 基本面多`（只做多 / 4 品种）：
+        状态机（`ib_open_trade`）说「12-02 09:00 开多 1 手」，回测里那笔还开着、
+        账户也真买到 2 手，可 `signal` 列末根是 **−1**，只做多再 `max(0, ·)` 裁成
+        0 ⇒ `_theo_lots_qty()` = 0 ⇒ 冷启动 `_seed_theo` 种成 0 ⇒ 组合页「理论 +0」、
+        一单不发、对齐一直报不一致，看着像「早上那笔开仓凭空没了」。
+
+        为什么 `signal` 列不能用来判方向：`sbbox_ib` 的 `signal` 只是「给信号图看的
+        持仓状态」，和回测真正开仓能差六周（见 `ib_open_trade` 的 docstring 表格）。
+        方向由 `_note_theo_entry()` 从 `ib_open_trade()` 写进 `theo_sig`（带符号）。
+
+        状态机没给出（`theo_lots`/`theo_sig` 为 0，比如首轮还没算）才退回原值。
+        """
+        lots = int(getattr(st, "theo_lots", 0) or 0)
+        sig = int(getattr(st, "theo_sig", 0) or 0)
+        if lots <= 0 or not sig:
+            return int(getattr(st, "signal", 0) or 0)
+        # 🔴 判「能不能做空」用全平台唯一那个判据（`resolve_allow_short`），
+        # 别自己写 `note == "short"`：`note` 只有 long / short / 其他(按市场默认)
+        # 三态，写成 `note != "short"` 会把「期货默认能做空」的这些策略也砍成
+        # 只做多（2026-11-16 那次 930 条策略全变多头的老坑）。
+        try:
+            allow_short = bool(replay.resolve_allow_short(st.cfg))
+        except Exception:                    # noqa: BLE001 - 精简桩没有完整 cfg
+            allow_short = str(getattr(st.cfg, "note", "") or "") == "short"
+        if not allow_short:
+            return max(0, sig)
+        if getattr(st.cfg, "short_only", False):
+            return min(0, sig)
+        return sig
 
     def _has_bars(self, st: SlotState) -> bool:
         """这条策略手上到底有没有一根 K 线。

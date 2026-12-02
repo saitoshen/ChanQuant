@@ -17616,6 +17616,64 @@ def _run() -> tuple[bool, list[str]]:
     check("实时补数天数可配（数据管理页选项）",
           _live_days_setting)
 
+    def _ib_direction_from_state():
+        """K 线内那族的方向要取**状态机**的，不是 `signal` 列（2026-12-02）。
+
+        现场：碳酸锂 `sbbox多品种波段1h 基本面多`（只做多 / 4 品种）状态机说
+        「12-02 09:00 开多 1 手」（`ib_open_trade` 复现 `(12-02 09:00, 86100, +1)`，
+        回测里那笔还开着、账户也真买到 2 手），组合页却「理论 +0」、一单不发。
+
+        根因两半：
+          ① `ib_open_trade` 原来只回 `abs(lots)`，方向丢了；
+          ② 于是方向只能从 `signal` 列猜 —— 而 `sbbox_ib` 的 `signal` 列**不是
+             持仓状态**（`ib_open_trade` docstring 里那张表：段起点比真开仓晚
+             六周），末根是 −1，只做多再 `max(0, ·)` 裁成 0 ⇒ 理论 0。
+        """
+        import inspect
+
+        from ttrade import strategy_runner as R
+
+        src = inspect.getsource(R.ib_open_trade)
+        if "int(round(lots))" not in src or "int(round(abs(lots)))" in src:
+            raise RuntimeError("ib_open_trade 没返回带符号手数，方向又丢了")
+
+        run = object.__new__(R.PortfolioRunner)
+        st = object.__new__(R.SlotState)
+        st.cfg = object.__new__(R.SStore.StrategyConfig)
+        st.cfg.symbol, st.cfg.exchange = "LC", "GFEX"   # 期货：默认允许做空
+        st.cfg.note = "long"
+        st.cfg.short_only = False
+        st.signal = 0                 # 已经被裁过
+        st.theo_lots, st.theo_sig = 1, 1
+        if run._ib_signal(st) != 1:
+            raise RuntimeError(f"只做多时状态机多头没被采纳：{run._ib_signal(st)}")
+        # 双向策略：状态机说空 2 手，`signal` 列说多 —— 以状态机为准
+        st.cfg.note = ""
+        st.theo_lots, st.theo_sig, st.signal = 2, -1, 1
+        if run._ib_signal(st) != -1:
+            raise RuntimeError(f"双向时没跟着状态机：{run._ib_signal(st)}")
+        # 只做空：多头一律裁成 0
+        st.cfg.note = "short"
+        st.cfg.short_only = True
+        st.theo_lots, st.theo_sig = 1, 1
+        if run._ib_signal(st) != 0:
+            raise RuntimeError("只做空时多头没被裁掉")
+        # 状态机还没算（theo_lots=0）⇒ 退回原 signal，不许把仓凭空抹掉
+        st.theo_lots, st.theo_sig, st.signal = 0, 0, 1
+        st.cfg.note, st.cfg.short_only = "long", False
+        if run._ib_signal(st) != 1:
+            raise RuntimeError("状态机没给出时不该动 signal")
+
+        # 接线：`_refresh_signal` 在 ib 分支里必须调用它
+        if "_ib_signal(" not in inspect.getsource(
+                R.PortfolioRunner._refresh_signal):
+            raise RuntimeError("_refresh_signal 没接 _ib_signal")
+        return ("ib_open_trade 返回带符号手数；方向取状态机（只做多把空头裁成 0、"
+                "双向照状态机、只做空裁多、状态机没给出才退回原 signal）")
+
+    check("K 线内策略：方向取状态机，不看 signal 列",
+          _ib_direction_from_state)
+
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
 
