@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ttrade import tqdata, updater
+from ttrade import barclock, tqdata, updater
 
 SRC_TUSHARE = "tushare"
 SRC_TQ = "tq"
@@ -1307,6 +1307,34 @@ class DataPage(QWidget):
         self.cb_resample.currentIndexChanged.connect(self._on_resample_mode)
         lay.addWidget(self.cb_resample)
 
+        # ---- 实时补数天数（2026-12-02 用户）----
+        # 实盘帧 =「本地库几千根 + 实时段几百根」，实时段只补「库尾 → 此刻」。
+        # 这个数决定实时段订多长（`barclock.live_len()` 再按周期换算成根数）。
+        self.lbl_sec_livedays = self._section("实时补数天数")
+        lay.addWidget(self.lbl_sec_livedays)
+        self.cb_live_days = QComboBox()
+        for _d in barclock.LIVE_DAYS_CHOICES:
+            self.cb_live_days.addItem(f"{_d} 个交易日", _d)
+        _cur = barclock.live_days()
+        _i = self.cb_live_days.findData(_cur)
+        if _i < 0:                    # 手改过文件、不在预设档里也要能显示出来
+            self.cb_live_days.addItem(f"{_cur} 个交易日", _cur)
+            _i = self.cb_live_days.count() - 1
+        self.cb_live_days.setCurrentIndex(_i)
+        self.cb_live_days.setToolTip(
+            "实盘 / 组合启动时，实时行情段向天勤要**多少个交易日**的历史。\n"
+            "它只负责把「本地库尾 → 此刻」补齐，指标历史仍然走本地库，\n"
+            "所以不需要几千根：5m 10 天约 690 根（以前固定 3000 根 ≈ 40 天）。\n"
+            "换算：每交易日根数 = 该品种一天的真实交易分钟 ÷ 源周期分钟，\n"
+            "再乘以天数，并夹在 [400, 10000] 根之间 —— 400 是下限，\n"
+            "因为因子策略至少要 300 根才有分数，再加预热。\n"
+            "🔴 天数调太小：本地库落后超过这个量时，帧会走「接不上」降级，\n"
+            "这时该先用上面的「开始补充」把库补上。\n"
+            "🔴 改完要**重启**才生效：已经订好的序列不会自己重订。"
+        )
+        self.cb_live_days.currentIndexChanged.connect(self._on_live_days)
+        lay.addWidget(self.cb_live_days)
+
         # Tushare 通道叫「区间」，天勤通道叫「回溯区间」，同一个位置放一个标题
         lay.addWidget(self._section("区间 / 回溯"))
         self.cb_upd_range = QComboBox()
@@ -1995,6 +2023,18 @@ class DataPage(QWidget):
                   "和正在跑的策略不会回头重算）。" % tqdata.RESAMPLE_MODES.get(str(mode), mode)
                   if ok else "合成方式没写进配置（目录不可写？），这次变更不算数。")
 
+    def _on_live_days(self, _idx: int = 0) -> None:
+        """实时段补几天。**下次启动生效** —— 已经订好的序列不会自己重订。"""
+        d = self.cb_live_days.currentData()
+        if not d:
+            return
+        if int(d) == barclock.live_days():
+            return
+        ok = barclock.set_live_days(int(d))
+        self._log(("实时补数天数已保存为 %s 个交易日，**重启 ChanQuant 后生效**"
+                   "（已经订好的行情序列不会自己重订）。" % d)
+                  if ok else "实时补数天数没写进配置（目录不可写？），这次变更不算数。")
+
     def _sync_controls(self, *_args) -> None:
         """按数据源 + 市场切换可见性。"""
         if not hasattr(self, "cb_upd_range"):
@@ -2021,6 +2061,8 @@ class DataPage(QWidget):
         if hasattr(self, "cb_resample"):     # 构造顺序靠后，早调用时还没有它
             self.lbl_sec_resample.setVisible(tq)
             self.cb_resample.setVisible(tq)
+            self.lbl_sec_livedays.setVisible(tq)
+            self.cb_live_days.setVisible(tq)
         self.cb_upd_range.setVisible(not tq)
         self.cb_tq_range.setVisible(tq)
         self.chk_tq_contracts.setVisible(tq)

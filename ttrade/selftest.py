@@ -17556,6 +17556,66 @@ def _run() -> tuple[bool, list[str]]:
     check("实时段按天订：不再固定 3000 根",
           _live_len_days)
 
+    def _live_days_setting():
+        """「实时补数天数」是个可配项（数据管理页），默认 10 个交易日。
+
+        用户 2026-12-02 追加要求：「做成一个数据管理页的选项」。所以它不能只是
+        一个模块常量 —— 要能落盘、下次启动按它算，而且**写坏了不许静默变成 0**
+        （那会让 30 天退回 10 天，人查不出原因）。
+        """
+        import os
+        import tempfile
+
+        from ttrade import barclock as B
+
+        tmpdir = tempfile.mkdtemp(prefix="cq_livedays_")
+        old_path, old_days = B._live_path, B._live_days_cache
+        try:
+            B._live_path = lambda: os.path.join(tmpdir, "live.json")
+            B._live_days_cache = None
+            if B.live_days() != B.LIVE_DAYS:
+                raise RuntimeError("没配过时应回默认值")
+            if not B.set_live_days(14):
+                raise RuntimeError("合法天数写不进去")
+            B._live_days_cache = None          # 逼它重新读盘
+            if B.live_days() != 14:
+                raise RuntimeError(f"写进去的 14 天没读回来：{B.live_days()}")
+            if B.live_len("RB", "SHFE", "5m") != 69 * 14:
+                raise RuntimeError("live_len 没跟着配置走")
+            # 非法值一律拒绝，且不能把已存的值改掉
+            for bad in (0, -3, 9999, "x", None):
+                if B.set_live_days(bad):
+                    raise RuntimeError(f"非法天数 {bad!r} 被写进去了")
+            B._live_days_cache = None
+            if B.live_days() != 14:
+                raise RuntimeError("非法写入把已存的值污染了")
+            # 配置文件坏了 ⇒ 回默认值，不许变成 0
+            with open(os.path.join(tmpdir, "live.json"), "w", encoding="utf-8") as fh:
+                fh.write("{ 这不是 json")
+            B._live_days_cache = None
+            if B.live_days() != B.LIVE_DAYS:
+                raise RuntimeError("坏配置没回默认值")
+        finally:
+            B._live_path, B._live_days_cache = old_path, None
+            try:
+                import shutil
+                shutil.rmtree(tmpdir, ignore_errors=True)
+            except Exception:                 # noqa: BLE001
+                pass
+        # 接线：实盘订阅必须走 live_len()，不许再出现第二套根数口径
+        import inspect
+        from ttrade import strategy_runner as SR
+        src = inspect.getsource(SR.PortfolioRunner._subscribe)
+        if "barclock.live_len(" not in src:
+            raise RuntimeError("_subscribe 没走 barclock.live_len()")
+        if "KLINE_LEN" in src:
+            raise RuntimeError("_subscribe 里还留着 KLINE_LEN 那套口径")
+        return ("实时补数天数可配（默认 10）：写盘/读回/非法值拒绝/坏配置回默认；"
+                "live_len 跟着它走；实盘订阅只有 live_len 一套口径")
+
+    check("实时补数天数可配（数据管理页选项）",
+          _live_days_setting)
+
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
 

@@ -26,6 +26,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+
 import pandas as pd
 
 from ttrade import symbols_info
@@ -55,14 +58,65 @@ RT_SEC = {**PERIOD_SEC, "15m": 900, "30m": 1800, "2h": 7200, "4h": 14400}
 #   5m  → 345 分钟/天 ⇒ 69 根/天 ⇒ 690 根
 #   1h  → 6 根/天      ⇒ 60 根   ⇒ 被下限抬到 400
 LIVE_DAYS = 10
+LIVE_DAYS_CHOICES = (3, 5, 10, 15, 20, 30)
 LIVE_LEN_MIN = 400
 LIVE_LEN_CAP = 10000          # 天勤 `get_kline_serial` 单次上限
+
+_LIVE_FILE = "live.json"
+_live_days_cache: int | None = None
+
+
+def _live_path() -> str:
+    from ttrade.paths import user_dir    # 局部导入，避免模块级循环
+    return os.path.join(user_dir(), _LIVE_FILE)
+
+
+def live_days() -> int:
+    """用户配的「实时段补几天」。没配过 / 配置坏了都回 `LIVE_DAYS`。
+
+    读一次缓存在进程里。坏配置**不许**变成 0（那会让 `live_len` 退到下限、
+    30 天变 10 天，人还查不出原因），一律回默认值。
+    """
+    global _live_days_cache
+    if _live_days_cache is not None:
+        return _live_days_cache
+    _live_days_cache = LIVE_DAYS
+    try:
+        with open(_live_path(), encoding="utf-8") as fh:
+            v = int((json.load(fh) or {}).get("days") or 0)
+        if 1 <= v <= 365:
+            _live_days_cache = v
+    except Exception:                        # noqa: BLE001 - 没配过就是默认
+        pass
+    return _live_days_cache
+
+
+def set_live_days(days: int) -> bool:
+    """写入「实时段补几天」。**下次启动生效** —— 已经订好的序列不会重订。"""
+    global _live_days_cache
+    try:
+        v = int(days)
+    except (TypeError, ValueError):
+        return False
+    if not (1 <= v <= 365):
+        return False
+    try:
+        path = _live_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"days": v}, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:                        # noqa: BLE001
+        return False
+    _live_days_cache = v
+    return True
 
 
 def live_len(symbol: str, exchange: str, period: str,
              days: int | None = None) -> int:
     """实时段（订阅 / 补数）要订多少根。见上面 `LIVE_DAYS` 那段说明。"""
-    d = LIVE_DAYS if days is None else int(days)
+    d = live_days() if days is None else int(days)
     sec = rt_sec(period)
     if sec <= 0 or d <= 0:
         return LIVE_LEN_MIN
