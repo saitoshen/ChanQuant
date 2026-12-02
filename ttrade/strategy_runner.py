@@ -253,29 +253,16 @@ def default_margin_rate(symbol: str) -> float:
     return specs.margin_rate(symbol)
 
 
-def size_stamp(cfg) -> tuple:
-    """影响「手数 / 触发价」的那些配置项 —— 缓存键与「要不要重新播种」共用一份。
-
-    🔴 2026-12-02 现场：用户把 `sbbox多品种波段1h 基本面多` 的止损比例从 1.6%
-    改到 5%，回测手数从 17 手变成 20 手，可组合页「理论」还是 +17。原因是
-    `_ibt_cache` 的键只有 `(sid, 根数, 末根时间)` —— **少了会变的东西**（#220
-    那条红线）：同一份帧、改了参数，命中的还是旧参数算出来的那笔 `(哪根, 价, 手数)`。
-
-    这里把 `rule_key / rule_params / rule_reverse`（定触发价与止损距离）和
-    `sizing / capital_pct / risk_pct / principal / volume / stop_mult / stop_atr_n`
-    （定手数）一起塞进去。只是**多算一次**，不会因为「同值」产生副作用。
-    """
-    g = lambda n, d=0: getattr(cfg, n, d) or d        # noqa: E731
-    rp = getattr(cfg, "rule_params", None) or {}
-    try:
-        items = tuple(sorted((str(k), repr(v)) for k, v in dict(rp).items()))
-    except Exception:                        # noqa: BLE001 - 参数不是 dict 就当没有
-        items = ()
-    return (str(g("rule_key", "")), bool(getattr(cfg, "rule_reverse", False)),
-            items, str(g("sizing", "capital")).lower(),
-            float(g("capital_pct")), float(g("risk_pct")),
-            float(g("principal")), int(g("volume")),
-            float(g("stop_mult")), int(g("stop_atr_n")))
+def drop_entry(st) -> None:
+    """把「这一笔仓」整个清空。自检里的精简桩没有 `entry` 对象 —— 兼容一下。"""
+    fn = getattr(st, "drop_entry", None)
+    if callable(fn):
+        fn()
+        return
+    for key, val in (("theo_px", 0.0), ("theo_day", ""), ("theo_sig", 0),
+                     ("theo_src", ""), ("theo_lots", 0),
+                     ("theo_lots_sig", 0), ("theo_lots_src", "")):
+        setattr(st, key, val)
 
 
 def bt_cfg(cfg):
@@ -514,6 +501,33 @@ class PendingOrder:
 
 
 @dataclass
+class Entry:
+    """策略口径的那**一笔仓**：方向 / 手数 / 建仓价 / 建仓交易日 / 来源。
+
+    2026-12-02 用户拍板「回到极简」：以前是六个字段（`theo_sig` / `theo_lots` /
+    `theo_lots_sig` / `theo_lots_src` / `theo_px` / `theo_src` / `theo_day`）各自
+    被不同路径改 —— 手数一个入口、价格三个入口、来源还分四档（order > ib >
+    sig > bt）。任何一个入口漏写一格，界面上就是「理论 0 / 建仓价是上一个交易
+    日的」，而代码看着完全正常（今天一天里 #259 / #261 / #262 全是这一类）。
+
+    现在只保留**一个对象**，语义是一句话：**这一笔仓是什么**。写它的人要么
+    整体替换（`st.entry = Entry(...)`），要么通过 `SlotState` 上那七个同名
+    property 改一格（老调用点一处不用改）。
+    """
+
+    sig: int = 0            # 方向 +1 / -1，0 = 没有这笔仓
+    lots: int = 0           # 开仓那一根定的手数（正数）
+    px: float = 0.0         # 建仓价（原始价口径，已折回复权）
+    day: str = ""           # 建仓交易日（夜盘归次日）
+    src: str = ""           # 建仓价来源：order / ib / sig / bt
+    lots_sig: int = 0       # 这个手数是给哪个方向算的，方向一变就作废
+    lots_src: str = ""      # 手数来源：sig / ib
+
+    def empty(self) -> bool:
+        return not self.sig and not self.lots
+
+
+@dataclass
 class SlotState:
     """一个策略槽位的运行状态。界面只读这个，不碰天勤对象。"""
 
@@ -615,11 +629,79 @@ class SlotState:
     #: **不落盘**：重启后内存里是空的，`_note_theo_entry` 会按同一套信号倒推
     #: 重新算出来（`sig` 档）。故意不落盘 —— 落盘的错值（比如库被锁时按降级帧
     #: 算出来的那个）会一直挂着自愈不了，这正是 2026-11-20 那次的教训。
-    theo_px: float = 0.0
-    theo_day: str = ""
-    theo_sig: int = 0
-    #: 这个 `theo_px` 是哪一路给的，见上表。空串 = 还没记过。
-    theo_src: str = ""
+    #: 这一笔仓 = `entry`（方向 / 手数 / 建仓价 / 建仓交易日 / 来源，见 `Entry`）。
+    #: 下面那七个 `theo_*` 只是它的**视图**，老调用点一处不用改 —— 但**写入只有
+    #: 一个语义**：要么整体换一笔，要么改其中一格。
+    entry: Entry = field(default_factory=Entry)
+
+    def _e(self) -> "Entry":
+        """取「这一笔仓」。自检里常用 `object.__new__(SlotState)` 造精简桩，
+        `entry` 可能不存在 —— 这里补一个空的，别让属性访问炸掉。"""
+        e = getattr(self, "entry", None)
+        if e is None:
+            e = self.entry = Entry()
+        return e
+
+    @property
+    def theo_px(self) -> float:
+        return self._e().px
+
+    @theo_px.setter
+    def theo_px(self, v) -> None:
+        self._e().px = float(v or 0.0)
+
+    @property
+    def theo_day(self) -> str:
+        return self._e().day
+
+    @theo_day.setter
+    def theo_day(self, v) -> None:
+        self._e().day = str(v or "")
+
+    @property
+    def theo_sig(self) -> int:
+        return self._e().sig
+
+    @theo_sig.setter
+    def theo_sig(self, v) -> None:
+        self._e().sig = int(v or 0)
+
+    @property
+    def theo_src(self) -> str:
+        return self._e().src
+
+    @theo_src.setter
+    def theo_src(self, v) -> None:
+        self._e().src = str(v or "")
+
+    @property
+    def theo_lots(self) -> int:
+        return self._e().lots
+
+    @theo_lots.setter
+    def theo_lots(self, v) -> None:
+        self._e().lots = int(v or 0)
+
+    @property
+    def theo_lots_sig(self) -> int:
+        return self._e().lots_sig
+
+    @theo_lots_sig.setter
+    def theo_lots_sig(self, v) -> None:
+        self._e().lots_sig = int(v or 0)
+
+    @property
+    def theo_lots_src(self) -> str:
+        return self._e().lots_src
+
+    @theo_lots_src.setter
+    def theo_lots_src(self, v) -> None:
+        self._e().lots_src = str(v or "")
+
+    def drop_entry(self) -> None:
+        """把「这一笔仓」整个清掉。**一个动作**，不再分六处清。"""
+        self.entry = Entry()
+
     #: 这一笔的**开仓手数**（正数，方向看 `signal`）—— 与 `theo_px` 配对的另一半。
     #:
     #: 🔴 2026-11-23 用户：「理论列需要按照**开仓的手数**来算，不能根据当前 K 线
@@ -641,12 +723,9 @@ class SlotState:
     #: 走一遍，取「最近一笔还没平」的开仓。
     #:
     #: 0 = 还没算出来（历史不够、机器学习那族在等信号），此时退回 `lots` 兜一下。
-    theo_lots: int = 0
     #: `theo_lots` 是给哪个方向算的（+1/-1）。方向一变就作废重算。
-    theo_lots_sig: int = 0
     #: `theo_lots` 的来源：`sig` = 按信号波段起点那根 K 线推的；`ib` = K 线内
     #: 真的触发了、用**那一刻实际下单的手数**刷新的（更可信，同级不覆盖）。
-    theo_lots_src: str = ""
     # 本进程是否已经完成**加载时的首轮同步**。加载（启动 / 重新启用）后的第一轮
     # 只把 `based_target` 对齐到 `target`，**一手都不发** —— 用户 2026-11-17：
     # 「加一个策略加载的时候不要自动去根据台账去做交易」；2026-11-28 进一步定稿：
@@ -4288,14 +4367,13 @@ class PortfolioRunner:
         真正的活儿在模块级 `ib_open_trade()`（照 `run_intrabar_backtest` 那台
         状态机走一遍）。这里只负责两件事：① 按策略配置造出**和回测同一份**
         `BacktestConfig`（`replay.make_bt`，研究页 / 实盘共用这一个出口，免得
-        两边乘数、保证金率、多空方向各写一遍）；② 同一帧只算一次。
+        两边乘数、保证金率、多空方向各写一遍）。
 
-        缓存键是 `(策略, 根数, 末根时间, 参数指纹)`：新 bar 才重算。不加缓存的话，
-        2.6 万根 1h 每次算信号都要扫一遍 —— 25 个品种每小时同一秒一起到点，
-        界面会卡一下。
-
-        🔴 参数指纹（`size_stamp`）不能省：2026-12-02 用户改了止损比例，回测手数
-        从 17 变 20，可理论还是 17 —— 键里没有参数，命中的是旧参数算出来的那笔。
+        🔴 **不缓存**（2026-12-02 用户拍板「回到极简」）。以前这里有个
+        `_ibt_cache`，键是 `(sid, 根数, 末根, 参数指纹)`，省的是「2.6 万根 1h
+        扫一遍 ≈ 25 毫秒、每小时每品种一次」—— 而键只要漏一项就给旧手数
+        （2026-12-02：改完止损比例，回测 20 手、理论还是 17）。为 25ms 承担
+        「静默旧数」这一类 bug 不划算。真慢的话先量再优化，别先猜。
         """
         if len(df) < 2:
             return None
@@ -4303,17 +4381,7 @@ class PortfolioRunner:
             bt = bt_cfg(st.cfg)
         except Exception:                    # noqa: BLE001 - 造不出配置就当没仓
             return None
-        cache = getattr(self, "_ibt_cache", None)
-        if cache is None:
-            cache = self._ibt_cache = {}
-        key = (st.cfg.sid, len(df), df.index[-1], size_stamp(st.cfg))
-        if key in cache:
-            return cache[key]
-        got = ib_open_trade(df, bt, e_long, e_short, x_long, x_short, stop_dist)
-        if len(cache) > 400:
-            cache.clear()
-        cache[key] = got
-        return got
+        return ib_open_trade(df, bt, e_long, e_short, x_long, x_short, stop_dist)
 
     def _entry_lots_at(self, st: SlotState, df: pd.DataFrame, j: int,
                        px: float, stop_dist=None) -> int:
@@ -4399,9 +4467,15 @@ class PortfolioRunner:
             return
         last = series.iloc[-1]
         sig = 0 if pd.isna(last) else int(last)
-        if sig == 0:
-            st.theo_px, st.theo_day, st.theo_sig, st.theo_src = 0.0, "", 0, ""
-            st.theo_lots, st.theo_lots_sig, st.theo_lots_src = 0, 0, ""
+        # 🔴 `signal` 列是 0 **不等于**没仓 —— 对 K 线内那族（`sbbox_ib` /
+        # `im_orb`）那一列根本不是持仓状态。2026-12-02 基本面空 RB：白天空单还
+        # 开着，`signal` 列是 0，这里直接把六个字段清空返回，组合页「理论 +0」
+        # 挂了一下午（回测里明明有 23 手空单）。
+        # 所以：**只有「没有触发列可问」时**才按 signal 列判空仓；带触发列的
+        # （K 线内那族）进去问状态机，状态机也说没仓才清。
+        has_triggers = e_long is not None or e_short is not None
+        if sig == 0 and not has_triggers:
+            drop_entry(st)
             return
 
         # ---- 开仓那一根：按**回测那台状态机**找，不再拿「信号段起点」当它 ----
@@ -4438,6 +4512,10 @@ class PortfolioRunner:
                 # 🔴 状态机给的方向才是真的（`ib_open_trade` 现在返回带符号手数）
                 ib_dir = 1 if got > 0 else (-1 if got < 0 else 0)
                 got = abs(int(got))
+            elif sig == 0:
+                # 带触发列但状态机也说没仓 ⇒ 真的空仓（signal 列 0 只是巧合）
+                drop_entry(st)
+                return
         # 🔴 价格**不折回原始价**（和 `theo_px` 那里相反），因为要跟回测对齐：
         # 回测就是用这份（前复权）帧算 `size_lots(cfg, open[i], ...)` 的。前后复权
         # 只差一个常数因子，`risk` 口径（ATR 也在同一空间）逐位相等；`capital`
@@ -4468,10 +4546,12 @@ class PortfolioRunner:
                 if diag is not None:
                     diag("LOTS", f"{st.title()}：开仓手数 {prev_lots} → {int(got)}"
                                  f"（回测口径，开仓根 {df.index[j]:%m-%d %H:%M}）")
-        elif prev_src != THEO_IB:
+        elif prev_src != THEO_IB and sig:
             # 状态机说现在空仓：才退回「信号下一根」估一个（总比 0 手强）。
             # `ib` 档（盘中真触发过、这一根还没收盘）不许盖 —— 那是最接近实时
             # 真相的一档，收盘后状态机会自己追上并把来源降回 `sig`。
+            # 🔴 `and sig`：signal 列 0 就是「没有这一波」，不能拿它去估手数
+            # （`_entry_lots_at` 会按信号段起点那根硬算出一个数）。
             got = self._entry_lots_at(st, df, j, ref, stop_dist)
             if got > 0 and (int(got) != prev_lots or prev_sig != sig
                             or prev_src != THEO_SIG):

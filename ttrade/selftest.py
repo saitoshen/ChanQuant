@@ -17674,59 +17674,87 @@ def _run() -> tuple[bool, list[str]]:
     check("K 线内策略：方向取状态机，不看 signal 列",
           _ib_direction_from_state)
 
-    def _ib_cache_param_key():
-        """改了止损比例，理论仓必须跟着变（2026-12-02 用户）。
+    def _theo_reproducible():
+        """理论仓必须「同帧同参 → 同一个数」，且不再靠缓存省时间。
 
-        现场：`sbbox多品种波段1h 基本面多` 把止损比例 1.6% 改成 5%，回测交易记录
-        的手数从 17 手涨到 20 手，可组合页「理论」还是 +17（仓位列出的是新手数）。
+        2026-12-02 用户拍板「回到极简」：`_ibt_cache` 删掉。它省的是「2.6 万根
+        1h 扫一遍 ≈ 25 毫秒、每品种每小时一次」，代价是键漏一项就给旧手数
+        （#260：改完止损比例，回测 20 手、理论还是 17）。判据三条：
 
-        根因：`_ibt_cache` 的键只有 `(sid, 根数, 末根时间)` —— **少了会变的东西**
-        （#220 那条红线）。同一份帧、只改参数 ⇒ 命中的还是旧参数算出来的
-        `(哪根, 价, 手数)`，`theo_lots` 被写回旧值。
-
-        修两半：① 缓存键加参数指纹 `size_stamp()`；② 手数口径变了就让 K 线内那族
-        `based = False` 重新播种（`_seed_theo` 把 target 和 based_target **一起**
-        摆成新末态 ⇒ delta 0、不碰仓，只是「理论」跟着变）。
+        ① 缓存真的没了（`_ib_open_trade` 里不许再出现 `_ibt_cache`）；
+        ② 同一份帧连算两次，结果逐位相同（这就是缓存原本要保的性质，现在由
+           纯函数保证）；
+        ③ 参数一变，`_update_one` 必须让它重算（`theo_lots = 0` + `based = False`
+           + K 线内那族清 `last_bar`，否则同一根 bar 上早退、永远等不到重算）。
         """
         import inspect
 
+        import pandas as pd
+
+        from ttrade import replay as RP
         from ttrade import strategy_runner as R
         from ttrade import strategy_store as S
+        from ttrade import strategies
 
-        mk = lambda **kw: S.StrategyConfig(**{          # noqa: E731
-            "sid": "x", "name": "x", "symbol": "SA", "exchange": "CZCE",
-            "period": "1h", "family": "rule", "rule_key": "sbbox_ib",
-            "rule_params": {"entry_n": 20}, "sizing": "risk",
-            "risk_pct": 1.6, "principal": 250000.0, **kw})
+        src = inspect.getsource(R.PortfolioRunner._ib_open_trade)
+        if "self._ibt_cache" in src or "cache[key]" in src:
+            raise RuntimeError("_ib_open_trade 还在用缓存")
 
-        a = R.size_stamp(mk())
-        if a == R.size_stamp(mk(risk_pct=5.0)):
-            raise RuntimeError("止损比例改了，参数指纹没变 —— 缓存会命中旧手数")
-        if a == R.size_stamp(mk(rule_params={"entry_n": 30})):
-            raise RuntimeError("规则参数改了，参数指纹没变")
-        if a != R.size_stamp(mk(name="改个名字")):
-            raise RuntimeError("只改名字不该让指纹变（会白算 + 抖动）")
-        s_cap = R.size_stamp(mk(capital_pct=0.3))
-        if a == s_cap:
-            raise RuntimeError(f"本金比例改了，指纹没变：{a}")
+        # ② 同帧同参 → 逐位相同（造一段能触发的行情）
+        import numpy as np
+        n = 260
+        rng = np.random.default_rng(11)
+        px = 3000.0 + np.cumsum(rng.normal(0, 6, n))
+        df = pd.DataFrame({
+            "open": px, "high": px + 8, "low": px - 8, "close": px,
+            "volume": 1000.0,
+        }, index=pd.date_range("2026-11-01 09:00", periods=n, freq="h"))
+        df["trading_day"] = pd.DatetimeIndex(df.index).normalize()
+        cfg = S.StrategyConfig(
+            sid="t-repro", name="t", symbol="RB", exchange="SHFE",
+            period="1h", family="rule", rule_key="sbbox_ib",
+            rule_params={"entry_n": 20, "exit_n": 60, "vol_ratio": 0.4,
+                         "range_n": 1, "atr_n": 20, "stop_mult": 1.5},
+            sizing="risk", risk_pct=1.6, principal=250000.0)
+        rule = strategies.run_strategy(df, cfg.rule_key, cfg.rule_params,
+                                       reverse=False)
+        bt = RP.make_bt("cn", allow_short=RP.resolve_allow_short(cfg), cfg=cfg)
+        args = (rule["entry_long"], rule["entry_short"],
+                rule["exit_long"], rule["exit_short"], rule["stop_dist"])
+        a = R.ib_open_trade(df, bt, *args)
+        b = R.ib_open_trade(df, bt, *args)
+        if a != b:
+            raise RuntimeError(f"同一份帧两次算出不同结果：{a} vs {b}")
 
-        if "size_stamp(st.cfg)" not in inspect.getsource(
-                R.PortfolioRunner._ib_open_trade):
-            raise RuntimeError("_ibt_cache 的键里没有参数指纹")
-        src = inspect.getsource(R.PortfolioRunner._update_one)
-        if "st.based = False" not in src:
-            raise RuntimeError("改手数参数后 K 线内那族没有重新播种")
-        # 🔴 光「重新播种」不够：`_refresh_signal()` 在同一根 bar 上是早退的，
-        # 收盘之后永远等不到下一根 —— 用户把止损比例改回去，理论还是旧那套手数
-        # （2026-12-02 现场：5% 的 13/4/54 一直挂着，1.6% 的 4/1/17 出不来）。
-        # 所以 K 线内那族还要清 `last_bar`，逼下一轮真重算一次。
-        if "st.last_bar = None" not in src:
-            raise RuntimeError("改手数参数后没清 last_bar，同一根 bar 上不会重算")
-        return ("参数指纹进了 _ibt_cache 键（止损比例/规则参数/本金比例变了就重算，"
-                "只改名字不变）；改手数后 K 线内策略重新播种（不碰仓）")
+        # ③ 改参数必须触发重算，且不许碰仓
+        usrc = inspect.getsource(R.PortfolioRunner._update_one)
+        # 只留真代码行：注释里写满 `st.target = ...` 的历史教训，直接搜源码会误判
+        ucode = "\n".join(ln for ln in usrc.splitlines()
+                          if not ln.strip().startswith("#"))
+        for needle in ("st.theo_lots = 0", "st.based = False",
+                       "st.last_bar = None"):
+            if needle not in ucode:
+                raise RuntimeError(f"改手数参数后缺了 `{needle}`")
+        if "st.target =" in ucode:
+            raise RuntimeError("改参数居然直接改 target（会当场发单）")
+        if "st.based_target =" in ucode:
+            raise RuntimeError("改参数居然动 based_target（会当场发单）")
 
-    check("K 线内策略：改止损比例后理论仓要跟着变",
-          _ib_cache_param_key)
+        # ④ 「这一笔仓」已经折叠成一个对象：六个老名字必须是它的视图
+        st = R.SlotState(cfg=cfg)
+        st.theo_sig, st.theo_lots, st.theo_px = -1, 7, 3053.0
+        if not isinstance(st.entry, R.Entry):
+            raise RuntimeError("SlotState.entry 不是 Entry")
+        if (st.entry.sig, st.entry.lots, st.entry.px) != (-1, 7, 3053.0):
+            raise RuntimeError(f"老字段没映射到 entry：{st.entry}")
+        st.drop_entry()
+        if (st.theo_sig, st.theo_lots, st.theo_px) != (0, 0, 0.0):
+            raise RuntimeError("drop_entry 没清干净")
+        return ("缓存已删；同帧同参两次逐位相同；改参数只置 theo_lots/based/"
+                "last_bar、不碰 target/based_target；六个 theo_* 是 entry 的视图")
+
+    check("理论仓可复现：不再靠缓存 + entry 折叠",
+          _theo_reproducible)
 
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
