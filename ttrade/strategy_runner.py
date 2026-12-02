@@ -4763,8 +4763,26 @@ class PortfolioRunner:
             return int(st.target or 0)
         if self._ib_on(st) and not int(st.target or 0):
             n = int(self._theo_lots_qty(st) or 0)
+            if not n:
+                # 🔴 兜一层：`_theo_lots_qty()` 用的是 `st.signal`，只要那一刻它是 0
+                # 就直接回 0 —— 而 `based` 一旦立起来就**再也不补种**，于是「理论」
+                # 整场停在 +0（2026-12-02 碳酸锂：LOTS 日志明明算出「09:00 开多 5 手」，
+                # 组合页却一直是 +0）。手数/方向其实都有，只是取值的入口被 signal 卡了。
+                te = self._ib_signal(st)
+                lots = int(getattr(st, "theo_lots", 0) or 0)
+                if te and lots > 0:
+                    n = te * lots
             if n:
                 st.target = n
+            diag = getattr(self, "_diagw", None)
+            if diag is not None:
+                # 一行把「播种怎么算的」钉在日志里：这类「理论恒 0」光看界面没法定责
+                diag("SEED", f"{st.title()}：target={int(st.target or 0)} "
+                             f"signal={int(getattr(st, 'signal', 0) or 0)} "
+                             f"theo_lots={int(getattr(st, 'theo_lots', 0) or 0)} "
+                             f"theo_sig={int(getattr(st, 'theo_sig', 0) or 0)} "
+                             f"lots={int(st.lots or 0)} "
+                             f"frame_ok={bool(getattr(st, 'frame_ok', True))}")
         st.based_target = int(st.target or 0)
         st.based = True
         return int(st.target or 0)
