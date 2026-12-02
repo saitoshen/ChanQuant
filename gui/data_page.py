@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ttrade import updater
+from ttrade import tqdata, updater
 
 SRC_TUSHARE = "tushare"
 SRC_TQ = "tq"
@@ -1282,6 +1282,31 @@ class DataPage(QWidget):
         lay.addWidget(self.cb_period)
         self.cb_period.currentIndexChanged.connect(self._sync_opt_label)
 
+        # ---- 合成方式（2h / 4h / 30m / 15m 怎么切，users 2026-12-02）----
+        # 只在 15m/30m/2h/4h 这些**本地合并**的周期上有意义：天勤原生只有
+        # 1d/1h/5m 三种。切了要重启才生效（已加载的帧不回头重算）。
+        self.lbl_sec_resample = self._section("合成方式")
+        lay.addWidget(self.lbl_sec_resample)
+        self.cb_resample = QComboBox()
+        for _key, _label in tqdata.RESAMPLE_MODES.items():
+            self.cb_resample.addItem(_label, _key)
+        _i = self.cb_resample.findData(tqdata.resample_mode())
+        if _i >= 0:
+            self.cb_resample.setCurrentIndex(_i)
+        self.cb_resample.setToolTip(
+            "15m / 30m / 2h / 4h 是把 5m / 1h **本地合并**出来的，这里选怎么切：\n"
+            "　· 自然时间：同一交易日内每 N 根源周期 bar 切一根（老行为）。\n"
+            "　　休市那段时间不占 bar，所以「11:00 那根只有半小时」会和\n"
+            "　　「13:00 那根」拼成一根，跨过午休；夜盘开盘后也常常只有一根。\n"
+            "　· 有效交易时段：休市就重新起头 —— 夜盘 21:00、下午 13:30 各自\n"
+            "　　是新的一段，段内再每 N 根切一根。不会出现「14:00 的日盘尾巴\n"
+            "　　和 21:00 的夜盘开头拼进同一根 2h」。\n"
+            "每段末尾不足 N 根的仍保留成一根（不丢数据）。\n"
+            "🔴 改完要**重启**才生效：已加载的 K 线和正在跑的策略不会回头重算。"
+        )
+        self.cb_resample.currentIndexChanged.connect(self._on_resample_mode)
+        lay.addWidget(self.cb_resample)
+
         # Tushare 通道叫「区间」，天勤通道叫「回溯区间」，同一个位置放一个标题
         lay.addWidget(self._section("区间 / 回溯"))
         self.cb_upd_range = QComboBox()
@@ -1953,6 +1978,23 @@ class DataPage(QWidget):
             return
         self.chk_tq_options.setText("一并更新期权（隐含波动率，只补日线）")
 
+    def _on_resample_mode(self, _idx: int = 0) -> None:
+        """切换 15m/30m/2h/4h 的合成方式。**下次启动生效**。
+
+        不就地重算：已加载的帧、正在跑的策略、回测缓存全都指向旧边界，只换
+        `load_main` 的返回值会让同一个页面里「老的 K 线 + 新的 K 线」并存
+        —— 那比慢一拍危险得多。
+        """
+        mode = self.cb_resample.currentData()
+        if not mode:
+            return
+        if mode == tqdata.resample_mode():
+            return
+        ok = tqdata.set_resample_mode(str(mode))
+        self._log("合成方式已保存为「%s」，**重启 ChanQuant 后生效**（已加载的 K 线"
+                  "和正在跑的策略不会回头重算）。" % tqdata.RESAMPLE_MODES.get(str(mode), mode)
+                  if ok else "合成方式没写进配置（目录不可写？），这次变更不算数。")
+
     def _sync_controls(self, *_args) -> None:
         """按数据源 + 市场切换可见性。"""
         if not hasattr(self, "cb_upd_range"):
@@ -1976,6 +2018,9 @@ class DataPage(QWidget):
         # 只显示它自己的「区间」。
         self.lbl_sec_period.setVisible(tq)
         self.cb_period.setVisible(tq)
+        if hasattr(self, "cb_resample"):     # 构造顺序靠后，早调用时还没有它
+            self.lbl_sec_resample.setVisible(tq)
+            self.cb_resample.setVisible(tq)
         self.cb_upd_range.setVisible(not tq)
         self.cb_tq_range.setVisible(tq)
         self.chk_tq_contracts.setVisible(tq)

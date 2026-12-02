@@ -20,13 +20,14 @@ bar，或者切出 20:00-22:00 这种根本不存在的区间。按「日内第�
 
 from __future__ import annotations
 
+import json
 import os
 
 import numpy as np
 import pandas as pd
 
 from . import specs, tqstore
-from .paths import data_dir
+from .paths import data_dir, user_dir
 
 # 周期名 → (源周期, 合并根数)。源周期就是实际落盘的那个。
 #
@@ -264,7 +265,7 @@ def load_main(
             out[col] = out[col].to_numpy(float) * f
 
     if n > 1:
-        out = merge_bars(out, n)
+        out = merge_bars(out, n, mode=resample_mode())
     # 复权用过的缩放系数留着：一跳是真实世界里的固定金额，回测算滑点时要按它
     # 换回复权价口径（见 `BacktestConfig.slip_amount`）。merge_bars 的聚合表是
     # 写死的，这一列只能合并之后再挂；因子层不看它，只是多一列元数据。
@@ -275,18 +276,147 @@ def load_main(
     return out
 
 
-def merge_bars(df: pd.DataFrame, n: int) -> pd.DataFrame:
+# ---------------------------------------------------------------------------
+# 合成方式（2h / 4h / 30m / 15m 怎么切）
+# ---------------------------------------------------------------------------
+#
+# 用户 2026-12-02：「2h 和 4h 是按自然时间 resample 的，21 点开盘或 9 点开盘后
+# 1 个小时就一根 K 线不合理，改成可以选『自然时间』或『有效交易时段』」。
+#
+# 两档的差别只在**分组键**，OHLC 聚合口径完全一样：
+#
+#   clock   自然时间   = 同一交易日内每 n 根源周期 bar 切一根（老行为）。
+#                       休市那段时间不占 bar，所以「11:00（只有半小时）+
+#                       13:00（一小时）」会被拼成一根 —— 跨了午休。
+#   session 有效交易时段 = 在上面基础上**休市就重新起头**：相邻两根的空档超过
+#                       一个源周期 ⇒ 新的一段，段内再每 n 根切一根。夜盘 21:00
+#                       一定是新的一段，所以不会再出现「14:00 和 21:00 拼进
+#                       同一根 2h」。
+#
+# 还有一条**不管选哪档都成立**的修正：交易日一律按**时间戳**重算
+# （`trading_days()`），不再信库里存的 `trading_day` 列。那一列里夜盘
+# （21:00 / 22:00）写的还是**前一个日历日**，于是「14:00 的日盘尾巴」和
+# 「21:00 的夜盘开头」被当成同一个交易日的连续两根 ⇒ 2h 的那一根 open 是
+# 14:00 的开盘价、close 是 21:00 的收盘价（2026-12-02 实测 NR：`21:00` 那根
+# O=16300 C=16415，16300 正是 14:00 那根 1h 的开盘）。实时那条路走
+# `resample()` 本来就会重算，历史这条路不重算 —— 两条路口径不一样，拼起来
+# 就是碎的。
+
+RESAMPLE_MODES: dict[str, str] = {
+    "clock": "自然时间（交易日内每 N 根一根）",
+    "session": "有效交易时段（休市不累计，每个时段重新起头）",
+}
+RESAMPLE_MODE_DEFAULT = "clock"
+_MODE_FILE = "resample.json"
+_mode_cache: str | None = None
+
+
+def _mode_path() -> str:
+    return os.path.join(user_dir(), _MODE_FILE)
+
+
+def resample_mode() -> str:
+    """当前合成方式（`clock` / `session`）。读一次缓存在进程里。
+
+    读不出来一律回 `clock`：老行为是「已知的样子」，不能因为一个坏文件
+    就把所有 K 线换成另一套边界 —— 那会让历史回测和实盘信号同时漂。
+    """
+    global _mode_cache
+    if _mode_cache in RESAMPLE_MODES:
+        return _mode_cache
+    _mode_cache = RESAMPLE_MODE_DEFAULT
+    try:
+        with open(_mode_path(), encoding="utf-8") as fh:
+            got = str((json.load(fh) or {}).get("mode") or "")
+        if got in RESAMPLE_MODES:
+            _mode_cache = got
+    except Exception:                    # noqa: BLE001 - 没配过就是默认
+        pass
+    return _mode_cache
+
+
+def set_resample_mode(mode: str) -> bool:
+    """写入合成方式。**下次启动生效** —— 已加载的帧不回头重算。"""
+    global _mode_cache
+    if mode not in RESAMPLE_MODES:
+        return False
+    try:
+        os.makedirs(os.path.dirname(_mode_path()), exist_ok=True)
+        tmp = _mode_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"mode": mode}, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, _mode_path())
+    except Exception:                    # noqa: BLE001
+        return False
+    _mode_cache = mode
+    return True
+
+
+def _src_minutes(idx) -> float:
+    """源周期多少分钟 —— 从**相邻时间戳的中位差**反推。
+
+    不传周期进来是有意的：`merge_bars` 的调用点太多（历史 / 实时 / 自检），
+    多一个参数就多一个「有人忘了传」的口径分叉。中位差对断口免疫（午休、
+    隔夜只占少数），只在整段只有一根时才失效 —— 那时也不需要判段。
+    """
+    try:
+        d = pd.DatetimeIndex(idx).to_series().diff().dt.total_seconds()
+        v = float(d.dropna().median()) / 60.0
+        return v if v == v and v > 0 else 0.0
+    except Exception:                    # noqa: BLE001
+        return 0.0
+
+
+def session_runs(idx, src_min: float | None = None) -> np.ndarray:
+    """把序列切成「连续交易段」，返回每根所属的段号（从 0 起）。
+
+    判据：相邻两根的时间差**正好等于**一个源周期 ⇒ 还是同一段；否则
+    （午休、15:00→21:00、隔夜、周末、节假日）⇒ 新的一段。这样不需要交易
+    时段表，也不会被「某些品种 10:15-10:30 休息、某些不休息」绕进去。
+
+    段号是**全局递增**的，配合交易日一起当分组键；只在 `session` 档用。
+    """
+    t = pd.DatetimeIndex(idx)
+    n = len(t)
+    if n == 0:
+        return np.zeros(0, dtype=int)
+    step = (src_min if src_min is not None else _src_minutes(t)) * 60.0
+    if step <= 0:
+        return np.zeros(n, dtype=int)
+    secs = t.to_series().diff().dt.total_seconds().to_numpy()
+    new = np.ones(n, dtype=bool)
+    if n > 1:
+        # 差值为 NaN（第一根）或「一跳」才算连续；重复时间戳也当新段
+        new[1:] = ~(np.abs(secs[1:] - step) < 1.0)
+    return np.cumsum(new) - 1
+
+
+def merge_bars(df: pd.DataFrame, n: int, mode: str | None = None) -> pd.DataFrame:
     """把同一交易日内的连续 n 根合成一根。
 
     - open 取第一根，close 取最后一根，high/low 取极值，量额持仓累加；
     - datetime 用**最后一根**的时间（bar 结束时刻），与天勤原生 bar 的口径一致；
     - 一天内不足 n 根的尾巴保留成一根（不丢数据）—— 期货日盘常有 3 根 1h
       而夜盘只有 2 根，按整日切会把尾巴切掉。
+    - `mode` 见上面的 `RESAMPLE_MODES`：`session` 档休市就重新起头。
     """
     if n <= 1 or df.empty:
         return df
     d = df.copy()
-    d["_g"] = d.groupby("trading_day").cumcount() // n
+    mode = mode or resample_mode()
+    # 🔴 交易日按**时间戳**重算，不信库里那一列（夜盘写的是前一个日历日，
+    # 会把 14:00 和 21:00 拼进同一根，见上面的说明）。
+    # 索引不是时间（自检里偶尔这么造）就退回原来那一列，别把调用方搞挂。
+    if isinstance(d.index, pd.DatetimeIndex):
+        d["trading_day"] = trading_days(d.index).to_numpy()
+    elif "trading_day" not in d.columns:
+        d["trading_day"] = ""
+    keys = [d["trading_day"]]
+    if mode == "session":
+        d["_run"] = session_runs(d.index)
+        keys.append(d["_run"])
+    d["_g"] = d.groupby(keys, sort=False).cumcount() // n
+    gk = keys + [d["_g"]]
     agg = {
         "open": "first",
         "high": "max",
@@ -300,14 +430,11 @@ def merge_bars(df: pd.DataFrame, n: int) -> pd.DataFrame:
         "trading_day": "first",
     }
     agg = {k: v for k, v in agg.items() if k in d.columns}
-    out = d.groupby(["trading_day", "_g"], sort=True).agg(agg)
-    last_dt = d.groupby(["trading_day", "_g"], sort=True)["_g"].size()
-    idx = d.groupby(["trading_day", "_g"], sort=True).apply(
-        lambda g: g.index[-1], include_groups=False
-    )
+    g = d.groupby(gk, sort=True)
+    out = g.agg(agg)
+    idx = g.apply(lambda x: x.index[-1], include_groups=False)
     out.index = pd.DatetimeIndex(idx.to_numpy())
     out.index.name = "datetime"
-    _ = last_dt
     return out
 
 
@@ -421,8 +548,7 @@ def resample(df: pd.DataFrame, n: int) -> pd.DataFrame:
     if df is None or df.empty or n <= 1:
         return df
     d = df.copy()
-    d["trading_day"] = trading_days(d.index).to_numpy()
-    return merge_bars(d, n)
+    return merge_bars(d, n, mode=resample_mode())
 
 
 def summary() -> dict:

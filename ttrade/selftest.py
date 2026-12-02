@@ -17337,6 +17337,78 @@ def _run() -> tuple[bool, list[str]]:
     check("当日盈亏分今仓昨仓（持仓框 + 组合页昨收口径）",
           _day_pnl_split_today)
 
+    def _resample_modes():
+        """2h / 4h 的合成方式可切换（2026-12-02 用户）。
+
+        现场：NR 的 2h 帧出现 `2026-12-01 21:00` 一根，open=16300 却是**14:00
+        那根 1h 的开盘价**、close=16415 是 21:00 那根的收盘价 —— 日盘尾巴和
+        夜盘开头被拼进了同一根。紧接着 22:00 又单独一根，于是「21:00 开盘后
+        一小时一根 2h K 线」。
+
+        根因两半：
+          ① `merge_bars` 按库里 `trading_day` 列分组，而那一列里夜盘写的是
+             **前一个日历日**，日盘尾巴和夜盘开头就成了「同一个交易日的连续
+             两根」。实时那条路走 `resample()` 会重算交易日、历史不重算，
+             两条路口径还不一致。
+          ② 就算交易日算对了，按「第 N 根」切也会让 **11:00（只有半小时）**
+             和 **13:00（一小时）** 拼成一根，跨过午休。
+
+        所以给两档：
+          · `clock`   自然时间：同一交易日内每 N 根一根（老行为）；
+          · `session` 有效交易时段：相邻两根空档 > 一个源周期 ⇒ 新的一段，
+            段内再每 N 根一根。夜盘 21:00、下午 13:30 各自重新起头。
+        """
+        from ttrade import tqdata as TQ
+        import pandas as pd
+
+        # ① 合成方式表 / 坏值一律拒绝（写不进去就等于没改过）
+        assert set(TQ.RESAMPLE_MODES) == {"clock", "session"}, TQ.RESAMPLE_MODES
+        assert TQ.resample_mode() in TQ.RESAMPLE_MODES
+        if TQ.set_resample_mode("__nope__"):
+            raise RuntimeError("非法合成方式被写进配置了")
+
+        # ② 连续交易段：午休 / 隔夜都算新段，一根跳不算
+        idx = pd.DatetimeIndex([
+            "2026-12-01 09:00", "2026-12-01 10:00", "2026-12-01 11:00",
+            "2026-12-01 13:00", "2026-12-01 14:00",
+            "2026-12-01 21:00", "2026-12-01 22:00"])
+        runs = TQ.session_runs(idx, 60.0)
+        if list(runs) != [0, 0, 0, 1, 1, 2, 2]:
+            raise RuntimeError(f"交易段切错了：{list(runs)}")
+
+        # ③ 同一份 1h 源，两档切出来的边界
+        frame = pd.DataFrame(
+            {"open": [1.0, 2, 3, 4, 5, 6, 7],
+             "high": [1.0, 2, 3, 4, 5, 6, 7],
+             "low": [1.0, 2, 3, 4, 5, 6, 7],
+             "close": [1.0, 2, 3, 4, 5, 6, 7],
+             "volume": [1.0] * 7},
+            index=idx)
+        clock = TQ.merge_bars(frame, 2, mode="clock")
+        sess = TQ.merge_bars(frame, 2, mode="session")
+        got_c = [f"{t:%H:%M}" for t in clock.index]
+        got_s = [f"{t:%H:%M}" for t in sess.index]
+        if got_s != ["10:00", "11:00", "14:00", "22:00"]:
+            raise RuntimeError(f"有效交易时段的边界不对：{got_s}")
+        # 夜盘那根必须由 21:00+22:00 合成（open=6、close=7），不许吃进 14:00
+        last = sess.iloc[-1]
+        if float(last["open"]) != 6.0 or float(last["close"]) != 7.0:
+            raise RuntimeError(f"夜盘 2h 吃到了日盘：open={last['open']}")
+        # 老档（clock）在这份**缺 12-02 日盘**的帧里必然会把 14:00 与 21:00
+        # 拼一起 —— 这正是用户看到的现场，留着当反例
+        if "21:00" not in got_c:
+            raise RuntimeError(f"clock 档的反例不见了（照理应出现 21:00）：{got_c}")
+        # ④ 午休两侧不许拼：session 档里 11:00 那根必须自成一段
+        if float(sess.loc["2026-12-01 11:00", "open"]) != 3.0:
+            raise RuntimeError("11:00 那根把 13:00 吃进去了")
+
+        return ("两档可切：clock=交易日内每 N 根（老行为，会把 14:00 与 21:00 "
+                "拼一起）；session=休市重新起头（10:00/11:00/14:00/22:00）；"
+                "午休两侧不合并；非法值写不进去")
+
+    check("2h/4h 合成方式：自然时间 / 有效交易时段",
+          _resample_modes)
+
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
 
