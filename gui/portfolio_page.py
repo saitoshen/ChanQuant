@@ -174,7 +174,8 @@ from ttrade import workspace_store as WS
 from ttrade.tqlive import merge_live
 from ttrade.backtest import combine, combine_trades
 from ttrade.strategies import STRATEGIES, param_label
-from ttrade.strategy_runner import GROUP_SEP, PortfolioRunner, hole_days
+from ttrade.strategy_runner import (GROUP_SEP, PortfolioRunner, day_on_market,
+                                    hole_days, market_day)
 from ttrade.universe import cn_name
 
 # 与 trade_page.py / app.py 同一套配色。不 import 那两处：app 会 import 本模块。
@@ -2249,6 +2250,9 @@ class PortfolioPage(QWidget):
         # 当前表格每一行对应什么：{"kind": "parent"|"child", "cfg":…, "key":…}
         self._rows: list[dict] = []
         self._render_ts = 0.0                     # 上次重画两张表的时刻
+        # 「整个市场最新交易日」—— 这一轮渲染用的那个（`_market_day()` 算）。
+        # 当日盈亏全部摆到这一天上：还没交易到这一天的品种记 0（用户 2026-12-02）
+        self._mtd = ""
         self._mon_sig = None                      # 监控表上次画的内容
         # 单策略视图的实时 K 线。`_live_base` 是本地库里的历史，实时段每 5 秒
         # 拼一次 —— 引擎订的是实时行情，界面却只画本地库，打开一看停在几天前，
@@ -2588,20 +2592,27 @@ class PortfolioPage(QWidget):
             "「品种价格 / 当日盈亏 / 持仓盈亏」跟着策略实时刷新（约 1 秒一次），"
             "三个数**全按理论仓算**（理论仓 = 方向 × **开仓那根定的手数**，与账户"
             "成交、台账无关；波动变了只会影响下一笔，不会改这一笔的手数）：\n"
+            "🔴 「理论」列只在**下一根 K 线开盘**那一刻变（和实际发单同一时刻）："
+            "收盘后看到的是「当天持有的那个仓」，"
+            "刚收盘那根算出的新方向要等下一根开盘（夜盘 21:00 / 次日 09:00）才生效。\n"
             "    持仓盈亏 = (最新价 − 理论建仓价) × 理论手数 × 乘数；\n"
             "    当日盈亏 = 本**交易日**的盯市盈亏，基准分两档：\n"
             "　　　· **当日建的仓** ⇒ 基准 = 建仓价（和持仓盈亏同一个式子，两数相等）；\n"
             "　　　· **隔夜仓**　　 ⇒ 基准 = 昨交易日收盘。\n"
             "　　　再加上本交易日已平仓的 Σ(平仓价 − 昨收) × 手数 × 乘数 × 方向。\n"
-            "    「当日」= 策略**最后一根 K 线**所属的交易日（夜盘归下一个交易日），"
-            "不是此刻的日期 —— 周末打开界面时 IC / IM 仍按**周五**算。\n"
+            "    「当日」= **整个市场最新交易日**（夜盘归下一个交易日），"
+            "不是每条策略自己最后一根 K 线那天：\n"
+            "　　　夜盘 21:00 一开，有夜盘的品种已经跑到次日，而股指那类没有夜盘的"
+            "还停在当天；09:30 前金融期货也都是这样。\n"
+            "　　　所以**品种还没有市场最新交易日行情的，当日盈亏一律写 0**"
+            "（0 = 它今天还没开盘，不赚不亏），\n"
+            "　　　鼠标停在那一格上会写明「它最新只有哪天的行情」。\n"
             "    理论建仓价由**策略自己给出**（下单价 / K 线内触发价）。\n"
             "最后一行「合计」= 上面所有策略的这两个数相加（展开出来的品种行不重复计）；"
             "有策略暂时算不出来时，合计只加算得出来的部分，并在数字后面标 `*`。\n"
-            "🔴 合计的**当日盈亏只合计一个交易日**：有夜盘品种的末根属于**下一个**"
-            "交易日、无夜盘品种的属于当天，混着加就是两天的行情。所以以最晚那天"
-            "（有夜盘的）为准，最后交易日更早的那些品种当日盈亏**不计入合计**"
-            "（它们自己那行照常显示；持仓盈亏没有这个问题，仍全部相加）。\n"
+            "🔴 合计的当日盈亏**全部是同一个交易日**（整个市场最新那个）的数，"
+            "可以直接相加 —— 还没走到那天的品种已经记 0，不会再出现「两天的钱混在"
+            "一起」；持仓盈亏没有「哪一天」这回事，照旧全部相加。\n"
             "多品种 / 截面策略的名称前有 ▸：点一下名称（或者双击名称）展开成"
             "「一个品种一行」，再点名称收起 —— 支行的价格和盈亏是那个品种自己的，"
             "父行显示各品种的合计（价格没有合计，写「—」）。"
@@ -4449,6 +4460,10 @@ class PortfolioPage(QWidget):
         🔴 当日盈亏**只加同一个交易日**的（2026-11-29 用户）：夜盘品种周五夜里
         那根属于下周一、无夜盘品种那根属于周五，混在一起加就是两天的钱。基准取
         最晚那天（`day_td`），更早的账户不计入当日（持仓盈亏照加）。
+
+        这一步之后还会再过一道 `day_on_market()`：把整条策略摆到**整个市场最新
+        交易日**上（用户 2026-12-02）。两道的分工是「账户之间对齐」和「品种之间
+        对齐」—— 这里只管前者，别把它当成最终显示值。
         """
         px = None
         note = ""
@@ -4480,12 +4495,20 @@ class PortfolioPage(QWidget):
         两个数都要有 tooltip 说口径，否则用户一定会问「当日盈亏为什么和我
         在交易页看到的对不上」—— 交易页那一列是**账户**的，这里是**这条策略
         自己账本**算的；账户里还混着别的策略和手工单。
+
+        🔴 当日盈亏一律先过 `day_on_market()`（用户 2026-12-02）：摆到**整个
+        市场最新交易日**上，这个品种还没交易到那天就写 0。原来那一格是「这条
+        策略最后一根 K 线所属交易日」的盈亏 —— 夜盘 21:00 一开，有夜盘的品种
+        已经跑到次日，股指那类没有夜盘的还停在当天，一张表里并排放着两天的钱。
         """
+        # 父行（多账户合并）/ 子行都走这里，所以裁剪放在这一处就够
+        slot = day_on_market(slot, self._mtd or "")
         px = slot.get("price")
         day = slot.get("day_pnl")
         pos = slot.get("pos_pnl")
         note = str(slot.get("pnl_note") or "")
         up = slot.get("underlying") or ""
+        gap = str(slot.get("day_gap") or "")
 
         if px is None:
             self._set_cell(t, i, 7, "—", C_MUTED)
@@ -4522,9 +4545,17 @@ class PortfolioPage(QWidget):
                        "　　　　　　　　　**隔夜仓取昨交易日收盘**。\n"
                        "　· 已平仓　　 = Σ(平仓价 − 昨收) × 手数 × 乘数 × 方向，\n"
                        "　　　　　　 取回测交易记录里**本交易日**平掉的那几笔。\n"
-                       "🔴「当日」= 策略**最后一根 K 线**所属的交易日，不是此刻的日期：\n"
-                       "　周五开仓、周日打开界面，当日仍是**周五**（两数相等）。\n"
-                       "🔴 两个数都是**策略理论上的** —— 理论仓 = 方向 × 开仓手数\n"
+                       + (f"🔴 这一格现在是 0：这个品种最新只有 **{gap}** 的行情，"
+                          f"而整个市场已经走到 **{self._mtd}** ——\n"
+                          "　它还没有市场最新交易日的行情，这半天不赚不亏。\n"
+                          "　夜盘没有夜盘的品种、09:30 前金融期货都属于这种。\n"
+                          if gap else
+                          f"🔴「当日」= **整个市场最新交易日**（{self._mtd or '—'}），"
+                          "不是这条策略最后一根 K 线那天：\n"
+                          "　夜盘 21:00 一开，有夜盘的品种就已经跑到次日；没夜盘的"
+                          "品种还停在当天，\n　它那一格的 0 表示「市场走到这天了，"
+                          "它还没开盘」，不是「不赚不亏」的巧合。\n")
+                       + "🔴 两个数都是**策略理论上的** —— 理论仓 = 方向 × 开仓手数\n"
                        "（开仓那根定下来就锁死，不随当前 K 线的波动重算），\n"
                        "不读台账、不读账户成交。实际下没下、成交价多少都不影响它。")
             else:
@@ -4571,11 +4602,11 @@ class PortfolioPage(QWidget):
         的那部分，并在这两格后面打一个 `*`、tooltip 里写清「N 条未计入」。
         写「—」会让整行失去意义，按 0 算又是在撒谎。
 
-        🔴 **当日盈亏只能合计一个交易日**（2026-11-29 用户）：有夜盘品种周五夜盘
-        的末根属于**下周一**（`day_td`），无夜盘品种的末根属于**周五** —— 一起加
-        就是「周五的钱 + 下周一第一段」两天的行情。所以以**最晚**那个交易日为准
-        （有夜盘那条腿的那天），更早的腿不计入当日合计，它们自己那行照旧显示；
-        持仓盈亏不受影响（没有「哪一天」这回事）。
+        🔴 **当日盈亏按「整个市场最新交易日」统一**（2026-12-02 用户）：每一行先过
+        `day_on_market()`，这个品种还没交易到市场最新那天的当日盈亏记 0。所以
+        合计就是**这些已经同日的数直接相加** —— 以前那套「只挑最晚那一天加、
+        更早的腿不计入」的筛法随之取消：裁剪之后它们本来就是 0，早就等价了，
+        留两套逻辑迟早会分叉。
         """
         if i < 0 or i >= t.rowCount() or i != t.rowCount() - 1:
             return
@@ -4590,23 +4621,21 @@ class PortfolioPage(QWidget):
             # 多账户：各账户的盈亏相加（和 `_render` 里那一行同一套合并规则）
             slot = (self._merge_pnl(slots) if len(slots) > 1
                     else next(iter(slots.values()), {}))
+            # 🔴 和上面每一行同一套口径：先摆到整个市场最新交易日（用户 2026-12-02）。
+            # 裁剪过的行当日盈亏已经是 0，这里直接加就行 —— 不再需要「只挑最晚
+            # 那一天」的筛选，因为所有行现在说的都是同一天。
+            slot = day_on_market(slot, self._mtd or "")
             d, p = slot.get("day_pnl"), slot.get("pos_pnl")
             if d is None or p is None:
                 missing += 1
                 continue
             picks.append(slot)
-        # 以最晚的 as-of 交易日为准，只合计那一天
-        day_td = max((str(s.get("day_td") or "") for s in picks), default="")
-        day = 0.0
-        off = []
-        for s in picks:
-            pos += float(s["pos_pnl"])
-            td = str(s.get("day_td") or "")
-            if not day_td or not td or td == day_td:
-                day += float(s["day_pnl"])
-            else:
-                off.append(f"{s.get('title') or s.get('sid')}（{td}）")
-        star = "*" if (missing or off) else ""
+        day = sum(float(s["day_pnl"]) for s in picks)
+        pos = sum(float(s["pos_pnl"]) for s in picks)
+        # 那些「还没有市场最新交易日行情」的行：当日记 0，tooltip 里点名
+        off = [f"{s.get('title') or s.get('sid')}（{s.get('day_gap')}）"
+               for s in picks if s.get("day_gap")]
+        star = "*" if missing else ""
         for j, v in ((8, day), (9, pos)):
             f = float(v)
             color = C_UP if f > 0 else (C_DOWN if f < 0 else C_MUTED)
@@ -4626,13 +4655,15 @@ class PortfolioPage(QWidget):
                        "不是额外的钱。\n"
                        + (f"⚠ 有 {missing} 条算不出来（没行情 / 乘数没维护），"
                           "未计入，所以标了 *。\n" if missing else "")
-                       + ((f"⚠ 当日盈亏只合计**一个交易日**（{day_td}）——"
-                           "有夜盘品种的末根属于下一个交易日，无夜盘品种的属于"
-                           f"当天，混加就是两天的钱。下面 {len(off)} 条的最后交易日"
-                           "更早，当日盈亏未计入（各自那行照常显示，持仓盈亏"
-                           "仍计入合计）：\n　　" + "、".join(off[:8])
-                           + ("…\n" if len(off) > 8 else "\n"))
+                       + ((f"🔴 全部摆到**整个市场最新交易日**（{self._mtd or '—'}）上："
+                           "这个品种还没交易到那天的，当日盈亏记 0（它今天还没开盘，"
+                           "不是不赚不亏的巧合）。\n"
+                           f"现在有 {len(off)} 条属于这种，原「当日」分别是：\n　　"
+                           + "、".join(off[:8]) + ("…\n" if len(off) > 8 else "\n"))
                           if (j == 8 and off) else "")
+                       + ("🔴 合计的当日盈亏全部是**同一个交易日**"
+                          f"（{self._mtd or '—'}）的数，可以直接相加。\n"
+                          if (j == 8 and not off) else "")
                        + "口径和上面每一行完全一样：理论仓 × 价格差 × 乘数，\n"
                          "不读台账、不读账户成交。")
                 if it.toolTip() != tip:
@@ -4649,6 +4680,9 @@ class PortfolioPage(QWidget):
 
     def _render(self) -> None:
         self._render_ts = time.monotonic()
+        # 「整个市场最新交易日」这一轮只算一次：每行都调一次会把 27 个品种的
+        # 槽位扫 27 遍，而它是全页共享的一个数。
+        self._mtd = self._market_day()
         t = self.tbl_strat
         # 行 → 策略的映射由 `_fill_strategies` 建（展开时一个策略占多行）。
         # 还没建过（第一次渲染早于填表）就退回「一条策略一行」
@@ -4731,7 +4765,12 @@ class PortfolioPage(QWidget):
                             "K 线内策略：实际下单要等盘中价格碰到触发价，"
                             "所以账户里可能还没有这笔仓")
                     else:
-                        it5.setToolTip(f"策略当前目标净仓 {theo:+d} 手")
+                        it5.setToolTip(
+                            f"策略当前目标净仓 {theo:+d} 手\n"
+                            "🔴 这就是「现在该持有的仓」：最新一根已收盘 K 线算出的"
+                            "信号要等**下一根开盘**才生效，理论仓与发单同一时刻变。\n"
+                            "所以收盘后看到的仍是当天持有的那个仓 —— 夜盘 21:00 一开、"
+                            "或次日 09:00 一开，才会翻成新方向。")
             else:
                 self._set_cell(t, i, 5, "—", C_MUTED)
                 it5 = t.item(i, 5)
@@ -5007,6 +5046,40 @@ class PortfolioPage(QWidget):
         item.setForeground(QColor(color))
 
     # ---------------------------------------------------------- 起停
+
+    def _market_day(self) -> str:
+        """**整个市场最新交易日** —— 页面这一轮按哪一天看当日盈亏。
+
+        用户 2026-12-02：「显示整个市场的最新交易日的当日盈亏，比如夜盘的时候
+        没有夜盘的品种，在夜盘时刻当日盈亏就显示为 0；或者 9:30 金融期货开盘
+        之前，当期盈亏也都显示为 0，因为该品种还没有整个市场最新交易日的行情。」
+
+        取的是**当前工作区这些策略的槽位**里最晚的 as-of 交易日（`asof_td`，
+        老快照没有这个字段时退回 `day_td`），口径见
+        `strategy_runner.market_day()`。只看工作区：别的分页正在跑的品种
+        不该把这一页的「今天」拽到前面去。
+
+        子槽位（`sid = 父sid#品种键`）的 `group` 指向父 sid，靠它认归属 ——
+        多品种策略只要有一条腿走到了新的交易日，整页的「今天」就跟着走。
+        """
+        owned = {str(getattr(c, "sid", "") or "") for c in (self._items or [])}
+        if not owned:
+            return ""
+
+        def mine(sid: str, one: dict) -> bool:
+            root = str(one.get("group") or "") or str(sid)
+            return root in owned or str(sid) in owned
+
+        out = []
+        for sid, one in (self._slot_view or {}).items():
+            if isinstance(one, dict) and mine(sid, one):
+                out.append(one)
+        # 多账户那份单独存（`_slot_view` 只留最后一个账户的），也要一起看
+        for sid, by in (self._slot_multi or {}).items():
+            for one in (by or {}).values():
+                if isinstance(one, dict) and mine(sid, one):
+                    out.append(one)
+        return market_day(out)
 
     def _slots_of(self, cfg) -> dict:
         """这条策略在各账户上的槽位（键 = 账户名）。

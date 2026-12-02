@@ -955,6 +955,76 @@ def _subscribe_slot(runner, st: "SlotState") -> None:
         runner._subscribe(st)
 
 
+def market_day(slots) -> str:
+    """**整个市场最新交易日** = 这批槽位里最晚的那个 as-of 交易日。
+
+    用户 2026-12-02 定的口径：「组合页的当日盈亏要看整个市场的最新交易日」，
+    不是每条策略自己最后一根 K 线那天。所以先得有一个「市场走到哪一天」的数。
+
+    🔴 **不用 `daylimit.trading_day()`**（= 此刻属于哪个交易日）。它按小时推：
+    20:00 就跳次日、周末顺延到周一 —— 20:00~21:00 夜盘还没开、周六周日根本没
+    交易，它却已经把「今天」算成下一个交易日，于是整页当日盈亏会一起变成 0
+    整整一个晚上。也不能靠节假日表（法定节假日它压根不处理）。
+
+    这里用**观测**代替日历：市场走到哪一天，就看我们订的行情里最晚的那根 K 线
+    属于哪个交易日。它天然满足两件事 —— 没有行情的日子不会被算进来（周末、
+    20:00~21:00 夜盘前、节假日），而夜盘一开（21:00 那根进帧）就立刻前进到
+    次日。代价是「整个市场」只能是我们**自己的品种**所能看到的市场，这是
+    有意的：我们本来就只能证明自己订到的那些合约走到了哪天。
+
+    🔴 取 `asof_td`（**策略最后一根 K 线**所属交易日），不是 `day_td`。两者的差别
+    只在「平仓成交日」那一条（`_day_td` 会把它算进去）：20:42 翻平、21:00 夜盘
+    开盘才成交时，那一笔属于**次日**，可次日的 K 线一根都还没有。拿它当「市场
+    走到哪天」会把整页提前归零十几分钟 —— 那正是我们想消灭的假 0。
+    槽位里没有 `asof_td`（老快照 / 自检桩）时退回 `day_td`。
+    """
+    best = ""
+    for one in (slots or []):
+        if not isinstance(one, dict):
+            continue
+        td = str(one.get("asof_td") or one.get("day_td") or "")
+        if td > best:
+            best = td
+    return best
+
+
+def day_on_market(slot: dict, mtd: str) -> dict:
+    """把一行的「当日盈亏」摆到**整个市场最新交易日**上（用户 2026-12-02）。
+
+    原来那一格是「这条策略最后一根 K 线所属交易日」的盈亏。混在一张表里就出现
+    两种口径：夜盘 21:00 已开、有夜盘品种的末根属于**次日**，而股指那类没有
+    夜盘的还停在**当天**；09:30 前金融期货没开盘时同理。于是两张不同日子的
+    钱被并排放在一起，用户看到的是「别人的今天 + 它的昨天」。
+
+    新口径：**这一行只看市场最新交易日那一天**。
+
+    - as-of 交易日 **等于** 市场最新交易日 ⇒ 原样返回；
+    - as-of **早于** 它 ⇒ 这个品种还没有那一天的行情 ⇒ 当日盈亏写 **0**
+      （0 是「它今天还没开盘，不赚不亏」这个事实，不是「—」那种「不知道」）；
+      原来的 as-of 记进 `day_gap`，tooltip 拿它说人话；
+    - `day_pnl` 本来是 `None`（缺价 / 缺乘数，算不出来）⇒ **保持 None**，
+      继续显示「—」。不能因为「那天没行情」就把一个真算不出来的数写成 0。
+
+    持仓盈亏不动：它没有「哪一天」这回事（相对建仓价，跨多少天都一样）。
+
+    🔴 多品种父行 / 多账户合并行直接套这个函数就够：`_group_slots` 和
+    `_merge_pnl` 内部已经**按自己那批槽位的最晚一天**筛过一次（更早的腿本来
+    就没计进那个和）。所以「自己那批的最晚一天 == 市场最新交易日」时，它们
+    的和就等于「各腿裁剪后相加」；小于时整行归 0，正是要的结果。
+    """
+    if not mtd or not isinstance(slot, dict):
+        return slot
+    td = str(slot.get("day_td") or "")
+    if not td or td >= mtd:
+        return slot
+    out = dict(slot)
+    out["day_gap"] = td
+    out["day_td"] = mtd
+    if out.get("day_pnl") is not None:
+        out["day_pnl"] = 0.0
+    return out
+
+
 class PortfolioRunner:
     """行情 + 一组策略（+ 一个**可选**的账户）。
 
@@ -2818,9 +2888,24 @@ class PortfolioRunner:
         # 11-19 那根，切掉就还在用 11-18 的信号，而回测用的是 11-19（2026-11-19
         # 17:53 的 live.log 实测：末根=2026-11-18 00:00，当天是 11-19）。这就是
         # 「盘中出信号、更新数据/重载之后又没了」的一条直接来源。
+        #
+        # 🔴 **非交易时段也要切**（2026-12-02 用户）：最后一根刚收盘，它的信号
+        # 要到**下一根开盘**才执行 —— 理论仓必须和发单同一时刻才变。
+        # 现场（棕榈油日线）：12-01 15:07 收盘后账户重连，重载那一刻拿已经收盘
+        # 的 12-01 那根算出「+0 → −2」，理论仓提前变了；`_seed_theo()` 又把发单
+        # 基线（`based_target`）一起落成 −2 ⇒ 21:00 夜盘开盘 `delta = −2 −(−2) = 0`，
+        # **一单没发**，账户一直是 0，界面却写着理论 −2（live.log 20:42 那条
+        # `[MM] 目标 −2 账户 净+0`）。
+        #
+        # 切掉之后：收盘后 `target` = 决定「当前持仓」的那根（signal(t−1)），
+        # 下一根开盘 `live_tail` 变真、只切一根 ⇒ 拿到 signal(t) ⇒ target 才变、
+        # 才发单。顺带把重启基线也修正了（种下的是真持仓，不是明天的仓）。
+        #
+        # ⚠ 盘中尾根**不是** live（断流 / 补数滞后，11-19 那种）时仍按老规矩不切：
+        # 那时手里最后一根是「上一根」，它就是当前持仓的依据，多切一根等于倒退两根。
         live_tail = bool(len(df)) and barclock.tail_is_live(
             df.index[-1], st.cfg.symbol, st.cfg.exchange, st.cfg.period)
-        if len(df) > 1 and live_tail:
+        if len(df) > 1 and (live_tail or not open_now):
             df = df.iloc[:-1]
         if len(df) < MIN_BARS:
             # 静默 return 是最糟的一种：界面上只看到「理论 0 手」，谁也想不到
@@ -2907,7 +2992,12 @@ class PortfolioRunner:
             # 让状态栏说清楚「不是没算，是收盘了不下单」。**0 也要写出来** ——
             # 空着或者只写「暂停下单」时，用户分不清「算了但是空仓」和
             # 「压根没算」（2026-11-17 就为这个反复排查了三轮）。
-            st.last_action = f"非交易时段：暂停下单，理论 {st.target:+d} 手"
+            #
+            # 🔴 从这里起「理论」是**当前持仓**，不是「下一根会持有的仓」
+            # （2026-12-02 用户）：已经收盘的那根算出的信号要等下一根开盘才执行，
+            # 理论仓也到那一刻才变。下一根真来了，这里会被正常的下单提示盖掉。
+            st.last_action = (f"非交易时段：暂停下单，当前理论 {st.target:+d} 手"
+                              "（最新已收盘那根的信号等下一根开盘才执行）")
 
     def _pick_ml_signal(self, st: SlotState) -> bool:
         """从后台缓存取一次机器学习信号；取到就落信号 / 手数，返回 True。
@@ -4541,6 +4631,24 @@ class PortfolioRunner:
         st.based_target = int(st.target or 0)
         st.based = True
         return int(st.target or 0)
+
+    def _has_bars(self, st: SlotState) -> bool:
+        """这条策略手上到底有没有一根 K 线。
+
+        `_asof_td()` 在「没有 K 线」时退回 `daylimit.trading_day()`（= 此刻属于
+        哪个交易日），那是给 `day_td` 兜底用的。可 `market_day()` 拿「最晚的
+        asof」当**市场交易日** —— 21:00 之后 `trading_day()` 给的是**次日**，
+        于是刚加进来、还没订阅到行情的策略会把整页推到次日，把别人的当日盈亏
+        全归零。所以给 `market_day()` 的那一份必须用「真有没有 bar」来判。
+        """
+        try:
+            kl = self._klines.get(self._skey(st.cfg))
+        except Exception:                  # noqa: BLE001 - 桩对象没有 _klines
+            return False
+        try:
+            return kl is not None and len(kl) > 0
+        except TypeError:
+            return False
 
     def _asof_td(self, st: SlotState) -> str:
         """策略**最后一根 K 线**所属的交易日 —— 也就是「当日盈亏」的那个「当日」。
@@ -6758,6 +6866,10 @@ class PortfolioRunner:
                 "price": None,
                 "day_pnl": float(day_sum),
                 "day_td": day_td,
+                # 多品种父行的 `day_td` 本来就是各腿 `_asof_td` 的最晚值
+                # （不收 `day_extra`），所以两者相同 —— 补上是为了让
+                # `market_day()` 统一走 `asof_td`
+                "asof_td": day_td,
                 "pos_pnl": float(pos_sum),
                 "pnl_note": note,
                 # 一个都没跑起来才把错误顶到这一行；部分失败写进 action，
@@ -6833,6 +6945,11 @@ class PortfolioRunner:
                 # 无夜盘品种的末根属于**周五**，两条腿的「当日」差一天，混在一起
                 # 加就是两天的钱（2026-11-29 用户）。
                 "day_td": self._day_td(st),
+                # 「市场走到哪天」只看行情：策略最后一根 K 线所属交易日，**不含**
+                # 平仓成交日（见 `market_day()` 的说明）。没有 K 线的策略给空串
+                # —— `_asof_td()` 的空值兜底是「此刻的交易日」，21:00 之后是次日，
+                # 拿它当市场日会把整页提前归零（`_has_bars` 的注释）
+                "asof_td": self._asof_td(st) if self._has_bars(st) else "",
                 "pos_pnl": None if pos != pos else float(pos),
                 "pnl_note": note,
                 "error": st.error,

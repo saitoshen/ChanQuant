@@ -16765,6 +16765,146 @@ def _run() -> tuple[bool, list[str]]:
 
     check("策略列表：品种价格 / 当日盈亏 / 持仓盈亏", _strat_pnl_three_cols)
 
+    def _market_day_pnl():
+        """当日盈亏摆到**整个市场最新交易日**上（2026-12-02 用户）。
+
+        现场（截图）：早上 08:49 打开组合页，夜盘已经跑过 12-02，但股指那类
+        没有夜盘的品种最新一根还停在 12-01，两天的钱并排显示在同一列里。
+        用户原话：「显示整个市场的最新交易日的当日盈亏，比如夜盘的时候没有
+        夜盘的品种，在夜盘时刻当日盈亏就显示为 0，或者 9:30 金融期货开盘之前
+        当日盈亏也都显示为 0，因为该品种还没有整个市场最新交易日的行情」。
+
+        判据（`market_day` + `day_on_market`，都在 `strategy_runner` 里）：
+        ① 「市场走到哪天」= 页面上所有槽位 `asof_td` 的最晚值。**只看行情**，
+           不吃 `day_td` 里那个「平仓成交日」—— 20:42 翻平、21:00 才成交时那笔
+           属于次日，可次日一根 K 线都还没有，拿它当市场日会把整页提前归零。
+        ② 某行 asof 早于它 ⇒ 当日盈亏 0（「它今天还没开盘」，不是「不知道」）；
+           原 asof 记进 `day_gap` 供 tooltip 说话。
+        ③ asof 本来就 `None`（缺价/缺乘数）⇒ **保持 None** 继续显示「—」。
+           不能因为「那天没行情」就把一个真算不出来的数写成 0。
+        ④ 持仓盈亏/价格不参与裁剪（持仓盈亏没有「哪一天」这回事）。
+        ⑤ 不按 `daylimit.trading_day()` 走日历：它 20:00 就跳次日、周末顺延到
+           周一，20:00~21:00 夜盘没开、周六周日整天，整页会被它一起归零。
+        """
+        from ttrade import strategy_runner as SR
+
+        def row(td, day, pos=100.0, asof=None, **kw):
+            d = {"day_td": td, "day_pnl": day, "pos_pnl": pos, "price": 3000.0,
+                 "title": kw.pop("title", td)}
+            if asof is not None:
+                d["asof_td"] = asof
+            d.update(kw)
+            return d
+
+        # ---- ① 市场交易日 = 最晚的 asof
+        slots = [row("2026-12-01", 0.0, asof="2026-12-01"),
+                 row("2026-12-02", 1780.0, asof="2026-12-02"),
+                 row("", None, asof="")]
+        if SR.market_day(slots) != "2026-12-02":
+            raise RuntimeError(f"市场交易日要取最晚那根 K 线：{SR.market_day(slots)}")
+        # 只有 day_td 没有 asof_td（老快照 / 桩）时退回去用它
+        if SR.market_day([{"day_td": "2026-12-02"}]) != "2026-12-02":
+            raise RuntimeError("没有 asof_td 时要退回 day_td")
+        # 🔴 asof 优先：日线策略 21:00 那笔平仓成交日 = 次日，但次日还没有 K 线
+        ahead = {"day_td": "2026-12-03", "asof_td": "2026-12-02", "day_pnl": 280.0}
+        if SR.market_day([ahead, row("2026-12-02", 0.0, asof="2026-12-02")]) \
+                != "2026-12-02":
+            raise RuntimeError("market_day 吃到了平仓成交日（会把整页提前归零）")
+        if SR.market_day([]) != "" or SR.market_day([None, 1, "x"]) != "":
+            raise RuntimeError("空槽位 / 脏数据要返回空串，不能崩")
+
+        # ---- ② 夜盘 21:00：有夜盘的已到 12-02，股指还停 12-01
+        mtd = "2026-12-02"
+        ag = row("2026-12-02", 1780.0, asof="2026-12-02", title="白银5m")
+        ic = row("2026-12-01", 990.0, pos=1234.0, asof="2026-12-01",
+                 title="IC多因子")
+        ag2 = SR.day_on_market(ag, mtd)
+        ic2 = SR.day_on_market(ic, mtd)
+        if ag2 is not ag:
+            raise RuntimeError("as-of 就是市场日的行不许被改动")
+        if ic2.get("day_pnl") != 0.0:
+            raise RuntimeError(f"股指还没有 12-02 的行情，当日盈亏要写 0：{ic2}")
+        if ic2.get("day_gap") != "2026-12-01" or ic2.get("day_td") != mtd:
+            raise RuntimeError(f"原 as-of 要落在 day_gap、day_td 改成市场日：{ic2}")
+        if ic2.get("pos_pnl") != 1234.0 or ic2.get("price") != 3000.0:
+            raise RuntimeError(f"持仓盈亏 / 价格不许跟着改：{ic2}")
+        if ic.get("day_pnl") != 990.0:
+            raise RuntimeError("不许原地改调用方的槽位（快照是共享的）")
+
+        # ---- ③ 真算不出来的（None）保持 None，别写成 0
+        nan = SR.day_on_market(row("2026-12-01", None, asof="2026-12-01"), mtd)
+        if nan.get("day_pnl") is not None:
+            raise RuntimeError(f"缺价/缺乘数要留 None（显示「—」）：{nan}")
+
+        # ---- ⑤ 市场日为空 / 这行没有 as-of：一律原样
+        if SR.day_on_market(ic, "") is not ic:
+            raise RuntimeError("市场日为空时不许动")
+        if SR.day_on_market({"day_pnl": 5.0}, mtd).get("day_pnl") != 5.0:
+            raise RuntimeError("没有 day_td 的行不许动")
+
+        # ---- ④ 合计 = 各行（已同日）直接相加，不再「只挑最晚那天」
+        picks = [SR.day_on_market(x, mtd) for x in (ag, ic)]
+        total = sum(float(p["day_pnl"]) for p in picks)
+        if total != 1780.0:
+            raise RuntimeError(f"合计要把裁剪后的 0 直接加进去：{total}")
+        # 整组都还没走到市场日 ⇒ 合计也是 0（不是「昨天赚了多少」）
+        stale = [SR.day_on_market(row("2026-12-01", 500.0, asof="2026-12-01"), mtd)]
+        if sum(float(p["day_pnl"]) for p in stale) != 0.0:
+            raise RuntimeError("整组都停在昨天时，合计当天该是 0")
+
+        # ---- 接线：界面真的用上了（删掉调用就红）
+        import inspect
+        import gui.portfolio_page as PP
+        src = inspect.getsource(PP.PortfolioPage._render_pnl)
+        if "day_on_market(" not in src:
+            raise RuntimeError("`_render_pnl` 没走 `day_on_market()` —— "
+                               "当日盈亏又回到「各自最后一根 K 线」了")
+        src = inspect.getsource(PP.PortfolioPage._render)
+        if "self._mtd = self._market_day()" not in src:
+            raise RuntimeError("`_render` 没算市场交易日")
+        src = inspect.getsource(PP.PortfolioPage._render_total)
+        if "day_on_market(" not in src:
+            raise RuntimeError("合计行没走 `day_on_market()` —— 两套口径迟早分叉")
+        # `_market_day` 必须只看工作区，别把别的分页正在跑的品种拽进来
+        src = inspect.getsource(PP.PortfolioPage._market_day)
+        if "self._items" not in src:
+            raise RuntimeError("`_market_day` 没有按当前工作区收窄")
+        # 快照要把 asof_td 给出来（`market_day` 靠它），而且**没有 K 线的策略必须
+        # 给空串**：`_asof_td()` 的空值兜底是 `daylimit.trading_day()`，21:00 之后
+        # 那是**次日** —— 一条刚加进来还没跑起来的策略就能把整页推到次日、把别人
+        # 的当日盈亏全归零（这正是本轮要消灭的假 0）
+        src = inspect.getsource(SR.PortfolioRunner.snapshot)
+        if '"asof_td"' not in src:
+            raise RuntimeError("snapshot 没给 asof_td")
+        if "_has_bars(st)" not in src:
+            raise RuntimeError("snapshot 的 asof_td 没走 `_has_bars` —— "
+                               "没有 K 线的策略会把市场日推到次日")
+
+        class _Cfg:
+            symbol, exchange, period = "RB", "SHFE", "5m"
+
+            @staticmethod
+            def key() -> str:
+                return "RB@SHFE"
+
+        class _St:
+            cfg = _Cfg()
+
+        r = SR.PortfolioRunner.__new__(SR.PortfolioRunner)
+        r._klines = {}
+        if r._has_bars(_St()):
+            raise RuntimeError("`_has_bars` 说没订阅到行情的槽位有 bar")
+        r._klines["RB@SHFE@5m"] = [1]
+        if not r._has_bars(_St()):
+            raise RuntimeError("`_has_bars` 没认出已有序列的槽位")
+        return ("市场交易日取所有槽位 `asof_td` 最晚值（不吃平仓成交日）；"
+                "早于它的行当日盈亏写 0 并记 day_gap（夜盘无夜盘品种 / 9:30 前"
+                "金融期货）；None 仍显示「—」；持仓盈亏与价格不动；"
+                "合计 = 同日各行直接相加；界面三处接线在位")
+
+    check("当日盈亏摆到「整个市场最新交易日」上（夜盘 / 9:30 前记 0）",
+          _market_day_pnl)
+
     def _strat_day_realized_ledger():
         """当日已落袋：**策略自己发出的那一笔平仓单**就是依据（2026-11-29 用户）。
 
@@ -16924,6 +17064,159 @@ def _run() -> tuple[bool, list[str]]:
     check("策略列表：当日已落袋（当日走势流水 / 夜盘平仓）",
           _strat_day_realized_ledger)
 
+    def _target_at_next_open():
+        """理论仓只在**下一根 K 线开盘**才变（2026-12-02 用户）。
+
+        现场（棕榈油日线 P_DCE 1d_tq）：12-01 日线收盘后账户重连，重载那一刻
+        拿已经收盘的 12-01 那根算出 `目标 +0 → −2 手`（live.log 15:14:15），
+        理论仓提前变了；`_seed_theo()` 又把发单基线 `based_target` 一起落成 −2
+        ⇒ 21:00 夜盘开盘 `delta = −2 −(−2) = 0`，**一单没发**，账户一直是 0，
+        而界面写着理论 −2（live.log 20:42 的 `[MM] 目标 −2 账户 净+0`）。
+
+        用户原话：「理论仓位变化不能在 k 线收盘时候变化，要在 k 线开盘，实际
+        要发单的时候变化 …… 虽然 12 月 1 日的日线收盘时候的因子值判断知道一定
+        会有 −2 的理论仓位产生，但是还是要让理论仓位变化时间和实际发单时间
+        保持一致，就是下一根 k 线开盘的时刻才变化。」
+
+        判据（`_refresh_signal` 里那句 `live_tail or not open_now`）：
+        ① **收盘后**（`_open_now` False）尾根已经走完 ⇒ 也要切一根 ⇒ 理论仓
+           用的还是「上一根已执行过的信号」，不是刚收盘那根 —— 不提前；
+        ② **下一根开盘**（尾根 live）⇒ 只切 live 那根 ⇒ 拿到刚收盘那根的信号
+           ⇒ 同一时刻 `_rebalance` 发单；
+        ③ 盘中尾根**不是** live（断流 / 补数滞后，2026-11-19 那种）⇒ **不切**，
+           保持原样（多切一根等于倒退两根）；
+        ④ 收盘后重载：`_seed_theo()` 种下的是**当前真持仓**，不是「明天的仓」，
+           所以次日开盘 delta 非 0、会把漏掉的那一单补上。
+        """
+        from ttrade import strategy_runner as R
+        from ttrade import strategy_store as SStore
+        import pandas as pd
+
+        idx = pd.date_range("2025-06-01", periods=200, freq="1D")
+        # 收盘价决定「信号」：>=200 ⇒ 做空 −1，否则 0。前 196 根全 100，
+        # 最后四根刻意做出「翻空 → 翻多 → 再翻空」的节奏，用来分辨
+        # 「切一根 / 不切」到底用了哪根 bar 的信号。
+        closes = [100.0] * 196 + [200.0, 50.0, 200.0, 200.0]
+        base = pd.Series(closes, index=idx, dtype=float)
+        frame = pd.DataFrame({"open": base, "high": base + 2, "low": base - 2,
+                              "close": base, "volume": 100.0,
+                              "open_oi": 1.0, "close_oi": 1.0}, index=idx)
+
+        class _H(R.PortfolioRunner):
+            def __init__(self):
+                self._slots, self._klines, self._qfq_base = {}, {}, {}
+                self._child_of, self._cross, self._diag = {}, {}, None
+                self._quotes = {}
+                self.api = None
+                self.open = False        # 收盘后
+                self.tail_live = False
+                self.frame = frame
+                self.n = 197
+
+            def _subscribe(self, st): pass
+            def _skey(self, cfg): return cfg.key()
+            def _open_now(self, cfg): return self.open
+            def _signal_frame(self, st, kl): return self.frame.iloc[:self.n]
+            def _with_aux(self, st, df): return df
+            def _mark_price(self, st, df): return 100.0
+            def _lots(self, st, price, a):
+                return 2
+            def _signal(self, st, df):
+                return -1 if float(df["close"].iloc[-1]) >= 200 else 0
+            def _log(self, msg): pass
+
+        cfg = SStore.StrategyConfig(
+            sid="sid-tgt-open", symbol="P", exchange="DCE", period="1d",
+            family="factor", factor_mode="single", factor_keys=["mom_20"],
+            sizing="fixed", volume=1, note="short",
+        )
+        st = R.SlotState(cfg=cfg)
+        st.running = True
+        h = _H()
+        # `_refresh_signal` 只在「序列末根的纳秒变了」时才重算。每调一次就把
+        # `datetime` 往后挪 10 天（`_signal_frame` 不看它），保证每步都真的重算
+        seq = {"k": 0}
+
+        def at(n: int, is_open: bool, live: bool) -> None:
+            h.n, h.open, h.tail_live = n, is_open, live
+            seq["k"] += 1
+            h._klines[cfg.key()] = pd.DataFrame(
+                {"datetime": [int(idx[-1].value) + seq["k"] * 86400 * 10 ** 9]})
+
+        # 尾根是否「还在走」由测试控制（真实现看时钟 + 交易时段）
+        _orig_live = R.barclock.tail_is_live
+        R.barclock.tail_is_live = lambda *a, **k: h.tail_live
+        try:
+            # ① 12-01 收盘后（第 197 根，收盘价 200，刚走完）：不许提前用它的信号
+            at(197, False, False)
+            h._refresh_signal(st)
+            if st.target != 0:
+                raise RuntimeError(
+                    f"收盘后就把刚收盘那根的信号写进理论仓了：{st.target:+d}"
+                    "（预告的数字要等下一根开盘才落地）")
+            # ④ 这一刻重载 ⇒ 基线种的是「当前真持仓 0」
+            h._seed_theo(st)
+            if st.based_target != 0 or not st.based:
+                raise RuntimeError(f"收盘后重载种错了基线：{st.based_target:+d}"
+                                   f" based={st.based}")
+
+            # ② 下一根开盘（第 198 根 live）：理论仓那一刻才变，delta 非 0 ⇒ 会发单
+            at(198, True, True)
+            h._refresh_signal(st)
+            if st.target != -2:
+                raise RuntimeError(
+                    f"下一根开盘没把理论仓翻过去：{st.target:+d}（应 −2）")
+            if st.target - st.based_target != -2:
+                raise RuntimeError(
+                    "开盘这一刻 delta 该是 −2（会把收盘时漏掉的那一单补上）："
+                    f"{st.target - st.based_target:+d}")
+
+            # 再往后一根开盘（第 199 根 live）：拿到第 198 根的翻多信号 ⇒ 平回 0
+            st.based_target = -2            # 假设上一笔已经发出去
+            at(199, True, True)
+            h._refresh_signal(st)
+            if st.target != 0:
+                raise RuntimeError(f"翻向那根开盘没平掉：{st.target:+d}（应 0）")
+            if st.target - st.based_target != 2:
+                raise RuntimeError(
+                    f"翻向的 delta 该是 +2：{st.target - st.based_target:+d}")
+
+            # ③ 盘中尾根不是 live（11-19 断流那种）⇒ 不切，仍用最后一根
+            st.based_target = 0
+            at(199, True, False)
+            h._refresh_signal(st)
+            if st.target != -2:
+                raise RuntimeError(
+                    f"尾根不 live 时不该多切一根（会把 11-19 那条修回去）："
+                    f"{st.target:+d}（应 −2，用最后一根）")
+
+            # 收盘后重载、且当天本来就该持有 −2 ⇒ 种 −2，次日开盘不重复下单
+            st2 = R.SlotState(cfg=cfg)
+            st2.running = True
+            at(198, False, False)
+            h._refresh_signal(st2)
+            if st2.target != -2:
+                raise RuntimeError(
+                    f"已经执行过的信号要留着（当天持仓就是 −2）：{st2.target:+d}")
+            h._seed_theo(st2)
+            if st2.based_target != -2:
+                raise RuntimeError(
+                    f"重载后基线该是 −2（不重复下单），实际 {st2.based_target:+d}")
+            at(199, True, True)
+            h._refresh_signal(st2)
+            if st2.target - st2.based_target != 2:
+                raise RuntimeError("持有 −2 时翻多，开盘该发 +2 平掉："
+                                   f"{st2.target - st2.based_target:+d}")
+        finally:
+            R.barclock.tail_is_live = _orig_live
+        return ("收盘后不改理论仓（用的是上一根已执行的信号）；尾根 live 的下一根"
+                "开盘那一刻才翻过去，delta=−2 会把收盘漏掉的单补上；翻向那根"
+                "开盘平回 0（delta=+2）；盘中尾根不 live（断流）仍不多切；"
+                "收盘后重载种下的是当前真持仓（−2），次日开盘不重复下单")
+
+    check("理论仓只在下一根开盘才变（收盘不改 / 不重复下单）",
+          _target_at_next_open)
+
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
 
@@ -16934,10 +17227,9 @@ def _run() -> tuple[bool, list[str]]:
           算了两遍（这是这类汇总行最容易犯的错）；
         - 有策略算不出来（`None`）时，合计只加算得出来的那部分，并标一个 `*`
           —— 写「—」会让整行失去意义，按 0 算又是在撒谎。
-        - 🔴 **当日盈亏只合计一个交易日**：夜盘品种的末根属于下一个交易日、
-          无夜盘品种的属于当天，混着加就是两天的行情（2026-11-29 用户）。
-          以最晚那天为准，更早的不计入当日合计，但**持仓盈亏照加**，
-          它们自己那一行也不受影响。
+        - 🔴 **当日盈亏全部摆到「整个市场最新交易日」**（2026-12-02 用户改口径，
+          取代 11-29 那版「只合计最晚那天」）：还没走到那天的品种记 0，所以合计
+          就是同日各数直接相加；持仓盈亏没有「哪一天」，仍全员相加。
         """
         from PySide6.QtWidgets import QApplication
 
@@ -17028,10 +17320,10 @@ def _run() -> tuple[bool, list[str]]:
             if not t.item(last, 0).text().endswith("1 条策略）"):
                 raise RuntimeError(f"合计行数错了：{t.item(last, 0).text()}")
 
-            # 🔴 当日盈亏**只合计一个交易日**（2026-11-29 用户现场）：夜盘品种
-            # 周五夜盘的末根属于**下周一**，无夜盘品种的末根属于**周五** ——
-            # 一起加就是两天的钱。所以以最晚那天为准，更早那条不进当日合计
-            # （它自己那行照旧显示；持仓盈亏没有「哪一天」，仍全员相加）。
+            # 🔴 当日盈亏一律摆到**整个市场最新交易日**（2026-12-02 用户改口径）：
+            # 甲已经走到 11-30，乙还停在 11-27（无夜盘 / 9:30 前那种）⇒ 乙那一格
+            # 当日盈亏记 **0**（它还没有 11-30 的行情），合计就是两条同日的数直接
+            # 相加；持仓盈亏没有「哪一天」，照旧全员相加。
             def _stub(day, pos, td, px=1200.0):
                 return {"price": px, "day_pnl": day, "pos_pnl": pos, "day_td": td,
                         "target": 1, "lots": 1, "multi": 0, "running": True,
@@ -17049,18 +17341,19 @@ def _run() -> tuple[bool, list[str]]:
             page._render()
             t = page.tbl_strat
             last = t.rowCount() - 1
-            if t.item(last, 8).text() != "+100*":
+            if t.item(last, 8).text() != "+100":
                 raise RuntimeError(
-                    f"当日合计该只算 11-30 那条（+100*，早一天的要标星）："
+                    f"当日合计该是「甲 +100，乙还没到那天记 0」= +100："
                     f"{t.item(last, 8).text()}")
             if t.item(last, 9).text() != "+160":
                 raise RuntimeError(
-                    f"持仓合计该全员相加（100+60=+160，不该跟着当日筛）："
+                    f"持仓合计该全员相加（100+60=+160，不跟交易日走）："
                     f"{t.item(last, 9).text()}")
-            # 被排除的那条**自己那行**不许被改：它的当日盈亏照常显示
-            if t.item(1, 8).text() != "-40":
+            # 还没走到市场日的那个品种：当日盈亏写 0，持仓盈亏照常
+            if t.item(1, 8).text() != "+0" or t.item(1, 9).text() != "+60":
                 raise RuntimeError(
-                    f"未计入合计的那条策略自己那行被改了：{t.item(1, 8).text()}")
+                    f"乙那行该是「当日 0 / 持仓 +60」：{t.item(1, 8).text()} / "
+                    f"{t.item(1, 9).text()}")
             # 同一套规则也管多账户：只加最晚那天的当日盈亏，持仓照旧相加
             _m = page._merge_pnl({
                 "x": _stub(10.0, 5.0, "2026-11-30"),
@@ -17075,10 +17368,11 @@ def _run() -> tuple[bool, list[str]]:
         return ("合计行在最后一行：甲 +1,234/−567 与 乙 −234/+100 相加得 "
                 "+1,000/−467；有策略算不出来时标 *；单行数字不受影响；"
                 "多品种展开后子行不加进合计（只有 1 条策略的量）；"
-                "当日盈亏只合计最晚那个交易日（+100*）、持仓仍全员相加（+160），"
-                "多账户合并同一套规则")
+                "当日盈亏全部摆到市场最新交易日（甲的 11-30），乙还停在 11-27 "
+                "⇒ 它那行记 0、合计 +100，持仓仍全员相加 +160；"
+                "多账户合并仍按各账户最晚那天")
 
-    check("策略列表：最后一行「合计」（当日只合计一个交易日）", _strat_total_row)
+    check("策略列表：最后一行「合计」（全部摆到市场最新交易日）", _strat_total_row)
 
     def _syminfo_dialog_layout():
         """「品种信息」弹窗：说明文字不许把表格挤小（2026-11-29 用户）。
