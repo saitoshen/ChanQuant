@@ -1972,7 +1972,8 @@ class TradePage(QWidget):
 
     def _fill_positions(self, rows: list[dict]) -> None:
         t = self.tbl_pos
-        t.setRowCount(len(rows))
+        total = bool(rows)          # 有仓才加合计行，空表加一行 0 只是噪音
+        t.setRowCount(len(rows) + (1 if total else 0))
         for i, r in enumerate(rows):
             day = r.get("position_profit")
             vals = [
@@ -1994,8 +1995,46 @@ class TradePage(QWidget):
                 if j > 1:
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 t.setItem(i, j, item)
+        if total:
+            self._fill_pos_total(t, rows, len(rows))
         self._fit_columns(t, stretch=1)
         self._clamp_col(t, 0, 110)
+
+    def _fill_pos_total(self, t, rows: list[dict], i: int) -> None:
+        """持仓表最后一行「合计」（用户 2026-12-02）：浮动盈亏 / 当日盈亏 / 保证金。
+
+        加起来的东西必须**一个口径**：这里全是「当前快照」上的钱，多账户直接相加
+        （钱是可加的，和组合页合计同一个思路）。当日盈亏**只加算得出来的那些**
+        —— 某一行还是「—」（缺昨收 / 缺现价）时不能当 0 加进去，否则合计看着
+        正常、实际少一截。一行都算不出来时合计也写「—」。
+        """
+        def _sum(key: str):
+            vals = []
+            for r in rows:
+                v = _num(r.get(key))
+                if v is not None:
+                    vals.append(v)
+            return (sum(vals) if vals else None), (len(vals) == len(rows))
+
+        flt, _ = _sum("float_profit")
+        day, day_all = _sum("position_profit")
+        mar, _ = _sum("margin")
+        if not day_all:
+            day = None                      # 有行缺数 ⇒ 合计不装「全都算出来了」
+        vals = ["", "合计", "", "", "", "", "", "",
+                _pnl(flt), _pnl(day), _money(mar)]
+        for j, v in enumerate(vals):
+            item = QTableWidgetItem(v)
+            f = item.font()
+            f.setBold(True)
+            item.setFont(f)
+            if j == 8:
+                item.setForeground(QColor(_color(flt)))
+            elif j == 9:
+                item.setForeground(QColor(_color(day)))
+            if j > 1:
+                item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            t.setItem(i, j, item)
 
     def _fill_orders(self, rows: list[dict]) -> None:
         t = self.tbl_orders

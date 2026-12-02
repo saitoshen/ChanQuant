@@ -311,9 +311,20 @@ def day_pnl_by_side(last: float, pre: float, mult: float,
     """
     if not (last > 0 and pre > 0 and mult > 0):
         raise ValueError("价格 / 昨收 / 乘数必须为正")
+
+    def _ok(v) -> float:
+        """NaN / None 一律当 0：`(NaN − 现价) × 0` 仍是 NaN（见 tqlive 同名注释）。"""
+        try:
+            x = float(v or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return x if (x == x and abs(x) != float("inf")) else 0.0
+
+    a_l = _ok(avg_td_long) or _ok(last)
+    a_s = _ok(avg_td_short) or _ok(last)
     return ((float(last) - float(pre)) * (int(long_his) - int(short_his)) * float(mult)
-            + (float(last) - float(avg_td_long)) * int(long_td) * float(mult)
-            + (float(avg_td_short) - float(last)) * int(short_td) * float(mult))
+            + (float(last) - a_l) * int(long_td) * float(mult)
+            + (a_s - float(last)) * int(short_td) * float(mult))
 
 
 def spec_to_config(spec) -> CtpConfig:

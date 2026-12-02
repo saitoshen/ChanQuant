@@ -394,13 +394,29 @@ def day_pnl_split_today(long_q: int, short_q: int,
     """
     if not (last > 0 and pre > 0 and mult > 0):
         return float(fallback or 0.0)
+
+    def _ok(v) -> float:
+        """NaN / None / 负数一律当 0。
+
+        🔴 天勤的 `Position.open_price_short` 在没有空仓时是 **NaN**，而
+        `(NaN − 现价) × 0` 还是 NaN —— 一条全多头的持仓会算出 NaN，界面
+        那一格就变成「—」（2026-12-02 用户现场：六行全是「—」）。
+        """
+        try:
+            x = float(v or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return x if (x == x and abs(x) != float("inf")) else 0.0
+
     his_l = max(0, int(long_q) - int(long_td))
     his_s = max(0, int(short_q) - int(short_td))
     td_l = max(0, min(int(long_td), int(long_q)))
     td_s = max(0, min(int(short_td), int(short_q)))
+    a_l = _ok(avg_long) or _ok(last)        # 没有开仓价时按现价算（当根盈亏 0）
+    a_s = _ok(avg_short) or _ok(last)
     return ((float(last) - float(pre)) * (his_l - his_s) * float(mult)
-            + (float(last) - float(avg_long or 0.0)) * td_l * float(mult)
-            + (float(avg_short or 0.0) - float(last)) * td_s * float(mult))
+            + (float(last) - a_l) * td_l * float(mult)
+            + (a_s - float(last)) * td_s * float(mult))
 
 
 def _mult_of(contract: str) -> float:
