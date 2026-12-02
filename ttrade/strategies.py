@@ -670,6 +670,19 @@ def _trading_days(df: pd.DataFrame) -> np.ndarray:
     if "trading_day" in df.columns:
         td = pd.to_datetime(df["trading_day"], errors="coerce")
         if td.notna().any():
+            # 🔴 列里有空值就**逐行兜底补齐**，不能整列照用（2026-12-02 现场）：
+            # 实时段 / 补数段 / 天勤影子拼进来的那几根，只要有一条路径漏了
+            # `trading_day`，这些行就是 NaT ⇒ `day_open` 变成 NaN ⇒ `up = NaN`
+            # ⇒ **当天一根都不入场**。碳酸锂 sbbox 就是这样：09:00 明明开多了，
+            # 补完数之后信号凭空消失、界面回到「空仓」，而回测里那一笔还开着。
+            # 空值行按下面的经验规则补（白天各时段都在自己那天，够用）。
+            miss = td.isna().to_numpy()
+            if miss.any():
+                guess = (pd.DatetimeIndex(df.index)
+                         + pd.Timedelta(hours=6)).normalize().to_numpy()
+                arr = td.to_numpy().copy()
+                arr[miss] = guess[miss]
+                return arr
             return td.to_numpy()
     return (pd.DatetimeIndex(df.index) + pd.Timedelta(hours=6)).normalize().to_numpy()
 

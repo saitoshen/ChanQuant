@@ -1025,6 +1025,43 @@ def day_on_market(slot: dict, mtd: str) -> dict:
     return out
 
 
+def _fill_trading_day(df: pd.DataFrame) -> pd.DataFrame:
+    """把帧里 `trading_day` 的空值补上（按 bar 时间的交易日）。
+
+    🔴 为什么需要（2026-12-02 碳酸锂 sbbox）：`trading_day` 有三个来源 —— 本地库
+    那一列、`merge_live()` 给新增段算的、`tqdata.merge_bars()` 合成时取的。只要
+    有一条路径漏了这一列（实时段 / 补数段 / 天勤影子段），这些行就是 NaN，而
+    「按交易日取当日开盘 / 昨日振幅」的策略（`sbbox` 这一族）拿到 NaN 之后
+    `up` 也是 NaN ⇒ **当天一根都不入场**，界面上就是「早上明明开了仓，下午信号
+    没了」。`strategies._trading_days()` 那边也加了一道兜底，这里是让整帧自洽
+    （因子层、`_asof_td` 之外的调用方都读这一列）。
+    """
+    if df is None or not len(df) or "trading_day" not in df.columns:
+        return df
+    try:
+        miss = pd.isna(df["trading_day"]).to_numpy()
+    except (TypeError, ValueError):
+        return df
+    if not miss.any():
+        return df
+    out = df.copy()
+    try:
+        # 🔴 `.to_numpy()` 出来的是**只读视图**，直接赋值会 ValueError；
+        # 必须 `.copy()`（2026-12-02 踩过一次，静默退化成「补不上」）。
+        td = pd.to_datetime(out["trading_day"], errors="coerce").to_numpy().copy()
+        # 兜底规则和 `strategies._trading_days()` 的**逐字一致**（整体 +6h 取日期）。
+        # 不用 `tqdata.trading_days()`：它靠「帧里观察到的日盘」决定夜盘归属，
+        # 帧尾那一截（次日日盘还没来）会退回当日历日，和 +6h 又差一天 —— 两个
+        # 兜底各说各话，同一根 bar 在两处会被分到不同交易日。
+        guess = (pd.DatetimeIndex(out.index)
+                 + pd.Timedelta(hours=6)).normalize().to_numpy()
+        td[miss] = guess[miss]
+        out["trading_day"] = td
+    except Exception:                        # noqa: BLE001 - 补不上就留给下游兜底
+        return df
+    return out
+
+
 class PortfolioRunner:
     """行情 + 一组策略（+ 一个**可选**的账户）。
 
@@ -3657,6 +3694,9 @@ class PortfolioRunner:
         merged = replay.window_of(merged, st.cfg, live=True)
         if merged is None or len(merged) < 2:
             return _degrade(f"本地历史切片后不足 2 根，用实时原始价 {len(live)} 根")
+        # 帧尾（实时 / 补数 / 影子）可能缺 `trading_day`：补上再交出去，
+        # 否则「按交易日算当日开盘」的策略当天会整段不触发（见 `_fill_trading_day`）
+        merged = _fill_trading_day(merged)
         st.frame_ok = True
         # 柜台源下 `live` 里已经掺了天勤影子补的那一段（见 `_attach_shadow`），
         # 所以这里不再写「实时 N 根」，写成「实时/补数」才和实际对得上

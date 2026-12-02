@@ -17409,6 +17409,63 @@ def _run() -> tuple[bool, list[str]]:
     check("2h/4h 合成方式：自然时间 / 有效交易时段",
           _resample_modes)
 
+    def _trading_day_na_guard():
+        """`trading_day` 里的空值必须逐行兜底，否则 sbbox 当天直接不入场。
+
+        2026-12-02 现场：碳酸锂 `sbbox多品种波段1h 基本面多` 今天 09:00 已经
+        开多（1 手 @86100），用户下午看却是「空仓」、图上开仓标记也没了。
+
+        根因：`_trading_days()` 只要列里**有一个**非空值就整列照用，NaT 行原样
+        返回 ⇒ `day_open = open.groupby(day_key).transform("first")` 在那些行上是
+        NaN ⇒ `up = max(箱体, 当日开盘 + 0.4×昨日波幅)` 也是 NaN ⇒ **一根都不触发**。
+        而今天那几根是实时段 / 补数段 / 天勤影子拼进来的，只要有一条路径漏了
+        `trading_day` 列，整天的信号就凭空消失（离线复现：NaT 帧 55 笔、末笔
+        11-20 已平；补齐后 56 笔、末笔 12-02 09:00 仍持仓）。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import strategies as S
+
+        idx = pd.DatetimeIndex(["2026-12-01 14:00", "2026-12-02 09:00",
+                                "2026-12-02 10:00"])
+        # ① 全空：退回经验规则（+6h 取日期），不许留 NaT
+        df = pd.DataFrame({"trading_day": [pd.NaT] * 3}, index=idx)
+        td = S._trading_days(df)
+        if pd.isna(td).any():
+            raise RuntimeError(f"trading_day 全空时还在返回 NaT：{td}")
+        if str(pd.Timestamp(td[1]))[:10] != "2026-12-02":
+            raise RuntimeError(f"全空兜底的交易日算错：{td[1]}")
+        # ② 混合：有值的照用、空的补上（12-01 那根保留它自己的值）
+        df2 = pd.DataFrame({"trading_day": [pd.Timestamp("2026-12-01"),
+                                            pd.NaT, pd.NaT]}, index=idx)
+        td2 = S._trading_days(df2)
+        if pd.isna(td2).any():
+            raise RuntimeError(f"混合帧里还留着 NaT：{td2}")
+        if str(pd.Timestamp(td2[0]))[:10] != "2026-12-01":
+            raise RuntimeError("有值的那一行被兜底规则覆盖掉了")
+        # ③ 端到端：NaT 的 trading_day + sbbox_ib 仍然算得出触发价
+        n = 200
+        rng = np.random.default_rng(7)
+        px = 100.0 + np.cumsum(rng.normal(0, 0.6, n))
+        bars = pd.DataFrame({
+            "open": px, "high": px + 0.8, "low": px - 0.8, "close": px,
+            "volume": 1000.0,
+            "trading_day": [pd.NaT] * n,
+        }, index=pd.date_range("2026-11-01 09:00", periods=n, freq="h"))
+        out = S.run_strategy(bars, "sbbox_ib",
+                             {"entry_n": 20, "exit_n": 60, "vol_ratio": 0.4,
+                              "range_n": 1, "atr_n": 20, "stop_mult": 1.5})
+        live = (pd.to_numeric(out["entry_long"], errors="coerce").notna()
+                | pd.to_numeric(out["entry_short"], errors="coerce").notna())
+        if not bool(live.any()):
+            raise RuntimeError("trading_day 有空值时 sbbox 一根都不触发 —— 信号会凭空消失")
+        return ("trading_day 空值逐行兜底（全空走 +6h 规则、混合帧保留有值的那行）；"
+                f"NaT 帧上 sbbox_ib 仍触发 {int(live.sum())} 根")
+
+    check("trading_day 有空值时不许把当天信号整段打掉",
+          _trading_day_na_guard)
+
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
 
