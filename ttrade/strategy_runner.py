@@ -1791,6 +1791,15 @@ class PortfolioRunner:
             # 跟着变成该持的手数；要不要把账户调过去由用户点「一键对齐」决定。
             if self._ib_on(st):
                 st.based = False
+                # 🔴 还要让它**真的重算一次**：`_refresh_signal()` 在「同一根 bar」上
+                # 直接早退（`last == st.last_bar`），收盘之后根本等不到下一根 ——
+                # 用户把止损比例改回 1.6%、理论却还是 5% 那套手数（13/4/54），
+                # 就是因为 `theo_lots` 被清零了却没人去重算（2026-12-02）。
+                # 只对 K 线内那族清：它们的 `_seed_theo()` 会把 target 和
+                # `based_target` 一起摆平（delta 0、**不发单**）；普通策略也清的话，
+                # `_refresh_signal` 会立刻改 target 而 `based_target` 没动 ⇒ 当场发单，
+                # 「刷新配置绝不碰仓」就破了。
+                st.last_bar = None
         # 🔴 P1 去台账：**刷新配置一律不重算 target、不推进状态**。
         # 旧代码这里 `st.target = self._theo_lots_qty(st)` —— 用户改个名字 / 改个
         # 资金参数就当场重算目标，`_rebalance` 下一轮 `target − held` 立刻发单。

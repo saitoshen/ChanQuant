@@ -17716,6 +17716,12 @@ def _run() -> tuple[bool, list[str]]:
         src = inspect.getsource(R.PortfolioRunner._update_one)
         if "st.based = False" not in src:
             raise RuntimeError("改手数参数后 K 线内那族没有重新播种")
+        # 🔴 光「重新播种」不够：`_refresh_signal()` 在同一根 bar 上是早退的，
+        # 收盘之后永远等不到下一根 —— 用户把止损比例改回去，理论还是旧那套手数
+        # （2026-12-02 现场：5% 的 13/4/54 一直挂着，1.6% 的 4/1/17 出不来）。
+        # 所以 K 线内那族还要清 `last_bar`，逼下一轮真重算一次。
+        if "st.last_bar = None" not in src:
+            raise RuntimeError("改手数参数后没清 last_bar，同一根 bar 上不会重算")
         return ("参数指纹进了 _ibt_cache 键（止损比例/规则参数/本金比例变了就重算，"
                 "只改名字不变）；改手数后 K 线内策略重新播种（不碰仓）")
 
