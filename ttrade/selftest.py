@@ -17517,6 +17517,45 @@ def _run() -> tuple[bool, list[str]]:
     check("实时 K 线同步：_safe_draw 要能转关键字参数",
           _safe_draw_kwargs)
 
+    def _live_len_days():
+        """实时段订多少根 —— 按**天**算，不再固定 3000 根（2026-12-02 用户）。
+
+        原来 `KLINE_LEN = 3000`：5m 的 3000 根是 40 多个交易日，天勤首订
+        0.5~2.3 秒/个，一个账户 30 多条就是几十秒的下载量 —— 而这段根本用不上，
+        实盘帧是「本地库几千根 + 实时段」拼的，实时段只管把「库尾 → 此刻」补上。
+        用户问「能不能改成补几天，比如 10 天」。
+
+        判据：每交易日根数按该品种的**真实交易分钟**换算，夹在
+        [400, 10000]：5m 一天 345 分钟 ⇒ 69 根 ⇒ 10 天 690 根；
+        日线一天 1 根 ⇒ 10 天 10 根 ⇒ 被下限抬到 400（`FACTOR_MIN_BARS=300`
+        加预热）；再往下调天数也不许低于 400；解析不出交易时段要兜底，不能返回 0。
+        """
+        from ttrade import barclock as B
+
+        got5 = B.live_len("RB", "SHFE", "5m")
+        if got5 != 690:
+            raise RuntimeError(f"5m 10 天应是 690 根（345 分钟/天 ⇒ 69 根/天）：{got5}")
+        if B.live_len("RB", "SHFE", "5m", days=1) != B.LIVE_LEN_MIN:
+            raise RuntimeError("天数调小到 1 天时没被下限接住")
+        d1 = B.live_len("RB", "SHFE", "1d_tq")
+        if d1 != B.LIVE_LEN_MIN:
+            raise RuntimeError(f"日线不该按 10 根算：{d1}")
+        if not (B.LIVE_LEN_MIN <= d1 < 3000):
+            raise RuntimeError(f"日线的实时段长度不合理：{d1}")
+        if B.live_len("RB", "SHFE", "5m", days=10000) > B.LIVE_LEN_CAP:
+            raise RuntimeError("超过天勤单次上限没被截断")
+        # 时段解析不出来（乱品种名）⇒ 用常见日盘 345 分钟兜底，不许给 0
+        odd = B.live_len("ZZZ", "SHFE", "5m")
+        if odd <= 0:
+            raise RuntimeError("交易时段解析不出来时返回了 0")
+        # 5m 一天 69 根 ⇒ 10 天 690 根，比原来的 3000 根少 77%，首订快一个量级
+        return (f"5m 10 天 690 根（原 3000 根，少 77%）、1 天/日线落到下限 "
+                f"{B.LIVE_LEN_MIN} 根、超天数截断到 {B.LIVE_LEN_CAP}、"
+                "时段解析不出来兜底 345 分钟")
+
+    check("实时段按天订：不再固定 3000 根",
+          _live_len_days)
+
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
 

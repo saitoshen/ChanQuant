@@ -66,7 +66,8 @@ from ttrade.tqlive import (BACKEND_LABELS, AccountSpec, bars_from_serial,
                            merge_live)
 from ttrade.tqsdk_symbols import is_stock, trade_symbol
 
-KLINE_LEN = 3000          # 每个策略回看多少根。日线 3000 根够跑 MA200，5m 够跑一周多
+#: 实时段（订阅 / 补数）订多少根 —— 按**天**算，见 `barclock.live_len()`。
+#: 这个常量以前是 3000 根（5m 就是 40 多个交易日），现在由 `live_len` 换算。
 MIN_BARS = 30             # 少于这么多根不算信号
 # 因子策略要多得多的历史：窗口 252 加上 z 分数，少于这个数算出来的分数全是 NaN
 FACTOR_MIN_BARS = 300
@@ -2184,7 +2185,11 @@ class PortfolioRunner:
         # 永远不更新的空序列，策略「算不出信号」和「真的看空」长得一模一样
         if self.feed is None:
             return
-        length = min(10000, KLINE_LEN * max(1, n))
+        # 🔴 实时段只要「库尾 → 此刻」那么长（2026-12-02 用户：原来固定 3000 根，
+        # 5m 那是 40 多个交易日，订阅慢、启动卡）。现在按**天**算（默认 10 天，
+        # 日线/因子类有 400 根下限），换算规则见 `barclock.live_len()`。
+        # 帧是「本地库几千根 + 实时段」拼的，实时段短了不影响指标历史。
+        length = barclock.live_len(st.cfg.symbol, st.cfg.exchange, src)
         # 🔴 **投递后立刻返回，不等回填**。天勤首次订阅一个品种要把 3000~4500 根
         # 历史下回来，实测 **0.5~2.3 秒/个**；一个账户 27 个「品种@周期」串着等
         # 就是 30~60 秒，那段时间引擎卡在第一次 tick 里、界面不刷新 ——
@@ -3642,7 +3647,7 @@ class PortfolioRunner:
                             f"{len(live)} 根")
         # **和回测同源同长**：`replay.run` 先按 `range_years` 切一刀（还多留
         # `WARMUP_BARS` 根预热），这里切同一刀。详情页画多少根、从哪根开始算，
-        # 实盘就用同样那些根 —— 所见即所得，不再截 KLINE_LEN。
+        # 实盘就用同样那些根 —— 所见即所得。
         merged = merge_live(base, live)
         miss = self._hole_days(merged)
         if miss:

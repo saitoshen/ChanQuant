@@ -35,6 +35,48 @@ from ttrade.tqfetch import PERIOD_SEC
 #: 天勤的 `get_kline_serial` 还支持 15m/30m/2h/4h。
 RT_SEC = {**PERIOD_SEC, "15m": 900, "30m": 1800, "2h": 7200, "4h": 14400}
 
+# ---------------------------------------------------------------------------
+# 实时段要订多少根（2026-12-02 用户）
+# ---------------------------------------------------------------------------
+#
+# 原来实盘引擎固定订 `KLINE_LEN = 3000` 根：5m 的 3000 根是**40 多个交易日**，
+# 天勤首次订阅要 0.5~2.3 秒/个，一个账户 30 多个「品种@周期」就是几十秒的
+# 下载量 —— 而这一整段**根本用不上**：实盘帧是「本地库几千根 + 实时段几百根」
+# 拼出来的（`merge_live`），实时段只负责把**库尾 → 此刻**这段补齐。
+#
+# 用户问「能不能改成补几天，比如 10 天」。这里就按**天**算：
+#   每交易日根数 = ceil(该品种一天的真实交易分钟 ÷ 源周期分钟)
+#   要的根数    = 每交易日根数 × 天数，夹在 [LIVE_LEN_MIN, LIVE_LEN_CAP]
+#
+# 下限 400 不是随手写的：`MIN_BARS=30` 是「少于这么多根不算信号」，
+# `FACTOR_MIN_BARS=300` 是因子策略的硬门槛，再加上 `WARMUP_BARS` 的预热，
+# 400 是「本地库完全没有这个品种时」还能算出信号的最小值。
+# 日线因此落在 400 根（约 1.6 年），不是 10 根 —— 而分钟线按 10 天换算：
+#   5m  → 345 分钟/天 ⇒ 69 根/天 ⇒ 690 根
+#   1h  → 6 根/天      ⇒ 60 根   ⇒ 被下限抬到 400
+LIVE_DAYS = 10
+LIVE_LEN_MIN = 400
+LIVE_LEN_CAP = 10000          # 天勤 `get_kline_serial` 单次上限
+
+
+def live_len(symbol: str, exchange: str, period: str,
+             days: int | None = None) -> int:
+    """实时段（订阅 / 补数）要订多少根。见上面 `LIVE_DAYS` 那段说明。"""
+    d = LIVE_DAYS if days is None else int(days)
+    sec = rt_sec(period)
+    if sec <= 0 or d <= 0:
+        return LIVE_LEN_MIN
+    mins = 0
+    try:
+        for a, b in symbols_info.session_ranges(symbol, exchange):
+            mins += max(0, int(b) - int(a))
+    except Exception:                        # noqa: BLE001 - 解析不出就用常见日盘
+        mins = 0
+    if mins <= 0:
+        mins = 345                           # 09:00-10:15 + 10:30-11:30 + 13:30-15:00
+    per_day = max(1, int(-(-mins * 60 // sec)))     # 向上取整，别用浮点
+    return max(LIVE_LEN_MIN, min(LIVE_LEN_CAP, per_day * d))
+
 
 def rt_sec(period: str) -> int:
     """这个周期一根多少秒（实时口径）。**认不出来返回 0**。
