@@ -2408,6 +2408,15 @@ class TradePage(QWidget):
     def on_failed(self, msg: str) -> None:
         self.lbl_order_msg.setText(msg)
         self.lbl_order_msg.setStyleSheet(f"color: {C_BAD}; font-size: 11px;")
+        # 🔴 失败原因也要压在**顶部连接状态**那一行（2026-12-02，macOS 用户报
+        # 「点登录 1 秒就跳出来，什么都没说」）：`lbl_order_msg` 在下单面板最底下，
+        # 而用户点的是账户表那一行的「登录」；失败后状态立刻回到「未连接」，
+        # 那一行小字根本不会被看到 —— 看起来就像程序默默退出了。
+        # 失败是**诊断信息**，必须出现在用户视线所在的位置。
+        if not self.live.running_names:
+            self.lbl_dot.setStyleSheet(f"color: {C_BAD}; font-size: 15px;")
+            self.lbl_conn.setText(f"连接失败：{msg}")
+            self.lbl_conn.setStyleSheet(f"color: {C_BAD}; font-size: 11px;")
 
     def on_log(self, msg: str) -> None:
         self.lbl_conn.setText(msg)
