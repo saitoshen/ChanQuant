@@ -17466,6 +17466,57 @@ def _run() -> tuple[bool, list[str]]:
     check("trading_day 有空值时不许把当天信号整段打掉",
           _trading_day_na_guard)
 
+    def _safe_draw_kwargs():
+        """`_safe_draw()` 必须把关键字参数转给真正的绘制函数。
+
+        2026-12-02 现场：`股指期货截面对冲2` 运行时状态栏一直报
+        `IC_CFFEX 实时 K 线同步失败：TypeError: ResultView._safe_draw() got an
+        unexpected keyword argument 'keep_window'`。
+
+        根因：截面腿的实时同步是
+        `_safe_draw("K线绘制", self._draw_kline, keep_window=True)`，而兜底函数
+        当时只收 `*args`。于是**每一次**实时刷新都抛 TypeError，被它自己的
+        `except` 抓住上屏 —— 图不再跟着实时走，用户看到的是「理论」和回测对不上。
+
+        🔴 这类「兜底函数把正常调用判成失败」的 bug 代码看着完全正常，只能靠
+        签名/行为用例钉住。
+        """
+        import inspect
+
+        from gui import result_view as RV
+
+        sig = inspect.signature(RV.ResultView._safe_draw)
+        has_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD
+                     for p in sig.parameters.values())
+        if not has_kw:
+            raise RuntimeError("_safe_draw 不收 **kwargs —— keep_window 会直接 TypeError")
+
+        class _S:
+            def __init__(self):
+                self.msgs = []
+
+            def emit(self, m):
+                self.msgs.append(m)
+
+        class _Fake:
+            def __init__(self):
+                self.status = _S()
+                self.got = None
+
+        f = _Fake()
+        RV.ResultView._safe_draw(f, "K线绘制",
+                                 lambda **kw: setattr(f, "got", kw),
+                                 keep_window=True)
+        if f.got != {"keep_window": True}:
+            raise RuntimeError(f"关键字参数没转给绘制函数：{f.got}")
+        if f.status.msgs:
+            raise RuntimeError(f"正常调用被判成失败：{f.status.msgs}")
+        return ("_safe_draw 收 **kwargs 并把 keep_window 原样转给绘制函数；"
+                "正常调用不再被兜底当成失败")
+
+    check("实时 K 线同步：_safe_draw 要能转关键字参数",
+          _safe_draw_kwargs)
+
     def _strat_total_row():
         """策略表最后一行「合计」—— 用户 2026-11-20 要的统计行。
 

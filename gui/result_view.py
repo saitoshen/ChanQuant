@@ -1111,10 +1111,18 @@ class ResultView(QObject):
 
     # ---------------------------------------------------------- 入口
 
-    def _safe_draw(self, what: str, fn, *args) -> None:
-        """页面绘制的统一兜底。Qt 槽里冒异常会被 PySide6 qFatal 成整进程退出。"""
+    def _safe_draw(self, what: str, fn, *args, **kwargs) -> None:
+        """页面绘制的统一兜底。Qt 槽里冒异常会被 PySide6 qFatal 成整进程退出。
+
+        🔴 必须收 `**kwargs`（2026-12-02 现场）：截面腿的实时 K 线同步是
+        `_safe_draw("K线绘制", self._draw_kline, keep_window=True)` —— 只收
+        `*args` 时这里直接 `TypeError: got an unexpected keyword argument
+        'keep_window'`，界面上就是「IC_CFFEX 实时 K 线同步失败」，而图不再跟着
+        实时刷新。这种「兜底函数自己把正常调用判成失败」的坑最难查：异常被
+        `except` 抓住上屏，代码看起来没坏。
+        """
         try:
-            fn(*args)
+            fn(*args, **kwargs)
         except Exception as exc:                      # noqa: BLE001 - 上屏兜底
             traceback.print_exc()
             self.status.emit(f"{what}失败：{type(exc).__name__}: {exc}")
