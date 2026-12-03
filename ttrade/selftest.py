@@ -7917,11 +7917,14 @@ def _run() -> tuple[bool, list[str]]:
             m5 = pd.DataFrame(
                 {"close": [1.0] * 200},
                 index=pd.date_range("2026-01-05 09:00", periods=200, freq="5min"))
-            a = R._aux_frame(day, "RB", "SHFE")
-            b = R._aux_frame(m5, "RB", "SHFE")
-            c = R._aux_frame(None, "RB", "SHFE")
+            # `_aux_frame` 2026-12-03 起是**实例方法**（要挂衍生列缓存），
+            # 拿一个空壳 runner 调即可 —— 它只碰 `_aux_cache`，不碰别的状态
+            run = object.__new__(R)
+            a = run._aux_frame(day, "RB", "SHFE")
+            b = run._aux_frame(m5, "RB", "SHFE")
+            c = run._aux_frame(None, "RB", "SHFE")
             # 空表也要安全返回（跨周期行情没读到是常事）
-            e = R._aux_frame(day.iloc[:0], "RB", "SHFE")
+            e = run._aux_frame(day.iloc[:0], "RB", "SHFE")
         finally:
             auxdata.attach, auxdata.attach_intraday = orig
 

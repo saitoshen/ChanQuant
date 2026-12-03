@@ -4060,8 +4060,12 @@ class PortfolioRunner:
             extra_keys=list(getattr(fc, "trigger_keys", None) or []),
         )
 
-    @staticmethod
-    def _aux_frame(df: pd.DataFrame, sym: str, ex: str,
+    #: 衍生列缓存上限（键 = 品种/交易所/周期/末根/根数）。
+    #: 一帧 1h×47 列约 5.9MB（15,764 根），48 条上限 ≈ 280MB —— 35 个品种同时
+    #: 跑时够用，又不会把内存吃爆（这台机器上还要跑回测 / GUI）。
+    AUX_CACHE_MAX = 48
+
+    def _aux_frame(self, df: pd.DataFrame, sym: str, ex: str,
                    period: str = "") -> pd.DataFrame:
         """给跨周期帧补上衍生列（展期 / 期权 / 基本面）。
 
@@ -4078,6 +4082,26 @@ class PortfolioRunner:
         """
         if df is None or df.empty:
             return df
+        # 🔴 **必须缓存**（2026-12-03 实测）：`attach_for_period` 一次 1.45 秒
+        # （要读展期 / 期权 IV 那几张横截面表），而 `_period_extra`（跨周期因子）
+        # 和 `_cross_load_period`（截面逐品种）都是**每根 bar 重新调**的 ——
+        # 不缓存等于每个 tick 付 N × 1.45 秒，tick 循环被它吃满，表现就是
+        # 「每 5~10 秒才多一个品种就绪」。
+        #
+        # 键取 (品种, 交易所, 周期, 末根, 根数)：衍生列是按**交易日**对齐的
+        # （日线同日 / 分钟隔一日），同一根 bar 内容变（盘中 close 在动）不影响
+        # 对齐结果；换 bar / 补库后根数变了自然失效。
+        key = None
+        try:
+            key = (sym, ex, period, df.index[-1], len(df))
+            cache = getattr(self, "_aux_cache", None)
+            if cache is None:
+                cache = self._aux_cache = {}
+            hit = cache.get(key)
+            if hit is not None:
+                return hit.copy()      # 调用方可能会就地改列，给副本
+        except Exception:                              # noqa: BLE001
+            key = None
         try:
             # 口径只有一份：`attach_for_period`（日线同日 / 分钟隔一日）。
             # 以前这里是第三份实现（按 `bar_period(df)` 猜），`_with_aux` 又是
@@ -4087,8 +4111,20 @@ class PortfolioRunner:
 
             # 🔴 实盘历史一律来自天勤库（load_main），展期也必须纯天勤 —— 不能
             # 因为策略配了 1d/2d/1w 就误挂 Tushare 展期，两套源不能混（2026-11-25）。
-            return attach_for_period(df, sym, ex, period or bar_period(df),
-                                     curve_source="tq")
+            out = attach_for_period(df, sym, ex, period or bar_period(df),
+                                    curve_source="tq")
+            if key is not None:
+                try:
+                    cache = getattr(self, "_aux_cache", None)
+                    if cache is None:
+                        cache = self._aux_cache = {}
+                    cache[key] = out
+                    if len(cache) > self.AUX_CACHE_MAX:
+                        cache.clear()
+                        cache[key] = out
+                except Exception:                      # noqa: BLE001
+                    pass
+            return out
         except Exception:      # noqa: BLE001 - 衍生数据缺了不该让策略停摆
             return df
 
