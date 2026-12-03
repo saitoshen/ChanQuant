@@ -395,6 +395,72 @@ def bar_count(symbol: str, exchange: str, period: str) -> int:
     return int(r[0]) if r else 0
 
 
+def partial_key(symbol: str, exchange: str, period: str) -> str:
+    """「库尾那根是半根」的标记键（落在 `meta` 表）。"""
+    return f"partial::{symbol}::{exchange}::{period}"
+
+
+def mark_partial(con, symbol: str, exchange: str, period: str, dt=None) -> None:
+    """记下（`dt` 给了）或清掉（`dt=None`）「这个品种该周期库尾是半根」。
+
+    🔴 为什么要有这个标记：补数现在**把库尾那根正在走的 bar 也写进去**，否则
+    库尾永远停在上一根 —— 用户盘中补完看着像「没更新」。写入是
+    `INSERT OR REPLACE`，下一轮重下尾巴时自然覆盖成完整值（主连的增量起点是
+    `last - 3 天`，真实合约那边也给最近 3 天的合约留了必下窗口）。
+
+    但半根的 close/volume 是「到现在为止」的**快照**，谁拿它当收盘价算信号、
+    跑回测就会错，而且**收盘之后没法再用时间判**：`barclock.is_unfinished`
+    问的是「此刻还在走吗」，事后一律 False。2026-11-19 实测过四根 cu 的
+    close 差 10~70 元、量只有一半，回测和实盘永远差这一根。
+    所以写库时把它的 dt 记下来，读取端（`tqdata.load_main`）据此切尾根。
+
+    走调用方传进来的 `con`：DuckDB 同一时刻只允许一个写连接，另开一个会拿不到锁。
+    """
+    k = partial_key(symbol, exchange, period)
+    val = ""
+    if dt is not None and not (isinstance(dt, str) and not dt):
+        try:
+            val = str(pd.Timestamp(dt))
+        except (TypeError, ValueError):
+            val = ""
+    try:
+        con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", [k, val])
+    except Exception:      # noqa: BLE001
+        # 老库的 `meta` 万一没有主键，`INSERT OR REPLACE` 会 BinderException。
+        # 这一步在下载循环里，抛出去会把整批品种打断 —— 为了一根半根的标记
+        # 赔掉整轮补数不划算。退成「先删再插」，语义一样。
+        try:
+            con.execute("DELETE FROM meta WHERE k=?", [k])
+            con.execute("INSERT INTO meta VALUES (?, ?)", [k, val])
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def read_partial(symbol: str, exchange: str, period: str, con=None):
+    """库尾那根半根的 dt；没有标记（或标记是空串）返回 `None`。
+
+    `con` 可选：调用方已经在同一个连接里时传进来，省一次开库。
+    """
+    k = partial_key(symbol, exchange, period)
+    sql = "SELECT v FROM meta WHERE k=?"
+    try:
+        if con is not None:
+            r = con.execute(sql, [k]).fetchone()
+        elif exists():
+            with connect(read_only=True) as c:
+                r = c.execute(sql, [k]).fetchone()
+        else:
+            return None
+    except Exception:      # noqa: BLE001 - 老库没有 meta 表 / 列不存在都当「无标记」
+        return None
+    if not r or not r[0]:
+        return None
+    try:
+        return pd.Timestamp(r[0])
+    except (TypeError, ValueError):
+        return None
+
+
 # 交易日历（进程级缓存）。日历来自**日线表**：全库 1d 只有十几万行，扫一遍
 # 几十毫秒，比给 5m 的九百万行建索引便宜得多。日线一个交易日一根，任一品种
 # 都在，所以并起来就是整张交易所日历 —— 节假日自然不在里面。

@@ -197,6 +197,42 @@ def trading_days(ts: pd.Series | pd.DatetimeIndex) -> pd.Series:
     return out
 
 
+def _cut_partial(df: pd.DataFrame, symbol: str, exchange: str, period: str,
+                 drop: bool = True) -> pd.DataFrame:
+    """库尾那根「还没走完」的 bar 要不要留。
+
+    写入端（`tqfetch.write_main_many`）现在把正在走的那根也落库，好让库尾到 T 时刻；
+    `tqstore.mark_partial` 会记下它的 dt，这里就是那个标记的唯一消费点。
+
+    - `drop=True`（默认）：切掉，信号 / 回测 / 因子都拿不到半根；
+    - `drop=False`：留着，给画图看盘用（图上看得见当下这根才像「补到 T」）。
+    - 标记对不上序列尾根（比如标记过期 / `end` 提前截断）就**什么都不切** ——
+      只能精确相等才切。用 `>=` 的话，一个陈旧标记会把后面那根完整 bar 也删掉，
+      那是真正的数据损失，比多一根半根严重得多。
+
+    切完把原标记挂到 `attrs["partial_tail"]`，调用方想提示「库里那根是半根」
+    时有据可依。
+    """
+    if df is None or len(df) == 0:
+        return df
+    try:
+        at = tqstore.read_partial(symbol, exchange, period)
+    except Exception:      # noqa: BLE001 - 标记读不出来不该让整条读取链失败
+        return df
+    if at is None:
+        return df
+    df.attrs["partial_tail"] = at
+    if not drop:
+        return df
+    try:
+        if pd.Timestamp(df.index[-1]) == pd.Timestamp(at):
+            df = df.iloc[:-1]
+            df.attrs["partial_tail"] = at
+    except (TypeError, ValueError):
+        pass
+    return df
+
+
 def load_main(
     symbol: str,
     exchange: str,
@@ -204,6 +240,7 @@ def load_main(
     adjust: str = "qfq",
     start=None,
     end=None,
+    drop_partial: bool = True,
 ) -> pd.DataFrame:
     """读主连行情，返回 index=datetime 的 DataFrame。
 
@@ -222,6 +259,10 @@ def load_main(
     回退到 `volume × close`（手×价），少掉逐品种不同的合约乘数，横截面排序会被
     一个品种一个常数打乱 —— 这就是同一条「成交金额对数」因子在两套日线上 IC
     差很多的主因。复权只改 OHLC，不改 amount（和 Tushare 一样）。
+
+    `drop_partial`：库尾那根「还没走完」的 bar 默认**切掉**（信号 / 回测 / 因子
+    都不能拿半根算），画图看盘传 `False` 保留。判据是写库时落的标记，不是「此刻
+    还在不在走」—— 收盘之后后者判不出来。详见 `_cut_partial`。
     """
     if is_multiday(period):
         return _load_multiday(symbol, exchange, period, adjust, start, end)
@@ -252,6 +293,15 @@ def load_main(
                             * pd.to_numeric(df["close"], errors="coerce")
                             * float(mult) / 1e4)
 
+    # 库尾那根半根：写入端现在**照写**（补到 T 时刻，靠 `INSERT OR REPLACE`
+    # 下一轮覆盖成完整值），标记由 `tqstore.mark_partial` 落在 meta。
+    # 🔴 在这里默认切掉 —— 半根的 close/volume 是「到现在为止」的快照，谁把它
+    # 当收盘价算信号、跑回测就错（2026-11-19 实测四根 cu 差 10~70 元、量只有
+    # 一半，回测和实盘永远差这一根）。而**收盘之后用时间判不出来**：
+    # `barclock.is_unfinished` 问的是「此刻还在走吗」，事后一律 False。
+    # 画图/看盘要看到当下这根就传 `drop_partial=False`。
+    df = _cut_partial(df, symbol, exchange, src, drop_partial)
+
     mode = (adjust or "none").lower()
     f = pd.to_numeric(df["adj_factor"], errors="coerce").fillna(1.0).to_numpy(float)
     if mode == "qfq":
@@ -273,6 +323,8 @@ def load_main(
     # 因子层要靠它认品种（品种季节性日历、按品种的口径判断）。attrs 不走
     # 计算，只当元数据；merge_bars 里 copy 过，所以放在最后挂。
     out.attrs["symbol"] = symbol
+    if "partial_tail" in df.attrs:
+        out.attrs["partial_tail"] = df.attrs["partial_tail"]
     return out
 
 

@@ -13275,12 +13275,20 @@ def _run() -> tuple[bool, list[str]]:
                 if _j["key"] == "macro" and _j.get("range") is not None:
                     _bad.append(f"{_j['key']} 不该有区间")
             _aux = next((j for j in _jobs if j["key"] == "aux"), {})
-            # 顺序也是判据：天勤在前（15:15 之后当日 bar 就齐了、几乎不等），
-            # Tushare 在后（要等当日日线发布）。反过来天勤那半段会陪着等十几分钟。
-            if (_aux.get("chain") or []) != ["tq", "cn"]:
-                _bad.append(f"盘后链是 {_aux.get('chain')}（应为 天勤 → Tushare）")
-            if not _aux.get("wait_today"):
-                _bad.append("盘后日程没等 Tushare 发布当日日线（会一直停在 T-1）")
+            _day = next((j for j in _jobs if j["key"] == "daily"), {})
+            # 16:49 口径：15:30 那条**只补天勤**（链上只有 tq），Tushare 的日线 /
+            # 衍生挪到 17:00。少一个都不能静默：切换表只有 TqWorker 会刷；
+            # 衍生数据（期限结构 / IV）只在 17:00 那条的 aux 里。
+            if (_aux.get("chain") or []) != ["tq"]:
+                _bad.append(f"15:30 那条的链是 {_aux.get('chain')}（应只有 tq）")
+            if _aux.get("markets"):
+                _bad.append(f"15:30 那条不该再排 Tushare 市场：{_aux.get('markets')}")
+            if _aux.get("aux"):
+                _bad.append("15:30 那条不该再跑 Tushare 衍生（已挪到 17:00）")
+            if not _day.get("aux"):
+                _bad.append("17:00 那条没跑期货衍生（期限结构 / IV 会断）")
+            if not _day.get("wait_today"):
+                _bad.append("17:00 那条没等 Tushare 发布当日日线（会停在 T-1）")
             auto_jobs_ok = _keys == ["aux", "daily", "macro"] and not _bad
             auto_jobs_info = " / ".join(_keys) + ("；" + "、".join(_bad) if _bad else "")
         except Exception as _exc:      # noqa: BLE001
@@ -13360,6 +13368,76 @@ def _run() -> tuple[bool, list[str]]:
         except Exception as _exc:      # noqa: BLE001
             tq_periods_ok = False
             tq_periods_info = f"{type(_exc).__name__}: {_exc}"
+
+        # 库尾那根「还没走完」的 bar：写入端**照写**（补到 T 时刻）+ 打标记，
+        # 读取端切掉（用户 2026-12-03：「手动补和自动补都要到 T」）。
+        # 这条链任何一环错了都是**静默脏数据**：
+        #   · 标记清不掉 ⇒ 尾根走完之后每读一次白切一根**完整** bar；
+        #   · 判据写成 `>=` ⇒ 陈旧标记把后面那根完整 bar 也删掉；
+        #   · 只写不标   ⇒ 半根的 close 被当收盘价去算信号（11-19 那四根 cu）。
+        partial_tail_info = ""
+        partial_tail_ok = True
+        try:
+            import duckdb as _ddb
+            import pandas as _pd
+
+            from ttrade import tqdata as _TD3
+            from ttrade import tqfetch as _TQ3
+            from ttrade import tqstore as _TS3
+
+            _bad = []
+            _c = _ddb.connect(":memory:")
+            _c.execute("CREATE TABLE meta (k VARCHAR PRIMARY KEY, v VARCHAR)")
+            _TS3.mark_partial(_c, "RB", "SHFE", "5m", "2026-12-03 14:05:00")
+            if str(_TS3.read_partial("RB", "SHFE", "5m", con=_c)) != "2026-12-03 14:05:00":
+                _bad.append("标记写进去读不回来")
+            for _empty in (None, ""):
+                _TS3.mark_partial(_c, "RB", "SHFE", "5m", _empty)
+                if _TS3.read_partial("RB", "SHFE", "5m", con=_c) is not None:
+                    _bad.append(f"清标记没生效（{_empty!r}）")
+
+            # `_cut_partial`：只有**精确等于**序列尾根才切
+            _idx = _pd.to_datetime(["2026-12-03 13:55", "2026-12-03 14:00",
+                                    "2026-12-03 14:05"])
+            _df = _pd.DataFrame({"close": [1.0, 1.0, 2.0], "volume": [10, 10, 5]},
+                                index=_idx)
+            _orig_rp = _TS3.read_partial
+            try:
+                _TS3.read_partial = lambda *a, **k: _pd.Timestamp("2026-12-03 14:05")
+                _d1 = _TD3._cut_partial(_df.copy(), "RB", "SHFE", "5m", True)
+                _d2 = _TD3._cut_partial(_df.copy(), "RB", "SHFE", "5m", False)
+                _TS3.read_partial = lambda *a, **k: _pd.Timestamp("2026-12-03 14:00")
+                _d3 = _TD3._cut_partial(_df.copy(), "RB", "SHFE", "5m", True)
+            finally:
+                _TS3.read_partial = _orig_rp
+            if len(_d1) != 2:
+                _bad.append(f"标记命中尾根时没切（剩 {len(_d1)} 根）")
+            if len(_d2) != 3:
+                _bad.append("`drop_partial=False` 把尾根也切了（画图看不到当下这根）")
+            if len(_d3) != 3:
+                _bad.append("陈旧标记误切了完整 bar（只能精确相等才切）")
+            if "partial_tail" not in _d1.attrs:
+                _bad.append("切完没留 `partial_tail`，调用方无从提示")
+
+            _fetch = _inspect.getsource(_TQ3.write_main_many)
+            if "S.mark_partial(con, sym, ex, period, partial_at)" not in _fetch:
+                _bad.append("主连写入没记半根标记")
+            if "while cut > 0 and barclock.is_unfinished" in _fetch:
+                _bad.append("主连还在丢弃尾根（库尾到不了 T 时刻）")
+            _ctr = _inspect.getsource(_TQ3.write_contracts)
+            if "not fresh and last.date() >= end - timedelta(days=5)" not in _ctr:
+                _bad.append("真实合约没有「最近 3 天必下」窗口，半根要等 5 天")
+            _main = _inspect.getsource(_TD3.load_main)
+            if "_cut_partial(df, symbol, exchange, src, drop_partial)" not in _main:
+                _bad.append("`load_main` 没切半根（会流进信号和回测）")
+            if not _inspect.signature(_TD3.load_main).parameters[
+                    "drop_partial"].default:
+                _bad.append("`load_main` 的 `drop_partial` 默认不是 True")
+            partial_tail_ok = not _bad
+            partial_tail_info = "、".join(_bad) or "写入→标记→切尾根 一致"
+        except Exception as _exc:      # noqa: BLE001
+            partial_tail_ok = False
+            partial_tail_info = f"{type(_exc).__name__}: {_exc}"
 
         def _form_order_ok(d) -> bool:
             """「开始补充」必须紧跟在下载项之后，成本和定时不许混进来；
@@ -14426,6 +14504,12 @@ def _run() -> tuple[bool, list[str]]:
                 f"天勤补数的周期口径不对（{tq_periods_info}）：主连和真实合约都要 "
                 "1d + 1h + 5m（日线打头，它兼作交易日历来源），期权只补日线 —— "
                 "少一条都是静默的：库停在某一天、洞检测失灵、展期族整列无数据"
+            )
+        if not partial_tail_ok:
+            raise RuntimeError(
+                f"库尾半根的处理链断了（{partial_tail_info}）：写入端要照写并打标记"
+                "（否则库尾到不了 T 时刻），读取端要精确命中才切（否则完整 bar 被"
+                "白切，或者半根的 close 被当收盘价算信号）"
             )
         if not trade_ok:
             raise RuntimeError(

@@ -39,16 +39,18 @@ def main() -> int:
     if keys != ["aux", "daily", "macro"]:
         bad.append(f"日程键是 {keys}")
     aux = next(j for j in jobs if j["key"] == "aux")
-    if (aux.get("chain") or []) != ["tq", "cn"]:
-        bad.append(f"盘后 chain 是 {aux.get('chain')}")
+    day = next(j for j in jobs if j["key"] == "daily")
+    # 16:49 口径：15:30 只补天勤；Tushare 日线 + 衍生归 17:00
+    if (aux.get("chain") or []) != ["tq"]:
+        bad.append(f"15:30 链是 {aux.get('chain')}（应只有 tq）")
     if aux.get("markets"):
-        bad.append(f"盘后不该再排市场队列：{aux.get('markets')}")
-    if not aux.get("wait_today"):
-        bad.append("盘后没开 wait_today")
-    if not aux.get("aux"):
-        bad.append("盘后没带 aux（不会跑衍生）")
-    if not next(j for j in jobs if j["key"] == "daily").get("wait_today"):
-        bad.append("日线那条没开 wait_today")
+        bad.append(f"15:30 不该排 Tushare 市场：{aux.get('markets')}")
+    if aux.get("aux"):
+        bad.append("15:30 不该跑 Tushare 衍生")
+    if not day.get("aux"):
+        bad.append("17:00 没跑期货衍生")
+    if not day.get("wait_today"):
+        bad.append("17:00 没开 wait_today")
 
     # ---- 2. 链推进（天勤 → Tushare）----
     class FakePage:

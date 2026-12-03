@@ -618,6 +618,30 @@ def update_futures(
     _save_manifest(data_dir, manifest)
     res.last_date = max(ends) if ends else ""
     res.elapsed = time.time() - t0
+    # 库尾没到今天**必须说出来**。手动这条不等待（用户点了就想看结果），但静默
+    # 跳过会让人以为「补过了、就是没有」—— 2026-12-03 就是这么误判的：15:30 跑
+    # 完 96 个 CSV 全停在 12-02，16:20 一查 Tushare 早就有 12-03 了。日线比收盘
+    # 晚 40 分钟到一小时才发布，用户无从分辨这是「发布滞后」还是「程序没干」。
+    today = date.today().isoformat()
+    if not res.cancelled and str(res.last_date or "")[:10] < today:
+        try:
+            from .daylimit import trading_day
+
+            _trade = trading_day() == today
+        except Exception:      # noqa: BLE001 - 日历坏了不该让整轮更新报错
+            _trade = False
+        if _trade:
+            if datetime.now().time() < datetime.strptime("15:15", "%H:%M").time():
+                res.notes.append(
+                    f"库尾停在 {res.last_date or '—'}：今天还没收盘（商品 15:00 / "
+                    f"国债 15:15），当日的日线要收盘后才有。"
+                )
+            else:
+                res.notes.append(
+                    f"库尾停在 {res.last_date or '—'}：Tushare 当日日线要收盘后 "
+                    f"40~70 分钟才发布（2026-12-03 实测 15:40~16:10）。这条手动"
+                    f"更新不等待；盘后定时那条会在预算内退避重试，直到补到今天。"
+                )
     _report(progress, total, total, "完成")
     return res
 
@@ -689,6 +713,11 @@ def update_futures_wait_today(
     res = update_futures(data_dir, range_key, progress=progress, cancel=cancel)
     if wait_sec <= 0 or res.cancelled:
         return res
+
+    # `update_futures` 那条「库尾停在 X」是**第一遍**跑完时的实况。这条链接下来
+    # 会退避重试，补到今天之后它就是假消息（日志里同时出现「库尾停在 12-02」和
+    # 「已到 12-03」）。所以一进来就摘掉，收尾由本函数自己说。
+    res.notes = [n for n in res.notes if not n.startswith("库尾停在")]
 
     today = date.today().isoformat()
     root = data_dir or resolve_data_dir("cn")

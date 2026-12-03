@@ -881,9 +881,17 @@ def write_contracts(api, sym: str, ex: str, period: str, years: int,
             old += 1                      # 到期月份早于回溯区间，整段都不需要
             continue
         last = have.get(ts_code)
+        # 🔴 库尾落在最近 3 个日历日内的合约**一定要重下**，不认下面那个 5 天窗口。
+        # 那一根很可能就是正在走 / 刚走完的半根（这条路径不切尾根，天勤给什么写
+        # 什么），丢给 5 天窗口的话半根要等 5 天后才被覆盖，中间这几天展期因子
+        # 和合约明细全建在半根上。主连靠 `last - 3 天` 每轮重下尾巴自愈，这里
+        # 补上同一口径 —— 增量只有「最近还在成交」的那几个合约，量很小。
+        fresh = last is not None and last.date() >= end - timedelta(days=3)
         if not force:
-            if last is not None and (_expired(ts_code, end)
-                                     or last.date() >= end - timedelta(days=5)):
+            if last is not None and _expired(ts_code, end):
+                skipped += 1
+                continue
+            if last is not None and not fresh and last.date() >= end - timedelta(days=5):
                 skipped += 1
                 continue
             if last is None and ts_code in empty and _expired(ts_code, end):
@@ -1047,26 +1055,30 @@ def write_main_many(api, pairs: list[tuple[str, str]], period: str, years: int,
                     if report and on_row is not None:
                         on_row(key, out[key], first_seen.get(key))
                     continue
-                # 🔴 尾部**没走完**的 bar 一律不写。盘中跑下载时，天勤历史序列的
-                # 最后一行就是正在走的那根（2026-11-02 53 个品种的日线全被写成
-                # 了半根 —— 那天这根 bar 的收盘价 PTA 差 316 点、成交量只有一半，
-                # 而它永久留在库里：增量只追加更晚的，谁也修不好）。
-                # 判据和实盘补库、算信号共用 `barclock`，不在这儿另写一套。
+                # 尾根**正在走**的那根也写进去（用户 2026-12-03 要求：「手动补和
+                # 定时补都要补到 T 时刻」）。库尾停在上一根的样子就是「补过了，
+                # 今天还是没有」—— 盘中补完尤其明显。
+                #
+                # 为什么这次不会重演 11-02 那次事故（53 个品种的日线被写成半根，
+                # 收盘价差 316 点、量只有一半，而且永久留在库里）：现在的增量
+                # 起点是 `last - 3 天`，**尾巴每轮都在重下范围内**，写入又是
+                # `INSERT OR REPLACE` ⇒ 下一轮就被完整值覆盖。当年是「增量只追加
+                # 更晚的」，才谁都修不好。
+                #
+                # 🔴 但必须留标记：半根的 close/volume 是快照，收盘之后没法再用
+                # 时间判它是否完整（`is_unfinished` 事后一律 False）。标记由读取端
+                # `load_main` 消费，把尾根切掉再算信号/回测。判据仍走 `barclock`。
                 from ttrade import barclock
 
-                cut = len(df)
-                while cut > 0 and barclock.is_unfinished(
-                        pd.Timestamp(df["dt"].iloc[cut - 1]), sym, ex, period):
-                    cut -= 1
-                if cut < len(df):
-                    df = df.iloc[:cut].reset_index(drop=True)
-                if df.empty:
-                    out.setdefault(key, 0)
-                    if report and on_row is not None:
-                        on_row(key, out[key], first_seen.get(key))
-                    continue
+                partial_at = None
+                tail_dt = pd.Timestamp(df["dt"].iloc[-1])
+                if barclock.is_unfinished(tail_dt, sym, ex, period):
+                    partial_at = tail_dt
                 df["adj_factor"] = factor_at(factors[(sym, ex)], trading_days(df["dt"]))
                 n = S.upsert_bars(con, sym, ex, period, df)
+                # 每轮都写（`None` 就是清空）：这轮尾巴已经走完，上一轮的标记
+                # 必须跟着撤掉，否则读取端会白白切掉一根完整的 bar。
+                S.mark_partial(con, sym, ex, period, partial_at)
                 # 上面那行只覆盖本次新下的 bar；切换表一变，历史段的因子也跟着变
                 # （新 ratio 要乘到全部历史上）。这里整段重刷一遍，自愈。
                 # 先对齐换月点：天勤的映射和序列偶尔差一个交易日，因子要跟序列走。
