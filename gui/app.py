@@ -7676,6 +7676,7 @@ class MainWindow(QMainWindow):
                 self._log_live(
                     f"[LIVE] 单帧 {cost * 1000:.0f}ms"
                     f"（丢弃 {getattr(self, '_live_dropped', 0)} 帧）"
+                    f" stage={getattr(self, '_live_stage', '?')}"
                     f" src={src} {self._live_period or self._period()}")
 
     def _log_live(self, text: str) -> None:
@@ -7723,9 +7724,22 @@ class MainWindow(QMainWindow):
         # 不同的 index[-1]；老代码因此一根 bar 重算三遍，1h 十二遍。
         key = live_bar_key(ts_new, self._live_period or self._period())
         now = time.monotonic()
+        # 🔴 同一根 bar 内的「刷价格」= **一次 matplotlib 整图重建**
+        # （`_render_kline_impl()` 里先 `canvas.fresh()` 再建所有图元，实测
+        # 500~900ms/帧）。原来限到 0.4 秒一次，等于主线程一半以上时间在重画
+        # 一张只差最后几毛钱的图 —— 用户看到的就是「实时中，卡壳」。
+        # 5 分钟周期的图，3 秒刷一次肉眼几乎看不出差别，CPU 却少 7 倍。
+        # 真要做到「每 tick 都动」，得改成 blitting（存背景 + 只重画那一根），
+        # 那是另一件事，别在这里硬调小。
+        interval = float(getattr(self, "_live_patch_sec", 3.0))
+        # 价格没变（同一个 tick 被重复推下来）就什么都不做 —— 重建一次 500ms
+        # 换一个一模一样的画面，纯浪费
+        px_now = round(float(live_df["close"].iloc[-1]), 6)
+        px_same = (getattr(self, "_live_px", None) == px_now)
         if (self._live_bar_key is not None and key == self._live_bar_key
-                and now - self._live_patch_ts < 0.4):
+                and (now - self._live_patch_ts < interval or px_same)):
             return
+        self._live_px = px_now
         self._live_patch_ts = now
         # 本地一根都没有（这个周期还没补过历史，或者补历史失败了）时也要画：
         # 实时段自己就是全部行情，3000 根 1h 足够算指标。早先这里在
@@ -7746,6 +7760,7 @@ class MainWindow(QMainWindow):
         self._live_last = ts_new
         self._live_bar_key = key
         if not (first or new_bar):
+            self._live_stage = "patch"
             self._patch_live_bar(merged)
             return
         # 多品种 / 截面没有「这一根主连 K 线」的单一视图：研究页的实时只订了当前
@@ -7753,6 +7768,7 @@ class MainWindow(QMainWindow):
         # 重建整页 K 线）纯属把界面拖死。这类策略要看实时请去组合页。
         if self.family == FAMILY_CROSS or self._multi_symbols():
             return
+        self._live_stage = "signal+render"
         self._live_refresh(merged)
 
     # 实时只算最后一根的信号：走实盘引擎 `_refresh_signal` 那套思路 ——
