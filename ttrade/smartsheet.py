@@ -172,6 +172,15 @@ def _ms(ts) -> str:
     s = str(ts or "").strip()
     if s.isdigit() and len(s) >= 12:
         return s
+    # 盈亏表的「日期」列传的是**交易日字符串**（`2026-12-03`）：必须折算成
+    # 当天 0 点，不能落到「现在几点」（那样同一天不同时刻写进去是不同时间戳，
+    # 表里看着像两条、排序也乱）。2026-12-03 实测就是这样。
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            d = datetime.strptime(s, fmt)
+            return str(int(d.timestamp() * 1000))
+        except ValueError:
+            continue
     today = datetime.now().date()
     for fmt in ("%H:%M:%S", "%H:%M"):
         try:
@@ -456,6 +465,7 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False) -> dict:
                     if ids and ids[0]:
                         rows[day] = ids[0]
             out["pnl"] = 1
+            logger.info("智能表格：当日盈亏 %s = %+.2f 已写入", day, val)
             for k in sorted(rows)[:-30]:
                 rows.pop(k, None)
 

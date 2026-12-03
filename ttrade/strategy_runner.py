@@ -5910,7 +5910,15 @@ class PortfolioRunner:
             return
         # 执行层按**账户真实持仓**拆单：不传 closeable ⇒ `_legs()` 走账户口径，
         # 反向持仓先平（含平今平昨）、不足部分才开。策略层不看账户、不等回包。
-        n = self._send(st, st.underlying, delta)
+        # 🔴 把**策略自己的账本**（`based_target`）当可平手数传下去：平仓/开仓的
+        # 拆分必须由「我要从多少减到多少」决定，不能等账户快照 —— 账户 `_pos`
+        # 往往比信号晚好几秒甚至没读到，那会把平仓判成开仓（2026-12-03 玉米）。
+        # 用户定调：信号及时发 > 账户绝对准确，差异交一键对齐。
+        bt = int(st.based_target or 0)
+        # `closeable` 要的是**能平多少手**（正数），不是带符号的持仓：
+        # 只有「delta 与账本反号」时才是平仓，手数取账本的绝对值。
+        closeable = abs(bt) if (bt and delta and (bt > 0) != (delta > 0)) else 0
+        n = self._send(st, st.underlying, delta, closeable=closeable)
         if n:
             # 🔴 F 方案：**发单即落定基线**。发单那一刻把 based_target 摆成这一轮
             # 的 target，不等成交、不看 orderref 回报；成交没成、被拒、追单全是
@@ -6088,19 +6096,30 @@ class PortfolioRunner:
         have = self._side_pos(symbol, side)
         cap = None if closeable is None else max(0, int(closeable))
         if cap is not None:
-            have = min(have, cap)
-        if split and have > 0:
+            # 🔴 **策略口径**（传了 `closeable` = `based_target`）：可平的就是
+            # 自己账本上那部分，**不再拿账户快照夹**。
+            # 2026-12-03 玉米：理论 −96 → 0，`delta=+96` 本该「买平空 96」；但那一刻
+            # 账户 `_pos` 里还没有这个合约（`不在 _pos 里`），`min(0, 96)=0` ⇒ 全部
+            # 判成开仓，一口气买了 96 手多头。用户定调：「信号及时发出去优先级最高，
+            # 不要等持仓快照」—— 所以这里信策略账本，账户差异交一键对齐。
+            have = cap
+            if split and have > 0:
+                got = self._split_pos(symbol, side)
+                if got is None:
+                    # 今昨明细也没跟上：**先按「全是昨仓」发 CLOSE**，绝不能因为
+                    # 等不到明细就不发单（那等于给信号加了一道隐形的闸门）。
+                    # 柜台若以「平今不足」打回，`_chase` 会把 CLOSE 翻成
+                    # CLOSETODAY 重发（`PendingOrder.flipped` 就是干这个的）。
+                    his, today = have, 0
+                else:
+                    his, today = got
+                    if his + today < have:       # 明细落后于账本：缺的按今仓补
+                        today = have - his
+        elif split and have > 0:
             got = self._split_pos(symbol, side)
             if got is None:
-                return None              # 明细还没跟上，等下一轮，别瞎猜
+                return None              # 账户口径（一键对齐）拿不到明细就等下一轮
             his, today = got
-            # 🔴 这里必须**再夹一次** `cap`。`his + today` 是**账户口径**（所有策略
-            # + 手工单），拿它覆盖 `have` 会把「自己只有 2 手」抬成「账户有 9 手」，
-            # 于是平 5 手 —— 顺手把别的策略的仓平掉了。上期所/能源中心才走这条，
-            # 其余交易所没有 `_split_pos`，所以这个洞只在 rb/au/ag/cu/ni/sc… 上出现。
-            have = max(have, his + today)
-            if cap is not None:
-                have = min(have, cap)
 
         out: list[tuple[str, int]] = []
         if have > 0:
