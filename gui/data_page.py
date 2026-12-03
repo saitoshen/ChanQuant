@@ -849,6 +849,8 @@ class DataPage(QWidget):
         self._auto_aux = False
         # 盘后那条要「等 Tushare 发布当日日线」再收尾（见 `updater.WAIT_TODAY_SEC`）
         self._auto_wait = False
+        # 这次启动有没有把 `daily` 从「关着」打开（一次性迁移），用于在日志里说明
+        self._migrated_daily = False
         self._build()
         self._apply_auto_cfg()
         # 30 秒查一次就够了：定时精度到分钟，没必要每秒唤醒
@@ -1144,6 +1146,14 @@ class DataPage(QWidget):
         except Exception as exc:                       # noqa: BLE001
             self.lbl_sheet.setText(f"推送失败：{type(exc).__name__}: {exc}")
             self._log(f"智能表格推送失败：{type(exc).__name__}: {exc}")
+
+    def _sync_auto_labels(self, *_args) -> None:
+        """两条日程的勾选文字跟着各自的时刻框刷新（见上面接线的注释）。"""
+        t1 = self.time_auto.time().toString("HH:mm")
+        t2 = self.time_daily.time().toString("HH:mm")
+        self.chk_auto.setText(f"每天 {t1} 只补天勤：切换表 → 主连 → 合约 → 期权")
+        self.chk_daily.setText(
+            f"每天 {t2} 补日线（期货 + 美股）+ 期货衍生（期限结构 / IV）")
 
     def _sync_sheet_label(self) -> None:
         cfg = self._sheet_cfg
@@ -1857,8 +1867,9 @@ class DataPage(QWidget):
         self.time_auto.setToolTip(
             "默认 15:30。日盘 15:00 收盘（国债 15:15，股指 15:00），15:30 时\n"
             "商品当根 bar 已经齐了；国债那几根会等到 15:15 之后才完。\n"
-            "定得比收盘早（如 14:50）也不会写半根 —— 未走完的 bar 一律不落库，\n"
-            "但当天那一根就要等下一轮才有，所以别设在收盘前。"
+            "定得比收盘早（如 14:50）也能跑：库里那根没走完的 bar 会照写并打标记，\n"
+            "读取端（信号 / 回测 / 因子）会把它切掉，下一轮补数刷成完整值。\n"
+            "所以不会再出现「设早了就等于少一根」这种事。"
         )
         row_auto.addWidget(self.time_auto)
         self.cb_auto_range = QComboBox()
@@ -1896,6 +1907,11 @@ class DataPage(QWidget):
             self.cb_daily_range.addItem(label, key)
         row_daily.addWidget(self.cb_daily_range, 1)
         lay.addLayout(row_daily)
+        # 勾选文字里的时刻**跟着时刻框走**：写死 17:00 的话，用户改成 17:30 之后
+        # 标签还写着 17:00，两处不一致，分不清哪个在生效（他盘上存的就是 17:30）。
+        for _e in (self.time_auto, self.time_daily):
+            _e.timeChanged.connect(self._sync_auto_labels)
+        self._sync_auto_labels()
 
         # 基本面（EDB）**不在这里**：它已经和宏观合成一条日程（用户 11-17 17:01
         # 要求），控件在顶部那张宏观卡的「每天自动更新宏观 + 基本面」那一行。
@@ -2493,6 +2509,10 @@ class DataPage(QWidget):
     # ---- 每日定时补充 ----
 
     AUTO_FILE = "auto_update.json"
+    #: 「15:30 只天勤 / Tushare 挪 17:00」这次拆分的一次性迁移标记（存在同一个
+    #: json 里）。没有它就无法区分「老配置（15:30 顺带跑 Tushare）」和「用户
+    #: 亲手把 daily 关掉了」。
+    MIGRATE_SPLIT = "split_2026_12_03"
 
     def _auto_path(self) -> str:
         from ttrade.paths import user_dir
@@ -2516,6 +2536,20 @@ class DataPage(QWidget):
             pass
         if "aux" not in cfg and ("enabled" in cfg or "time" in cfg):
             cfg = {"aux": cfg}
+        # 🔴 一次性迁移（2026-12-03）：15:30 那条以前**同时**跑天勤和 Tushare
+        # （A 股 + 美股日线）。现在 Tushare 全挪到 17:00 那条，如果 `daily` 是关着
+        # 的，等于把用户唯一一条 Tushare 自动补数删掉了 —— 而他机器上正是关着的
+        # （`daily.enabled=false`，96 个 CSV 停在 T-1 就有这个原因）。
+        # 所以迁移时把它打开，并清掉 token 让今天这轮就生效。
+        # 用配置里自己的键记「迁移过了」，不写死版本号。
+        if not cfg.get(self.MIGRATE_SPLIT):
+            _d = dict(cfg.get("daily") or {})
+            if not _d.get("enabled"):
+                _d["enabled"] = True
+                _d["last"] = ""
+                cfg["daily"] = _d
+                self._migrated_daily = True
+            cfg[self.MIGRATE_SPLIT] = True
         # 合并前的两条日程（`macro` 08:00 / `edb` 15:45）→ 现在是一条。任一开着
         # 就继续开着，别让用户升级完发现「本来每天补基本面，现在悄悄不补了」。
         legacy_edb = cfg.get("edb") or {}
@@ -2575,6 +2609,12 @@ class DataPage(QWidget):
         # 老结构，界面显示的和文件里存的对不上 —— 自检那条「界面 = 存盘」直接红，
         # 而且下次启动又会按老值覆盖回来。
         self._save_auto_cfg()
+        if self._migrated_daily:
+            self._log(
+                "定时补充已按新口径拆开：15:30 那条只补天勤，Tushare 日线 + 衍生"
+                "挪到 17:00 那条。**17:00 这条原本是关着的，已替你打开**"
+                "（老版本 15:30 那条顺带跑 Tushare，关掉就等于没人补当日日线了）。"
+                "不想要就在上面把它取消勾选。")
 
     def _save_auto_cfg(self, *_args) -> None:
         cfg = {}
@@ -2593,6 +2633,10 @@ class DataPage(QWidget):
             if job["key"] == "macro":
                 one["v"] = 2        # 已经是合并后的双时刻结构，迁移别再套默认
             cfg[job["key"]] = one
+        # 迁移标记必须留着：`_apply_auto_cfg` 靠它判「这段迁移跑过了」。丢了的话，
+        # 用户把 `daily` 关掉之后，下次启动又被「怕删掉他唯一的 Tushare 补数」
+        # 这个理由打开 —— 那就成了抢方向盘。
+        cfg[self.MIGRATE_SPLIT] = True
         try:
             path = self._auto_path()
             os.makedirs(os.path.dirname(path), exist_ok=True)
