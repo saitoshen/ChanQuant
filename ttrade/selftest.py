@@ -2540,6 +2540,32 @@ def _run() -> tuple[bool, list[str]]:
 
     check("截面逐笔金额口径", _cross_trade_money)
 
+    def _mult_snap() -> str:
+        """乘数反推要吸附到「真实存在的整乘数」。
+
+        2026-12-03 CI 现场：v4.0.13 三个平台**全部**挂在
+        `[FAIL] 截面交易记录的手数 RuntimeError: AU_SHFE 的合约乘数拿到 999.0，
+        应该是 1000.0`。本机一直绿 —— 因为本机的品种信息覆盖表里存着 AU=1000，
+        `info()` 拿覆盖值盖掉了反推值；CI 是干净环境，直接踩到反推。
+
+        根因：`amount` 在 CSV 里只保留 2 位小数（万元），黄金一手 55 万元，
+        0.01 万的量化误差就是 ±0.09%，500 根中位数实测 **999.4905** ⇒ `round()`
+        得 999。乘数只可能是 1/5/10/15/.../1000/10000 这些整数，所以取整后再
+        就近吸附一次（0.6% 内）。
+        """
+        from ttrade import specs
+
+        specs._mult_cache.clear()          # 缓存里有旧值就测不出这次改动
+        for sym, ex, want in (("AU", "SHFE", 1000.0), ("AG", "SHFE", 15.0),
+                              ("BU", "SHFE", 10.0), ("RB", "SHFE", 10.0),
+                              ("AL", "SHFE", 5.0)):
+            got = float(specs.multiplier(sym, ex))
+            if abs(got - want) > 1e-9:
+                raise RuntimeError(f"{sym}_{ex} 反推乘数 {got}，期望 {want}")
+        return "AU 中位数 999.4905 → 吸附 1000；AG/BU/RB/AL 不受影响"
+
+    check("乘数反推：就近吸附到整乘数（AU 999 → 1000）", _mult_snap)
+
     def _cross_lots() -> str:
         """截面交易记录必须有手数（2026-11-23 用户：「截面对冲策略的交易记录没有手数」）。
 
