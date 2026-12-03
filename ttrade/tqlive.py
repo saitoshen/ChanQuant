@@ -898,6 +898,30 @@ def _qnum(q, name: str, default: float = 0.0) -> float:
     return default if (x != x) else x                # NaN → default
 
 
+#: 最近一次实时帧（品种_交易所, 周期) → 合并好的行情（含实时段）。
+#: 「查看回测」用它把回测补到和实盘同一刻 —— **零额外请求**，数据是 worker 已经
+#: 推下来的那一份；用户 2026-12-03：「为什么要连接天勤呢？共用天勤已有的行情源
+#: 会话不就可以了吗」。
+_LIVE_TAIL: dict[tuple[str, str], "pd.DataFrame"] = {}
+_LIVE_TAIL_MAX = 8
+
+
+def set_live_tail(key: str, period: str, df) -> None:
+    """实时帧到达时登记一份（由 `_apply_live_bars` 调）。只留最近 8 份。"""
+    if df is None or not len(df):
+        return
+    k = (str(key or ""), str(period or ""))
+    _LIVE_TAIL.pop(k, None)
+    _LIVE_TAIL[k] = df
+    while len(_LIVE_TAIL) > _LIVE_TAIL_MAX:
+        _LIVE_TAIL.pop(next(iter(_LIVE_TAIL)))
+
+
+def live_tail(key: str, period: str):
+    """取该品种/周期的实时帧（没有就 None）。调用方自己判「比本地库尾新」。"""
+    return _LIVE_TAIL.get((str(key or ""), str(period or "")))
+
+
 @dataclass
 class LiveState:
     """一次快照，界面拿去直接刷控件。全是普通 dict/list，不持有天勤对象。

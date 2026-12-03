@@ -2597,6 +2597,52 @@ def _run() -> tuple[bool, list[str]]:
 
     check("天勤市价单：按交易所给等价写法", _market_order_kwargs)
 
+    def _live_tail_for_backtest() -> str:
+        """「查看回测」要和实盘同一刻 —— 复用已推下来的实时帧，零请求。
+
+        用户 2026-12-03：回测只到本地库尾（玉米 12-02 22:00），实盘却到 12-03
+        11:00，于是「记录写 22:00 平仓 + 仍持仓」「图上没出场三角」全对不上。
+        合理做法是共用实盘那条会话已经推下来的行情，不新建天勤连接。
+        """
+        import numpy as np
+        import pandas as pd
+
+        import gui.app as GA
+        from ttrade import tqlive as T
+
+        idx = pd.date_range("2026-12-02 09:00", periods=3, freq="h")
+        local = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0,
+                              "close": 1.0, "volume": 1.0}, index=idx)
+        T._LIVE_TAIL.clear()
+        if len(GA.DataStore._with_live_tail(local, "C_DCE", "1h")) != 3:
+            raise RuntimeError("没有实时帧时不该改本地帧")
+
+        tail = pd.DataFrame({"open": 2.0, "high": 2.0, "low": 2.0,
+                             "close": 2.0, "volume": 2.0},
+                            index=pd.date_range("2026-12-02 09:00", periods=6, freq="h"))
+        T.set_live_tail("C_DCE", "1h", tail)
+        out = GA.DataStore._with_live_tail(local, "C_DCE", "1h")
+        if len(out) != 6 or out.index[-1] != tail.index[-1]:
+            raise RuntimeError(f"实时帧没拼上：{len(out)} 根 / 末根 {out.index[-1]}")
+        if float(out["close"].iloc[-1]) != 2.0:
+            raise RuntimeError("拼上来的不是实时帧的数据")
+        if len(local) != 3:
+            raise RuntimeError("把调用方传进来的帧改掉了（必须返回副本）")
+
+        # 实时帧不比本地新 ⇒ 不拼（否则会把本地已有的 bar 回退）
+        T.set_live_tail("C_DCE", "1h", local.iloc[:2])
+        if len(GA.DataStore._with_live_tail(local, "C_DCE", "1h")) != 3:
+            raise RuntimeError("旧尾巴被拼上去了")
+
+        import inspect
+        src = inspect.getsource(GA.MainWindow._apply_live_bars_impl)
+        if "set_live_tail" not in src:
+            raise RuntimeError("实时帧到达时没登记给回测用")
+        T._LIVE_TAIL.clear()
+        return "无帧原样 / 新帧拼上且不改原对象 / 旧帧不拼 / 实时帧到达即登记"
+
+    check("查看回测复用实时帧（零请求）", _live_tail_for_backtest)
+
     def _smartsheet_rows() -> str:
         """企业微信智能表格：LiveState → 三张表的行（2026-12-03）。
 

@@ -901,7 +901,7 @@ class DataStore:
     def get(self, key: str, period: str = PERIOD_1D) -> pd.DataFrame | None:
         ck = (key, period)
         if ck in self._cache:
-            return self._cache[ck]
+            return self._with_live_tail(self._cache[ck], key, period)
         try:
             if tqdata.is_multiday(period):
                 # 2 日 / 周线不落盘，由日线合成。**底料按周期分**（2026-11-25）：
@@ -949,7 +949,31 @@ class DataStore:
         while len(self._cache) >= self.CACHE_MAX:
             self._cache.pop(next(iter(self._cache)))
         self._cache[ck] = df
-        return df
+        return self._with_live_tail(df, key, period)
+
+    @staticmethod
+    def _with_live_tail(df, key: str, period: str):
+        """把内存里那份**实时帧**拼到回测/结果页的取数上 —— 零额外请求。
+
+        用户 2026-12-03：「查看回测的时候是采用实盘的同样机制（本地库 + 补数 +
+        实时），共用天勤已有的行情源会话不就可以了吗」。
+
+        数据来自 `tqlive.set_live_tail()`（worker 每帧登记的那份），所以这里
+        **不连天勤、不发请求**：有就拼，没有/不更新就原样返回。
+
+        🔴 拼的动作只在**返回时**做，缓存里始终存纯本地帧 —— 否则缓存会钉住
+        某一刻的实时尾巴，下一个 tick 到了也刷不新（又变成"回测冻结在旧数据"）。
+        """
+        try:
+            tail = tqlive.live_tail(key, period)
+            if tail is None or not len(tail) or df is None or not len(df):
+                return df
+            if tail.index[-1] <= df.index[-1]:
+                return df                       # 实时帧不比本地库新，不用拼
+            out = tqlive.merge_live(df, tail)
+            return out if out is not None and len(out) else df
+        except Exception:                        # noqa: BLE001
+            return df
 
     def invalidate(self, key: str, period: str | None = None) -> None:
         """作废缓存。补齐历史后必须调，否则实时段会接在旧尾巴上。"""
@@ -7747,6 +7771,9 @@ class MainWindow(QMainWindow):
         merged = tqlive.merge_live(self._live_base, live_df)
         if merged.empty:
             return
+        # 登记一份给「查看回测」用（零请求复用这条会话已经推下来的行情）
+        tqlive.set_live_tail(self._live_key,
+                             self._live_period or self._period(), merged)
         # 日内因子：把 worker 刚算出来的 roll_intra / IV 摘要写到最后那根活 bar。
         # 历史那段仍是 attach_for_period 挂的上一交易日快照，绝不回写（前视）。
         if self._live_aux_snap:
