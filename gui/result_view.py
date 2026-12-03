@@ -1967,8 +1967,17 @@ class ResultView(QObject):
         span = (f"{view.index[0]:%Y-%m-%d} ~ {view.index[-1]:%Y-%m-%d}"
                 if tqdata.is_daily(period) else
                 f"{view.index[0]:%Y-%m-%d %H:%M} ~ {view.index[-1]:%Y-%m-%d %H:%M}")
+        # 🔴 这份结果**用到哪根 bar 为止**。回测取数有三条来源（本地库 / 借会话
+        # 补数 / 内存实时帧，见 `DataStore._with_live_tail`），窗口不一定停在最新
+        # —— 不写出来，就又会出「实盘 09:00 已平、回测还显示持空」那种对不上，
+        # 而每次都得倒查库尾才能确定（2026-12-03 玉米）。
+        dlast = view_all.index[-1]
+        note_to = (f"{dlast:%m-%d}" if tqdata.is_daily(period)
+                   else f"{dlast:%m-%d %H:%M}")
+        # 窗口没停在最新才提示，停在最新时 span 的右端已经说明了同一件事
+        data_note = "" if dlast == view.index[-1] else f"   ·   数据到 {note_to}"
         ax.set_title(
-            f"{head}{plabel}   ·   {spec_label}   ·   {span}{tail}",
+            f"{head}{plabel}   ·   {spec_label}   ·   {span}{data_note}{tail}",
             fontsize=11.5, color=C_TEXT, loc="left", pad=10,
         )
         if self.bars_only:

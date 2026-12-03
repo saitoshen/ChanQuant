@@ -84,8 +84,10 @@ DEFAULT_CONFIG = {
     },
     "pnl": {
         "_comment": "盈亏汇总：按交易日 upsert，一天一行",
+        # 🔴 2026-12-03：这里原先被我**截断**了（100 字符 vs 172），key 不全
+        # ⇒ 当日盈亏一次都没推上去（用户报「盈亏汇总没推送」）。完整链接由用户给出。
         "url": ("https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
-                "JdCinKPMzsxDdlW7UUgSySdCM7mUbQxP46l"),
+                "JdCinKPMzsxDdlW7UUgSySdCM7mUbQxP46l59gDC8U1YQAuPv4T12H3TNy1V6d4bwS7gMB76r0CLio4ZgnJDK8MOq25Y7qVN6CnsVaik8Gp"),
         "fields": {"date": "fKP88S", "total": "f4STVh"},
     },
 }
@@ -118,6 +120,13 @@ def load(path: str | None = None) -> dict:
 
 
 def _normalize(cfg: dict) -> dict:
+    # 🔴 旧默认值里 pnl 的 key 被截断了（`...M7mUbQxP46l`，只有 100 字符）。
+    # 已经落盘的配置要么手改、要么永远推不上 —— 这里就地把那一个残缺值换掉。
+    # 判据只认这个已知的坏尾巴，幂等，不会碰用户自己填的链接。
+    _pnl = cfg.get("pnl")
+    if isinstance(_pnl, dict) and str(_pnl.get("url") or "").endswith(
+            "UgSySdCM7mUbQxP46l"):
+        _pnl["url"] = DEFAULT_CONFIG["pnl"]["url"]
     for key in SHEETS:
         sect = cfg.get(key)
         if not isinstance(sect, dict):
