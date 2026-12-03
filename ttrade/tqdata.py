@@ -558,6 +558,7 @@ def _load_multiday(
     adjust: str = "qfq",
     start=None,
     end=None,
+    drop_partial: bool = True,
 ) -> pd.DataFrame:
     """2 日 / 周线：读底料日线，再合成。
 
@@ -575,7 +576,8 @@ def _load_multiday(
     if base == "1d_tq":
         # 不传 start/end：必须先把全部日线合成完，再在下面统一切 —— 先切再合
         # 会让 2 日线的两两配对随起始日期变化，同一历史 bar 在两张图上不一样。
-        daily = load_main(symbol, exchange, "1d_tq", adjust=adjust)
+        daily = load_main(symbol, exchange, "1d_tq", adjust=adjust,
+                          drop_partial=drop_partial)
     else:
         from .futures import load_local as _load_daily
 
