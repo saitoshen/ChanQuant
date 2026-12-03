@@ -2540,51 +2540,6 @@ def _run() -> tuple[bool, list[str]]:
 
     check("截面逐笔金额口径", _cross_trade_money)
 
-    def _close_not_open() -> str:
-        """平仓别判成开仓 —— 而且**不许等账户快照**（2026-12-03 玉米）。
-
-        现场：`DCE.c2701` 理论 −96 → 0（昨晚 22:00 那根反向突破触发出场），
-        09:00 该发「买平空 96」，日志却是 `买 OPEN 96 手`，成交后成了多头，
-        随后一键对齐又卖平 —— 账户最后剩 −97，和理论 0 永远对不齐。
-        根因：`_legs()` 拿账户 `_pos`（那一刻还是「不在 _pos 里」）去夹可平手数，
-        `min(0, 96) = 0` ⇒ 整笔判成开仓。
-
-        用户定调：「信号及时发出去优先级最高，不要等持仓快照」。所以平仓/开仓
-        的拆分必须由**策略自己的账本**（`based_target`）决定。
-        """
-        from ttrade.strategy_runner import PortfolioRunner as R
-
-        run = object.__new__(R)
-        run._side_pos = lambda sym, side: 0        # 账户快照还没到
-        run._split_pos = lambda sym, side: None    # 今昨明细也没到
-
-        got = run._legs("DCE.c2701", +96, closeable=96)
-        if got != [("CLOSE", 96)]:
-            raise RuntimeError(f"平空 96 被判成了 {got}")
-        # 上期所：明细没到也**必须发单**，先按昨仓发 CLOSE，柜台打回由 _chase
-        # 翻成 CLOSETODAY（`PendingOrder.flipped`）。绝不能因为等明细就不发。
-        got = run._legs("SHFE.rb2601", +5, closeable=5)
-        if got != [("CLOSE", 5)]:
-            raise RuntimeError(f"上期所平仓等明细不发单了：{got}")
-        # 反手：先平账本那部分，再开多出来的
-        got = run._legs("DCE.c2701", +8, closeable=5)
-        if got != [("CLOSE", 5), ("OPEN", 3)]:
-            raise RuntimeError(f"反手拆分不对：{got}")
-        # 账本为空 = 纯开仓；一键对齐仍走账户口径（closeable=None）
-        if run._legs("DCE.c2701", +10, closeable=0) != [("OPEN", 10)]:
-            raise RuntimeError("账本为空时该整笔开仓")
-        if run._legs("DCE.c2701", +10, closeable=None) != [("OPEN", 10)]:
-            raise RuntimeError("账户口径（对齐）行为被改动了")
-
-        import inspect
-        src = inspect.getsource(R._rebalance)
-        if "closeable=closeable" not in src or "abs(bt)" not in src:
-            raise RuntimeError("_rebalance 没把策略账本传给 _send")
-        return ("平空→CLOSE（快照没到也一样）/ 上期所明细没到照发 / 反手先平后开 / "
-                "账本空则纯开仓 / 对齐口径不变")
-
-    check("平仓不许判成开仓（且不等账户快照）", _close_not_open)
-
     def _market_order_kwargs() -> str:
         """天勤那条路的**市价单**怎么写（2026-12-03 用户报「IC2612 不支持市价单」）。
 
@@ -9780,17 +9735,8 @@ def _run() -> tuple[bool, list[str]]:
         # 绝不传给执行层（账户净仓怎么开平由 _legs 自己按真实持仓决定）。
         src = "\n".join(ln for ln in inspect.getsource(R.PortfolioRunner._rebalance).splitlines()
                         if not ln.lstrip().startswith("#"))
-        # 🔴 2026-12-03 **改了这条规则**（用户定调，见 `平仓不许判成开仓`）：
-        # 原来 E 方案是「执行层按**账户净额**开平，策略层不许传可平量」—— 但账户
-        # 快照往往比信号晚好几秒甚至没读到，那一刻「平仓」会被判成「开仓」
-        # （玉米：−96 → 0 发成买 OPEN 96）。现在改成**由策略账本决定平/开**：
-        # `_closeable = |based_target|`，只在 delta 与账本反号时给，
-        # 用户口径是「信号及时发出去优先，账户差异交一键对齐」。
-        # 所以这里允许 `closeable=`，但仍然**不许**出现「等账户快照」的闸门。
-        if "closeable=" in src and "abs(bt)" not in src:
-            raise RuntimeError(f"_rebalance 传了可平量但没按账本取绝对值：\n{src}")
-        if "_closeable(" in src or "_legs(" in src:
-            raise RuntimeError(f"_rebalance 里出现了别的可平量来源：\n{src}")
+        if "closeable=" in src or "_closeable(" in src or "_legs(" in src:
+            raise RuntimeError(f"_rebalance 还在给执行层夹可平量：\n{src}")
         if "st.based_target" not in src or "int(st.target or 0)" not in src:
             raise RuntimeError(f"delta 没按 target − based_target 算：\n{src}")
 
