@@ -951,8 +951,63 @@ class DataStore:
         self._cache[ck] = df
         return self._with_live_tail(df, key, period)
 
-    @staticmethod
-    def _with_live_tail(df, key: str, period: str):
+    def set_live_api_provider(self, fn) -> None:
+        """注入「拿已有会话 api」的函数（由主窗口接到 LiveController）。
+
+        第 ② 层用它：有会话、但这条会话没在推这个品种/周期时，借**同一条连接**
+        补「库尾 → 现在」那一段，不新建登录。
+        """
+        self._live_api_provider = fn
+
+    def _live_api(self):
+        fn = getattr(self, "_live_api_provider", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception:                              # noqa: BLE001
+            return None
+
+    def _fetch_tail(self, key: str, period: str, df):
+        """第 ② 层：借已有会话补「库尾 → 现在」那一段（结果缓存 60 秒）。
+
+        只在**本地库尾明显落后**（今天这根还没落库）且**有会话**时才动手；
+        补不到就返回 None，调用方照旧用本地帧 —— 绝不因为补数失败让回测打不开。
+        """
+        import time as _t
+
+        api = self._live_api()
+        if api is None or df is None or not len(df):
+            return None
+        cache = getattr(self, "_tail_cache", None)
+        if cache is None:
+            cache = self._tail_cache = {}
+        stamp = cache.get((key, period))
+        if stamp and _t.time() - stamp[0] < 60:
+            return stamp[1]
+        try:
+            from ttrade import tqfetch, tqsdk_symbols
+            from ttrade import tqdata as _tq
+
+            sym, _, ex = str(key).rpartition("_")
+            tq_sym = tqsdk_symbols.main_symbol(sym, ex)
+            raw = tqfetch.fetch_recent(api, tq_sym, period)
+            if raw is None or raw.empty:
+                return None
+            out = raw.set_index(pd.DatetimeIndex(pd.to_datetime(raw["dt"])))
+            out = out[[c for c in ("open", "high", "low", "close", "volume")
+                       if c in out.columns]]
+            if out.empty or out.index[-1] <= df.index[-1]:
+                return None            # 补回来也不比库尾新，白忙
+            cache[(key, period)] = (_t.time(), out)
+            while len(cache) > 8:
+                cache.pop(next(iter(cache)))
+            return out
+        except Exception as exc:                       # noqa: BLE001
+            self.last_error = f"补数失败：{type(exc).__name__}: {exc}"
+            return None
+
+    def _with_live_tail(self, df, key: str, period: str):
         """把内存里那份**实时帧**拼到回测/结果页的取数上 —— 零额外请求。
 
         用户 2026-12-03：「查看回测的时候是采用实盘的同样机制（本地库 + 补数 +
@@ -965,11 +1020,14 @@ class DataStore:
         某一刻的实时尾巴，下一个 tick 到了也刷不新（又变成"回测冻结在旧数据"）。
         """
         try:
-            tail = tqlive.live_tail(key, period)
-            if tail is None or not len(tail) or df is None or not len(df):
+            if df is None or not len(df):
                 return df
-            if tail.index[-1] <= df.index[-1]:
-                return df                       # 实时帧不比本地库新，不用拼
+            tail = tqlive.live_tail(key, period)
+            if tail is None or not len(tail) or tail.index[-1] <= df.index[-1]:
+                # 第 ① 层（内存里那份实时帧）没有/不新 ⇒ 第 ② 层：借已有会话补
+                tail = self._fetch_tail(key, period, df)
+            if tail is None or not len(tail) or tail.index[-1] <= df.index[-1]:
+                return df
             out = tqlive.merge_live(df, tail)
             return out if out is not None and len(out) else df
         except Exception:                        # noqa: BLE001
@@ -1606,6 +1664,15 @@ class MainWindow(QMainWindow):
         self.data_page = DataPage(MARKETS)
         # 智能表格读的是**交易页那条会话**的最新快照（共用 CTP/天勤连接，
         # 不另开一条 —— 同账户第二条会话查不到持仓与资金）
+        # 研究页/结果页取数时，第 ② 层用它借已有会话补「库尾→现在」（不新建登录）
+        # 三个市场的 DataStore 都要接（切市场会换 store）
+        try:
+            _ctl = lambda: (self.study_live.live_api()          # noqa: E731
+                            or self.trade_page.live.live_api())
+            for _st in getattr(self, "stores", {}).values():
+                _st.set_live_api_provider(_ctl)
+        except Exception:                                  # noqa: BLE001
+            pass
         self.data_page.set_live_provider(
             lambda: getattr(self.trade_page, "latest_state", lambda: None)())
         self.pages.addWidget(self.data_page)

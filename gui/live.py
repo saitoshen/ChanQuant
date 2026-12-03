@@ -559,6 +559,24 @@ class LiveController(QObject):
         self._emitted_key = ""
         self._stop_notified = False
 
+    def live_api(self):
+        """**已有会话**的天勤 api（只读；没有就 None）。
+
+        给「查看回测」补那一段缺失行情用（第 ② 层）：连着的会话拿得到最新 K 线，
+        就不该再新建一条登录 —— 用户 2026-12-03：「共用天勤已有的行情源会话
+        不就可以了吗」。只读，不改任何会话状态。
+        """
+        for sess in self._sessions.values():
+            worker = getattr(sess, "worker", None)
+            hubs = getattr(worker, "hubs", None) or {}
+            if not hubs:
+                continue
+            hub = hubs.get(getattr(worker, "feed", "")) or next(iter(hubs.values()))
+            api = getattr(hub, "api", None)
+            if api is not None:
+                return api
+        return None
+
     # ---- 注册表 ----
 
     @property

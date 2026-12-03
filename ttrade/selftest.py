@@ -2613,15 +2613,19 @@ def _run() -> tuple[bool, list[str]]:
         idx = pd.date_range("2026-12-02 09:00", periods=3, freq="h")
         local = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0,
                               "close": 1.0, "volume": 1.0}, index=idx)
+        # `_with_live_tail` 是实例方法（第 ② 层要拿 self 去借会话的 api）
+        st = object.__new__(GA.DataStore)
+        st.last_error = ""
+        st.set_live_api_provider(lambda: None)      # 没有会话 → 只能走第 ① 层
         T._LIVE_TAIL.clear()
-        if len(GA.DataStore._with_live_tail(local, "C_DCE", "1h")) != 3:
+        if len(st._with_live_tail(local, "C_DCE", "1h")) != 3:
             raise RuntimeError("没有实时帧时不该改本地帧")
 
         tail = pd.DataFrame({"open": 2.0, "high": 2.0, "low": 2.0,
                              "close": 2.0, "volume": 2.0},
                             index=pd.date_range("2026-12-02 09:00", periods=6, freq="h"))
         T.set_live_tail("C_DCE", "1h", tail)
-        out = GA.DataStore._with_live_tail(local, "C_DCE", "1h")
+        out = st._with_live_tail(local, "C_DCE", "1h")
         if len(out) != 6 or out.index[-1] != tail.index[-1]:
             raise RuntimeError(f"实时帧没拼上：{len(out)} 根 / 末根 {out.index[-1]}")
         if float(out["close"].iloc[-1]) != 2.0:
@@ -2631,7 +2635,7 @@ def _run() -> tuple[bool, list[str]]:
 
         # 实时帧不比本地新 ⇒ 不拼（否则会把本地已有的 bar 回退）
         T.set_live_tail("C_DCE", "1h", local.iloc[:2])
-        if len(GA.DataStore._with_live_tail(local, "C_DCE", "1h")) != 3:
+        if len(st._with_live_tail(local, "C_DCE", "1h")) != 3:
             raise RuntimeError("旧尾巴被拼上去了")
 
         import inspect
