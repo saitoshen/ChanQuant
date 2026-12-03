@@ -429,7 +429,7 @@
     "start": "2012-12-28",
     "end": "2026-12-02",
     "med_amount": 255.1,
-    "adj_factor_end": 0.790653,
+    "adj_factor_end": 0.801847,
     "adj_factor_span": 1.616,
     "adjusted": true,
     "file": "RS_CZCE.csv"
@@ -995,13 +995,13 @@
     "name": "氢氧化锂",
     "exchange": "GFEX",
     "exchange_cn": "广期所",
-    "rows": 4,
+    "rows": 5,
     "start": "2026-11-26",
-    "end": "2026-12-01",
-    "med_amount": 531898.11,
+    "end": "2026-12-02",
+    "med_amount": 547507.6,
     "adj_factor_end": 1.0,
     "adj_factor_span": 1.0,
-    "adjusted": true,
+    "adjusted": false,
     "file": "LI_GFEX.csv"
   },
   {
@@ -1149,8 +1149,8 @@
     "start": "2025-06-10",
     "end": "2026-12-02",
     "med_amount": 183860.7,
-    "adj_factor_end": 0.982646,
-    "adj_factor_span": 1.025,
+    "adj_factor_end": 1.00575,
+    "adj_factor_span": 1.0309,
     "adjusted": true,
     "file": "AD_SHFE.csv"
   },
@@ -1344,7 +1344,7 @@
     "start": "2009-03-27",
     "end": "2026-12-02",
     "med_amount": 2181840.7,
-    "adj_factor_end": 1.123869,
+    "adj_factor_end": 1.133443,
     "adj_factor_span": 2.0938,
     "adjusted": true,
     "file": "RB_SHFE.csv"

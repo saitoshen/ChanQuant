@@ -139,7 +139,8 @@ class UpdateWorker(QObject):
 
     def __init__(self, market: str, data_dir: str, range_key: str,
                  source: str = "auto", min_interval: float = 60.0,
-                 aux_contracts: bool = False, aux_options: bool = False):
+                 aux_contracts: bool = False, aux_options: bool = False,
+                 wait_today: float = 0.0):
         super().__init__()
         self.market = market
         self.data_dir = data_dir
@@ -148,6 +149,11 @@ class UpdateWorker(QObject):
         self.min_interval = min_interval
         self.aux_contracts = aux_contracts
         self.aux_options = aux_options
+        # 盘后补数要「补到今天」：Tushare 当日日线比收盘晚半小时到一个半小时
+        # 才发布，只跑一次就永远停在 T-1（见 `updater.WAIT_TODAY_SEC`）。
+        # 定时那条传预算秒数，手动点「开始补充」传 0 —— 用户按了按钮就该立刻
+        # 有结果，让他在界面上干等 15 分钟没有意义。
+        self.wait_today = float(wait_today or 0.0)
         self._cancel = False
 
     def cancel(self) -> None:
@@ -163,10 +169,17 @@ class UpdateWorker(QObject):
                     source=self.source, min_interval=self.min_interval,
                 )
             else:
-                res = updater.update_futures(
-                    self.data_dir, self.range_key, progress=cb,
-                    cancel=lambda: self._cancel,
-                )
+                if self.wait_today > 0:
+                    res = updater.update_futures_wait_today(
+                        self.data_dir, self.range_key,
+                        wait_sec=self.wait_today, progress=cb,
+                        cancel=lambda: self._cancel,
+                    )
+                else:
+                    res = updater.update_futures(
+                        self.data_dir, self.range_key, progress=cb,
+                        cancel=lambda: self._cancel,
+                    )
                 if self.aux_contracts or self.aux_options:
                     # 衍生数据放在主力连续之后跑：即使它失败，主行情也已经落盘了
                     try:
@@ -312,7 +325,8 @@ class TqWorker(QObject):
                  edb: bool = False,
                  options: bool = False,
                  force_switch: bool = False,
-                 periods: list[str] | None = None) -> None:
+                 periods: list[str] | None = None,
+                 contract_days: int = 0) -> None:
         super().__init__()
         # 老的「单周期」参数，只为不破坏既有调用（自检里 `TqWorker("1d", 1)`）。
         # 真正决定补什么的是下面的 `periods`，别再拿它当「这一轮的周期」用 ——
@@ -325,6 +339,10 @@ class TqWorker(QObject):
         # 日线除了自己有用，还是**交易日历**的来源（`tqstore.calendar()`）。
         self.periods = [p for p in (periods or [period]) if p] or [period]
         self.days = int(days or 7300)
+        # 真实合约单独的回溯天数：0 = 跟 `days`（手动那条「近 1 周 / 近 1 年」
+        # 对主连和合约是同一个区间）。定时那条传 30 —— 主连只要 1 天（库尾往前
+        # 3 天足够接上），但新挂牌合约得往前多拿一点，不然它一辈子只有一根。
+        self.contract_days = int(contract_days or 0)
         self.pairs = pairs
         self.contracts = contracts
         self.edb = edb
@@ -548,7 +566,7 @@ class TqWorker(QObject):
                                 f"真实合约 {lab} {i}/{len(pairs)}　{sym}_{ex}…")
                             try:
                                 r = TQ.write_contracts(api, sym, ex, per, 0,
-                                                       days=self.days,
+                                                       days=self.contract_days or self.days,
                                                        cancel=lambda: self._cancel)
                             except Exception as exc:  # noqa: BLE001
                                 # 一个品种的合约失败不该把整轮打断 —— 主连已经落库了
@@ -824,9 +842,11 @@ class DataPage(QWidget):
         self._auto_queue: list[str] = []       # 定时任务还要跑的市场
         # 同一条日程里还要接着跑的步骤（宏观 → 基本面）。`_on_thread_done` 里取。
         self._auto_chain: list[str] = []
-        self._auto_key = ""             # 当前跑的是哪条日程（aux / daily / macro / tq）
+        self._auto_key = ""             # 当前跑的是哪条日程（aux / daily / macro）
         self._auto_range = "1d"
         self._auto_aux = False
+        # 盘后那条要「等 Tushare 发布当日日线」再收尾（见 `updater.WAIT_TODAY_SEC`）
+        self._auto_wait = False
         self._build()
         self._apply_auto_cfg()
         # 30 秒查一次就够了：定时精度到分钟，没必要每秒唤醒
@@ -1424,75 +1444,36 @@ class DataPage(QWidget):
         # 周期只属于天勤通道：Tushare 那边只有日线，没有可选的。
         # 标题单独存一份：控件藏起来时标题必须跟着藏，否则会留下一行
         # 「周期」下面空着 —— 看着像加载失败
-        self.lbl_sec_period = self._section("周期")
+        self.lbl_sec_period = self._section("周期（天勤）")
         lay.addWidget(self.lbl_sec_period)
-        self.cb_period = QComboBox()
-        # **不再是「选一个周期来补」**。周期已经定死（`TQ_SOURCE_PERIODS`），
-        # 留着可选只会骗人：以前界面停在 1h 时，点「开始补充」就只续 1h，5m 那
-        # 半边库一直是旧的，而日志只报这一轮写了多少行，看不出另一半没碰。
-        # 现在它就是一个清单 —— 用户一眼看到「三个一起补」，不用猜。
-        self.cb_period.addItem("日线 + 1 小时 + 5 分钟（一起补）", "1d")
-        self.cb_period.setToolTip(
-            "天勤原生只有日线 / 1 小时 / 5 分钟三种 bar，15m/30m/2h/4h 是本地合并的，\n"
-            "不用单独下。三个源周期每轮一起补：日线还兼作交易日历的来源，\n"
-            "少补它，缺天检测和策略端的缺口闸都会失灵。\n"
-            "期权例外，只补日线。"
-        )
-        lay.addWidget(self.cb_period)
-        self.cb_period.currentIndexChanged.connect(self._sync_opt_label)
-
-        # ---- 合成方式（2h / 4h / 30m / 15m 怎么切，users 2026-12-02）----
-        # 只在 15m/30m/2h/4h 这些**本地合并**的周期上有意义：天勤原生只有
-        # 1d/1h/5m 三种。切了要重启才生效（已加载的帧不回头重算）。
-        self.lbl_sec_resample = self._section("合成方式")
-        lay.addWidget(self.lbl_sec_resample)
-        self.cb_resample = QComboBox()
-        for _key, _label in tqdata.RESAMPLE_MODES.items():
-            self.cb_resample.addItem(_label, _key)
-        _i = self.cb_resample.findData(tqdata.resample_mode())
-        if _i >= 0:
-            self.cb_resample.setCurrentIndex(_i)
-        self.cb_resample.setToolTip(
-            "15m / 30m / 2h / 4h 是把 5m / 1h **本地合并**出来的，这里选怎么切：\n"
-            "　· 自然时间：同一交易日内每 N 根源周期 bar 切一根（老行为）。\n"
-            "　　休市那段时间不占 bar，所以「11:00 那根只有半小时」会和\n"
-            "　　「13:00 那根」拼成一根，跨过午休；夜盘开盘后也常常只有一根。\n"
-            "　· 有效交易时段：休市就重新起头 —— 夜盘 21:00、下午 13:30 各自\n"
-            "　　是新的一段，段内再每 N 根切一根。不会出现「14:00 的日盘尾巴\n"
-            "　　和 21:00 的夜盘开头拼进同一根 2h」。\n"
-            "每段末尾不足 N 根的仍保留成一根（不丢数据）。\n"
-            "🔴 改完要**重启**才生效：已加载的 K 线和正在跑的策略不会回头重算。"
-        )
-        self.cb_resample.currentIndexChanged.connect(self._on_resample_mode)
-        lay.addWidget(self.cb_resample)
-
-        # ---- 实时补数天数（2026-12-02 用户）----
-        # 实盘帧 =「本地库几千根 + 实时段几百根」，实时段只补「库尾 → 此刻」。
-        # 这个数决定实时段订多长（`barclock.live_len()` 再按周期换算成根数）。
-        self.lbl_sec_livedays = self._section("实时补数天数")
-        lay.addWidget(self.lbl_sec_livedays)
-        self.cb_live_days = QComboBox()
-        for _d in barclock.LIVE_DAYS_CHOICES:
-            self.cb_live_days.addItem(f"{_d} 个交易日", _d)
-        _cur = barclock.live_days()
-        _i = self.cb_live_days.findData(_cur)
-        if _i < 0:                    # 手改过文件、不在预设档里也要能显示出来
-            self.cb_live_days.addItem(f"{_cur} 个交易日", _cur)
-            _i = self.cb_live_days.count() - 1
-        self.cb_live_days.setCurrentIndex(_i)
-        self.cb_live_days.setToolTip(
-            "实盘 / 组合启动时，实时行情段向天勤要**多少个交易日**的历史。\n"
-            "它只负责把「本地库尾 → 此刻」补齐，指标历史仍然走本地库，\n"
-            "所以不需要几千根：5m 10 天约 690 根（以前固定 3000 根 ≈ 40 天）。\n"
-            "换算：每交易日根数 = 该品种一天的真实交易分钟 ÷ 源周期分钟，\n"
-            "再乘以天数，并夹在 [400, 10000] 根之间 —— 400 是下限，\n"
-            "因为因子策略至少要 300 根才有分数，再加预热。\n"
-            "🔴 天数调太小：本地库落后超过这个量时，帧会走「接不上」降级，\n"
-            "这时该先用上面的「开始补充」把库补上。\n"
-            "🔴 改完要**重启**才生效：已经订好的序列不会自己重订。"
-        )
-        self.cb_live_days.currentIndexChanged.connect(self._on_live_days)
-        lay.addWidget(self.cb_live_days)
+        # **三个周期各一个勾**（用户 2026-12-03 要求「可独立补也可一起补」）。
+        # 以前是一个下拉，里面只有「三个一起补」一项 —— 想只补日线（快，几十秒）
+        # 也得把 5m 的几小时拖着一起跑；想补 5m 又怕漏了日线，只能全选。
+        # 顺序固定 1d → 1h → 5m：日线打头是因为`tqstore.calendar()` 的交易日历
+        # 是从 1d 表推的，补分钟线之前先把它刷新掉，对账才按新日历算。
+        self.chk_periods: dict[str, QCheckBox] = {}
+        row_per = QHBoxLayout()
+        row_per.setSpacing(10)
+        for _p, _lab in TQ_PERIODS:
+            cb = QCheckBox(_lab)
+            cb.setChecked(True)
+            cb.setToolTip(
+                f"补{_lab}的主连（勾了「真实合约」的话，真实合约也只补这几个周期）。\n"
+                + ("日线还兼作**交易日历**的来源：不补它，缺天检测和策略端的缺口闸"
+                   "都会失灵，分钟线少一天也看不出来。\n" if _p == "1d" else "")
+                + "15m/30m 由 5m 合并、2h/4h 由 1h 合并，不用单独下。\n"
+                "期权例外：只补日线，跟这里的勾选无关。")
+            self.chk_periods[_p] = cb
+            row_per.addWidget(cb)
+        row_per.addStretch(1)
+        lay.addLayout(row_per)
+        self.lbl_period_hint = QLabel("")
+        self.lbl_period_hint.setObjectName("Hint")
+        self.lbl_period_hint.setWordWrap(True)
+        self.lbl_period_hint.setVisible(False)
+        lay.addWidget(self.lbl_period_hint)
+        for _cb in self.chk_periods.values():
+            _cb.toggled.connect(self._sync_period_hint)
 
         # Tushare 通道叫「区间」，天勤通道叫「回溯区间」，同一个位置放一个标题
         lay.addWidget(self._section("区间 / 回溯"))
@@ -1639,6 +1620,63 @@ class DataPage(QWidget):
         self.lbl_upd.setVisible(False)
         lay.addWidget(self.lbl_upd)
 
+        # ---- 合成方式 / 实时补数天数（用户 2026-12-03 要求搬到按钮下方）----
+        # 这两项**不改「这一轮补什么」**：合成方式是读取端的口径（15m/2h 怎么从
+        # 5m/1h 拼），实时补数天数是实盘订多长的实时段。以前它们夹在「周期」和
+        # 「区间」中间，看着像补数参数 —— 用户改完点「开始补充」也不会有任何
+        # 变化（都要重启才生效），很容易被当成 bug。挪到按钮下面，做成一块
+        # 独立的「本地设置」，和上面「点一下就跑」的下载项彻底分开。
+        lay.addSpacing(8)
+        self.lbl_sec_resample = self._section("本地设置（改完重启生效）")
+        lay.addWidget(self.lbl_sec_resample)
+        self.cb_resample = QComboBox()
+        for _key, _label in tqdata.RESAMPLE_MODES.items():
+            # 下拉里带上「合成方式：」前缀：这两项现在没有各自的标题（都归
+            # 「本地设置」那块），不写前缀就看不出哪个是合成方式、哪个是天数
+            self.cb_resample.addItem(f"合成方式：{_label}", _key)
+        _i = self.cb_resample.findData(tqdata.resample_mode())
+        if _i >= 0:
+            self.cb_resample.setCurrentIndex(_i)
+        self.cb_resample.setToolTip(
+            "合成方式：15m / 30m / 2h / 4h 是把 5m / 1h **本地合并**出来的，这里选怎么切：\n"
+            "　· 自然时间：同一交易日内每 N 根源周期 bar 切一根（老行为）。\n"
+            "　　休市那段时间不占 bar，所以「11:00 那根只有半小时」会和\n"
+            "　　「13:00 那根」拼成一根，跨过午休；夜盘开盘后也常常只有一根。\n"
+            "　· 有效交易时段：休市就重新起头 —— 夜盘 21:00、下午 13:30 各自\n"
+            "　　是新的一段，段内再每 N 根切一根。不会出现「14:00 的日盘尾巴\n"
+            "　　和 21:00 的夜盘开头拼进同一根 2h」。\n"
+            "每段末尾不足 N 根的仍保留成一根（不丢数据）。\n"
+            "🔴 改完要**重启**才生效：已加载的 K 线和正在跑的策略不会回头重算。"
+        )
+        self.cb_resample.currentIndexChanged.connect(self._on_resample_mode)
+        lay.addWidget(self.cb_resample)
+
+        # 实时补数天数：实盘帧 =「本地库几千根 + 实时段几百根」，实时段只补
+        # 「库尾 → 此刻」。这个数决定实时段订多长（`barclock.live_len()`
+        # 再按周期换算成根数）。
+        self.cb_live_days = QComboBox()
+        for _d in barclock.LIVE_DAYS_CHOICES:
+            self.cb_live_days.addItem(f"实时补数：{_d} 个交易日", _d)
+        _cur = barclock.live_days()
+        _i = self.cb_live_days.findData(_cur)
+        if _i < 0:                    # 手改过文件、不在预设档里也要能显示出来
+            self.cb_live_days.addItem(f"实时补数：{_cur} 个交易日", _cur)
+            _i = self.cb_live_days.count() - 1
+        self.cb_live_days.setCurrentIndex(_i)
+        self.cb_live_days.setToolTip(
+            "实时补数天数：实盘 / 组合启动时，实时行情段向天勤要**多少个交易日**\n"
+            "的历史。它只负责把「本地库尾 → 此刻」补齐，指标历史仍然走本地库，\n"
+            "所以不需要几千根：5m 10 天约 690 根（以前固定 3000 根 ≈ 40 天）。\n"
+            "换算：每交易日根数 = 该品种一天的真实交易分钟 ÷ 源周期分钟，\n"
+            "再乘以天数，并夹在 [400, 10000] 根之间 —— 400 是下限，\n"
+            "因为因子策略至少要 300 根才有分数，再加预热。\n"
+            "🔴 天数调太小：本地库落后超过这个量时，帧会走「接不上」降级，\n"
+            "这时该先用上面的「开始补充」把库补上。\n"
+            "🔴 改完要**重启**才生效：已经订好的序列不会自己重订。"
+        )
+        self.cb_live_days.currentIndexChanged.connect(self._on_live_days)
+        lay.addWidget(self.cb_live_days)
+
         lay.addStretch(1)
         self._sync_controls()
         return card
@@ -1708,21 +1746,34 @@ class DataPage(QWidget):
         # 实盘就只能拿更旧的期限结构算信号。做成可关的定时器而不是常驻服务：
         # 程序关了就停，不会在用户不知情的时候跑一次几十分钟的下载。
         #
-        # 拆成两条而不是一条，是因为它们的时间窗根本不同：
-        #   - 衍生数据（真实合约 / 期权）要等交易所结算，日盘 15:00 收盘后十几
-        #     分钟才落地，所以 15:30；
-        #   - 日线可以更晚，17:00 时美股当天的日线也收完了（美东 16:00 收盘 =
-        #     北京时间 04:00/05:00），一次把期货和美股都补掉。
+        # 两条的边界（用户 2026-12-03 合并口径）：
+        #   - 15:30 那条是**期货盘后全量**：天勤（切换表 → 主连 1d/1h/5m →
+        #     真实合约 → 期权 → 复权）+ Tushare（日线 + 期限结构/IV）。
+        #     以前是 15:30 只管 Tushare 衍生、15:50 另一条管天勤主连 —— 两条
+        #     日程做的是同一件事的两半，谁断了都只有一半新，用户得自己对时间
+        #     猜「现在库到哪天了」。现在一条串起来，日志也只有一条时间线。
+        #   - 17:00 那条只管**日线 CSV**（期货 + 美股），给回测/因子用，和
+        #     `data_tq` 那份行情无关。
         self.lbl_auto = self._section("每日自动补充")
         lay.addWidget(self.lbl_auto)
 
-        self.chk_auto = QCheckBox("每天 15:30 补期货衍生（主连 + 真实合约 + 期权）")
+        self.chk_auto = QCheckBox("每天 15:30 补期货盘后全量（天勤 + Tushare 衍生）")
         self.chk_auto.setToolTip(
-            "到点自动跑一遍 Tushare 更新：主力连续日线、真实合约期限结构、\n"
-            "期权隐含波动率。展期 / IV 因子在分钟线上用的是 D-1 快照，\n"
-            "这份数据断了，实盘就会拿更旧的期限结构算信号。\n\n"
-            "「近 1 天」日常够用（只补昨天缺的那一天）；「近 1 周」适合隔几天\n"
-            "才开一次程序的情况。已经算过的交易日不会重复请求。"
+            "到点跑一遍**完整**的盘后补充，分两段串行：\n"
+            "　① 天勤：主力切换表 → 主连（日线/1h/5m）→ 真实合约（展期）→\n"
+            "　　期权（IV）→ 复权因子，写 data_tq/tq.duckdb；\n"
+            "　② Tushare：期货日线 → 真实合约期限结构 + 期权 IV，写\n"
+            "　　data_futures/ 与 data_futures_aux/。\n\n"
+            "🔴 这一段**不看左边周期/真实合约/期权那几个勾**（用户 12-03 要求）：\n"
+            "定时任务必须补全三个周期、真实合约和期权。以前它跟着界面走，\n"
+            "用户勾掉真实合约跑一次，展期族因子就整列「无数据」，而日志一切正常。\n\n"
+            "🔴 收盘后**一定补到今天**：Tushare 的当日日线不是收盘就有（实测\n"
+            "12-03 15:30 跑完 96 个 CSV 全停在 12-02，16:20 才查到 12-03），\n"
+            "只跑一次的话库尾永远差一天、衍生数据（日历就是 CSV 的日期）跟着少\n"
+            "一天。这里跑完会看库尾，没到今天就在 15 分钟预算内退避重试，\n"
+            "只重下落后的那几个品种。\n\n"
+            "「近 1 天」日常够用；「近 1 周」适合隔几天才开一次程序的情况。\n"
+            "已经算过的交易日不会重复请求。"
         )
         lay.addWidget(self.chk_auto)
 
@@ -1732,8 +1783,10 @@ class DataPage(QWidget):
         self.time_auto.setDisplayFormat("HH:mm")
         self.time_auto.setTime(QTime(15, 30))
         self.time_auto.setToolTip(
-            "默认 15:30：日盘 15:00 收盘，交易所结算数据一般十几分钟后才落地。\n"
-            "定得太早会拿到不完整的当日数据，第二天还得再补一遍。"
+            "默认 15:30。日盘 15:00 收盘（国债 15:15，股指 15:00），15:30 时\n"
+            "商品当根 bar 已经齐了；国债那几根会等到 15:15 之后才完。\n"
+            "定得比收盘早（如 14:50）也不会写半根 —— 未走完的 bar 一律不落库，\n"
+            "但当天那一根就要等下一轮才有，所以别设在收盘前。"
         )
         row_auto.addWidget(self.time_auto)
         self.cb_auto_range = QComboBox()
@@ -1779,42 +1832,23 @@ class DataPage(QWidget):
         )
         lay.addWidget(self.lbl_edb_hint)
 
-        # 天勤那条日程。和上面三条都不同源：它补的是 data_tq（天勤口径的主连、
-        # 主力切换表、复权因子），Tushare 那两条补的是 data_futures 的 CSV。
-        # 切换表排在最前，是因为主连写库时就要用它算复权因子。
-        self.chk_tq_auto = QCheckBox("每天 15:50 从天勤补：切换表 → 主连（日线/1h/5m）→ 复权")
-        self.chk_tq_auto.setToolTip(
-            "先从**天勤**重新下载主力切换表，再把主连的**日线 / 1 小时 / 5 分钟**\n"
-            "三个周期一起补到此刻（库里缺交易日的地方从最早那个洞补起），最后按新表\n"
-            "把复权因子刷到全部历史上，写 data_tq/tq.duckdb。\n\n"
-            "为什么必须有这一条：切换表不刷新，换月那天就没有 ratio，前复权序列\n"
-            "会在换月处留一根假跳空（JD 2026-11-17 从 jd2612 换到 jd2701，\n"
-            "近月差价约 −10%，图上就是当天 09:00 一根大阴线）。\n\n"
-            "为什么是三个周期：日线不补，从它推出来的交易日历就跟着停，缺天检测和\n"
-            "策略端的缺口闸一起失灵；5m/1h 不补，策略跑的周期没人续，库安静地停在\n"
-            "某一天而日志照样报「+N 行」。\n\n"
-            "为什么 15:50：日盘 15:00 收盘，15:50 时当日 bar 已经齐了；排在 15:45 的\n"
-            "基本面之后、16:00 起的其它日程之前，既不抢天勤会话，也不会被跑几小时的\n"
-            "日线任务堵在后面。当晚 21:00 起的夜盘归属下一个交易日，由次日这一轮补上。\n\n"
-            "只补主连，不碰真实合约和期权（那些体积大、要手动挑区间；期权也只补日线）。\n"
-            "增量：切换表只给**表里没有的**换月取价，日常几秒。\n\n"
-            "**切换表就在这一条里，界面上没有第二个天勤定时**：每轮都真刷一遍\n"
-            "（不认「今天算过」），换月发生在盘中也能当天修掉。"
+        # 原来这里还有一条独立的「每天 15:50 从天勤补：切换表 → 主连 → 复权」。
+        # 它和上面 15:30 那条是同一件盘后任务的两半，谁先谁后全靠用户自己记时间。
+        # 12-03 合并进 15:30 那条（顺序：先天勤全套，再 Tushare 日线/衍生 ——
+        # 天勤 15:15 之后就齐了，Tushare 要等当日日线发布），
+        # 切换表**只在这个 TqWorker 里刷**，所以搬过来而不是删掉。
+        self.lbl_tq_hint = QLabel(
+            "天勤那条（切换表 → 主连 → 真实合约 → 期权 → 复权）已并入上面 15:30 的盘后全量。"
         )
-        lay.addWidget(self.chk_tq_auto)
-
-        row_tq = QHBoxLayout()
-        row_tq.setSpacing(6)
-        self.time_tq_auto = QTimeEdit()
-        self.time_tq_auto.setDisplayFormat("HH:mm")
-        self.time_tq_auto.setTime(QTime(15, 50))
-        self.time_tq_auto.setToolTip(
-            "默认 15:50。定得比 15:30/15:45 那两条晚，是为了不抢同一个天勤会话；\n"
-            "定得比后面那些日程早，是为了不被一条跑几小时的任务堵住。"
+        self.lbl_tq_hint.setObjectName("Hint")
+        self.lbl_tq_hint.setWordWrap(True)
+        self.lbl_tq_hint.setToolTip(
+            "切换表每轮都真刷（不认「今天算过」），换月发生在盘中也能当天修掉；\n"
+            "主连固定补 1d + 1h + 5m（日线排第一，它刷新交易日历）。\n\n"
+            "当晚 21:00 起的夜盘归属下一个交易日，由次日这一轮一并补上；\n"
+            "要在开盘前就有夜盘数据，把这条日程的时刻改到 08:50 左右即可。"
         )
-        row_tq.addWidget(self.time_tq_auto)
-        row_tq.addStretch(1)
-        lay.addLayout(row_tq)
+        lay.addWidget(self.lbl_tq_hint)
 
         self.lbl_auto_hint = QLabel(
             "只在本程序开着时生效；到点如果正在更新，就等这一轮跑完再补。"
@@ -2165,6 +2199,34 @@ class DataPage(QWidget):
             return
         self.chk_tq_options.setText("一并更新期权（隐含波动率，只补日线）")
 
+    def _checked_periods(self) -> list[str]:
+        """勾了哪几个源周期，**顺序固定 1d → 1h → 5m**。
+
+        顺序不能跟着点击顺序走：日线必须先补（它刷新交易日历，后面 1h/5m 的
+        对账按新日历算）。一个都没勾时返回空列表，由 `_start_tq` 拒绝启动 ——
+        退回「全都补」会让「我明明只勾了 5m」变成跑了三个小时，比报错更糟。
+        """
+        if not hasattr(self, "chk_periods"):
+            return list(TQ_SOURCE_PERIODS)
+        return [p for p in TQ_SOURCE_PERIODS
+                if self.chk_periods.get(p) is not None
+                and self.chk_periods[p].isChecked()]
+
+    def _sync_period_hint(self, *_args) -> None:
+        """周期勾选旁边的实时提示：没勾日线 / 一个都没勾都要说清后果。"""
+        if not hasattr(self, "lbl_period_hint") or not hasattr(self, "chk_periods"):
+            return
+        got = self._checked_periods()
+        if not got:
+            text = "⚠ 一个周期都没勾，点「开始补充」不会启动。"
+        elif "1d" not in got:
+            text = ("⚠ 没勾日线：交易日历（从 1d 表推）不会往后走，缺天检测和"
+                    "策略端的缺口闸会失灵；分钟线少了哪一天也看不出来。")
+        else:
+            text = ""
+        self.lbl_period_hint.setText(text)
+        self.lbl_period_hint.setVisible(bool(text))
+
     def _on_resample_mode(self, _idx: int = 0) -> None:
         """切换 15m/30m/2h/4h 的合成方式。**下次启动生效**。
 
@@ -2216,11 +2278,17 @@ class DataPage(QWidget):
         # 周期 / 回溯区间 / 真实合约都属于天勤那一路；Tushare 只有日线，
         # 只显示它自己的「区间」。
         self.lbl_sec_period.setVisible(tq)
-        self.cb_period.setVisible(tq)
-        if hasattr(self, "cb_resample"):     # 构造顺序靠后，早调用时还没有它
+        if hasattr(self, "chk_periods"):     # 构造顺序靠后，早调用时还没有它
+            for _cb in self.chk_periods.values():
+                _cb.setVisible(tq)
+            self._sync_period_hint()
+            # 提示语只在周期勾可见时才有意义（Tushare 通道没有周期可选）
+            if not tq:
+                self.lbl_period_hint.setVisible(False)
+            # 合成方式 / 实时补数天数现在住在按钮下方、同一张卡里，仍然只对
+            # 天勤那一路有意义（都是天勤口径的读取端设置）
             self.lbl_sec_resample.setVisible(tq)
             self.cb_resample.setVisible(tq)
-            self.lbl_sec_livedays.setVisible(tq)
             self.cb_live_days.setVisible(tq)
         self.cb_upd_range.setVisible(not tq)
         self.cb_tq_range.setVisible(tq)
@@ -2364,9 +2432,24 @@ class DataPage(QWidget):
         # 合并前的两条日程（`macro` 08:00 / `edb` 15:45）→ 现在是一条。任一开着
         # 就继续开着，别让用户升级完发现「本来每天补基本面，现在悄悄不补了」。
         legacy_edb = cfg.get("edb") or {}
+        # 同理：原来的「每天 15:50 天勤（切换表 → 主连 → 复权）」已并入 15:30
+        # 那条盘后全量。老的 `tq` 开着就保持开着 —— 直接删掉这条日程会让用户的
+        # 盘后补数从「每天两次」变成「每天一次」，而且切换表从此没人刷。
+        legacy_tq = cfg.get("tq") or {}
         self._auto_last = {}
         for job in self._auto_jobs():
             one = dict(cfg.get(job["key"]) or {})
+            if job["key"] == "aux" and legacy_tq:
+                if legacy_tq.get("enabled"):
+                    one["enabled"] = True
+                if not one.get("time"):
+                    one["time"] = legacy_tq.get("time")
+                # **清掉上次 token**：老 `aux` 今天 15:30 已经跑过（只跑了 Tushare
+                # 那一半），老 `tq` 还停在昨天。合并成一条之后，今天这一轮其实
+                # 还缺天勤那半段 —— 留着 token 会让升级当天整轮跳过，库尾继续
+                # 停在 T-1，看着像「合并把天勤补数弄丢了」。两个任务都是增量的，
+                # 多跑一轮只是多几秒，漏一天要等明天。
+                one["last"] = ""
             if job["key"] == "macro":
                 if legacy_edb.get("enabled"):
                     one["enabled"] = True
@@ -2442,9 +2525,10 @@ class DataPage(QWidget):
         `2026-11-17@20:45`。老配置里只有日期（`2026-11-17`）的，当作今天所有时刻
         都跑过，升级当天不重复补。
 
-        四条日程（衍生 15:30 / 日线 17:00 / 宏观+基本面 08:45·20:45 / 天勤 15:50）
-        共用这一个心跳，但各自记各自的 token —— 15:30 的衍生数据补完不该让 17:00
-        的日线任务也跟着认为今天跑完了。
+        三条日程（盘后全量 15:30 / 日线 17:00 / 宏观+基本面 08:45·20:45）
+        共用这一个心跳，但各自记各自的 token —— 15:30 的盘后数据补完不该让 17:00
+        的日线任务也跟着认为今天跑完了。天勤那条原本是第四条，12-03 并进 15:30
+        的 `chain`，令牌还记在 `aux` 名下。
         """
         from datetime import date
 
@@ -2475,16 +2559,12 @@ class DataPage(QWidget):
                 # 都要连天勤/网络，并发只会互相抢，而 EDB 只要几秒。
                 self._auto_chain = list(job.get("chain") or [])
                 self._start_macro(auto=True)
-            elif job.get("tq"):
-                # 天勤这条也不是补 CSV：它走 TqWorker（切换表 → 主连 → 复权），
-                # 排进市场队列的话会被 `_start_auto_next()` 当成 Tushare 市场
-                self._start_tq(auto=True)
             else:
                 self._start_auto(job["key"])
             return              # 一次只起一条，另一条等下一轮心跳
 
     def _auto_jobs(self) -> list[dict]:
-        """四条日程的控件与目标市场。
+        """三条日程的控件与目标市场。
 
         `markets` 是这条日程要跑的市场，按顺序跑 —— 日线那条要期货和美股都补，
         而衍生数据只有期货有。
@@ -2500,24 +2580,32 @@ class DataPage(QWidget):
         `range` 显式置 None：它们没有「近 1 天/1 周」的概念，增量范围由各自的
         `update()` 按库里最后一天算。
 
-        天勤那条标 `tq: True`、`range` 也置 None：它走 `TqWorker`（切换表 →
-        主连 → 复权），补的是 data_tq 里的主连，区间固定「近 1 天」，
-        周期固定「1d + 1h + 5m」三个源周期（不跟界面上选的那个）。
+        **盘后那条（`aux`）现在是一条串行链**（用户 2026-12-03 合并）：
+        `["tq", "cn"]` —— 先跑天勤全套（切换表 → 主连 → 真实合约 → 期权 →
+        复权），再跑 Tushare（期货日线 → 期限结构/IV）。原来那条独立的
+        「每天 15:50 天勤」已删除；切换表只有 `TqWorker` 会刷，所以是**并进来**
+        而不是删掉。
+
+        顺序刻意是「天勤在前」：天勤 15:15 之后当日 bar 就齐了、几乎不等待，
+        而 Tushare 的当日日线要等到 15:40~16:10 才发布（`wait_today`）。反过来
+        的话，天勤那半段要陪着等十几分钟 —— 用户 16:00 关程序就整段没跑。
+
+        盘后那条还带 `wait_today: True`：Tushare 当日日线没到今天就在预算内
+        退避重试，只重下落后的那几个品种（见 `updater.WAIT_TODAY_SEC`）。
         """
         return [
-            {"key": "aux", "label": "期货衍生数据",
+            {"key": "aux", "label": "期货盘后全量（天勤 + Tushare 衍生）",
              "chk": self.chk_auto, "times": [self.time_auto],
-             "range": self.cb_auto_range, "markets": ["cn"], "aux": True},
+             "range": self.cb_auto_range, "markets": [],
+             "aux": True, "chain": ["tq", "cn"], "wait_today": True},
             {"key": "daily", "label": "日线（期货 + 美股）",
              "chk": self.chk_daily, "times": [self.time_daily],
-             "range": self.cb_daily_range, "markets": ["cn", "us"], "aux": False},
+             "range": self.cb_daily_range, "markets": ["cn", "us"], "aux": False,
+             "wait_today": True},
             {"key": "macro", "label": "宏观因子 + 基本面（EDB）",
              "chk": self.chk_macro_auto,
              "times": [self.time_macro_auto, self.time_macro_auto2],
              "range": None, "macro": True, "edb": True, "chain": ["edb"]},
-            {"key": "tq", "label": "天勤（切换表 + 主连 + 复权）",
-             "chk": self.chk_tq_auto, "times": [self.time_tq_auto],
-             "range": None, "tq": True},
         ]
 
     def _start_auto(self, key: str) -> None:
@@ -2534,7 +2622,39 @@ class DataPage(QWidget):
         self._auto_queue = list(job["markets"])
         self._auto_range = job["range"].currentData() or "1d"
         self._auto_aux = bool(job["aux"])
-        self._start_auto_next()
+        self._auto_wait = bool(job.get("wait_today"))
+        # 同一条日程里的后续步骤（盘后那条：天勤 → Tushare）。**在起第一段之前
+        # 就摆好**：`_on_thread_done` 里判的是「`_auto_chain` 还剩什么」。
+        self._auto_chain = list(job.get("chain") or [])
+        if self._auto_queue:
+            self._start_auto_next()
+        else:
+            self._auto_advance()        # 队列为空 = 第一步就是链上的那件事
+
+    def _auto_advance(self) -> bool:
+        """推进同一条日程的下一步；起了新的就返回 True。
+
+        链上的步骤三种：`edb`（基本面）、`tq`（天勤全套）、市场键（`cn`/`us`，
+        回到 Tushare 那条队列）。抽成一个函数是因为「下一步」有两个入口 ——
+        日程刚排好时（队列为空）和每一步跑完时（`_on_thread_done`），
+        两边各写一遍必然会漂。
+        """
+        while self._auto_chain:
+            step = self._auto_chain.pop(0)
+            if step == "edb":
+                self._start_edb(auto=True, keep_key=True)
+                return True
+            if step == "tq":
+                # 天勤这一段不写 CSV：切换表 → 主连 1d/1h/5m → 真实合约 →
+                # 期权 → 复权。`keep_key=True` 保住合并后的日程键，收尾那行
+                # 日志才会打「期货盘后全量」而不是内部键名。
+                self._start_tq(auto=True, keep_key=True)
+                return True
+            if step in self._markets:
+                self._auto_queue.append(step)
+                self._start_auto_next()
+                return True
+        return False
 
     def _start_auto_next(self) -> None:
         """起队列里的下一个市场。跑完一个由 `_on_thread_done` 叫下一个。"""
@@ -2546,10 +2666,14 @@ class DataPage(QWidget):
             self._start_auto_next()     # 这个市场没配目录，跳过
             return
         label = (self._markets.get(mk) or {}).get("label") or mk
+        # 盘后等 Tushare 发布当日日线。只在定时 + 国内期货上开：美股那条的
+        # 「今天」是美东日期，等也没用（东财/ Tushare us_daily 的口径不同）。
+        wait = updater.WAIT_TODAY_SEC if (self._auto_wait and mk == "cn") else 0.0
         self._upd_worker = UpdateWorker(
             mk, dir_mk, self._auto_range, updater.SOURCE_TUSHARE,
             float(self.cb_upd_rate.currentData() or 60.0),
             aux_contracts=self._auto_aux, aux_options=self._auto_aux,
+            wait_today=wait,
         )
         self._upd_thread = QThread(self)
         self._upd_worker.moveToThread(self._upd_thread)
@@ -2639,53 +2763,64 @@ class DataPage(QWidget):
         self.btn_update.setEnabled(True)
         self._upd_thread.start()
 
-    def _start_tq(self, auto: bool = False) -> None:
+    def _start_tq(self, auto: bool = False, keep_key: bool = False) -> None:
         """起天勤补行情。`auto=True` 是「每日定时补充」那条日程在用。
 
-        定时那条**只补主连**：从「库里最后一根」一路补到此刻（缺交易日的地方
-        从最早那个洞补起），切换表 → 主连 → 复权因子。真实合约、期权、基本面
-        各自有更合适的时机（体积大 / 15:45 已单独排了 EDB），不该压进一条
-        每天 15:50 跑的日程里。
+        **定时那条现在补全一整套盘后数据**（用户 2026-12-03 要求，原 15:50 那条
+        独立日程已并进来）：切换表 → 主连（1d/1h/5m）→ 真实合约（展期）→
+        期权（IV）→ 复权因子。以前定时只补主连，真实合约和期权要靠人记得手动补；
+        断了几天之后展期族 / IV 因子整列「无数据」，回测和实盘拿的是同一份旧快照，
+        谁也不报错。所以这里**强制**补，不看左边的勾选 —— 界面上那两个勾是给
+        「手动补一次」用的，定时任务不该被它们的状态左右。
 
-        **周期口径（手动、定时同一条）**：主连和真实合约都补 1d + 1h + 5m，
-        期权只补 1d —— 见 `TQ_SOURCE_PERIODS` / `TQ_OPT_PERIODS`。不再跟界面上
-        那个下拉，所以它只当「本轮要补什么」的展示用。
+        周期也强制三个（`TQ_SOURCE_PERIODS`）：用户只勾了 5m 时，1d 表不刷新
+        交易日历就跟着停，缺天检测和策略端缺口闸一起失灵，而日志照样报「+N 行」。
+
+        `keep_key=True` 是「同一条日程里的一步」用的（盘后那条：天勤 → Tushare
+        日线+衍生）。`_auto_key` 要留着合并后的日程键，否则收尾打日志时会去找
+        一个不存在的 `tq` 键。
+
+        手动那条仍按左边勾的周期走（周期三个勾、真实合约 / 期权两个勾），
+        这是「可独立补」的入口。
         """
         if auto:
             self._auto_run = True
-            self._auto_key = "tq"
-            self._auto_queue = []
-            # 🔴 主连要补的周期**不能只跟界面选的那个**：策略跑 5m、界面停在 1h，
-            # 那 5m 就永远没人补 —— 库会安静地停在某一天，而日志每天照样报
-            # 「+14 行」（11-17 的 IF 就是这样）。
-            #
-            # **三个周期全补，日线排第一**（用户 11-17 16:15 明确要求）：
-            #   · 1d 不补的话，库里那张「交易日历」会跟着停 —— 日历是从 1d 表
-            #     推的（`tqstore.calendar()`），洞检测和策略端的缺口闸全靠它，
-            #     日历停在昨天就等于「今天该不该有数据」永远判不出来；
-            #   · 排在第一个是为了让它先把日历刷新掉，再拿新日历去对账 1h/5m；
-            #   · 15m/30m 由 5m 合并、2h/4h 由 1h 合并，补这三个源周期就覆盖了
-            #     界面上的全部周期。
+            if not keep_key:
+                self._auto_key = "tq"
+                # 单独跑的日程（老配置里可能还有）要把市场队列清掉；作为链上
+                # 的一步时不碰 —— 后面可能还有 `cn` 那段。
+                self._auto_queue = []
+            # 🔴 主连要补的周期**不能只跟界面勾的**（11-17 的 IF 就是这么停的）。
+            # **三个周期全补，日线排第一**：
+            #   · 1d 不补 ⇒ 交易日历（`tqstore.calendar()` 从 1d 表推）跟着停，
+            #     洞检测和策略端的缺口闸全靠它；
+            #   · 排第一是为了先刷日历，再拿新日历去对账 1h/5m；
+            #   · 15m/30m 由 5m 合并、2h/4h 由 1h 合并，补三个源周期就全覆盖。
             # 17:00 那条「日线（期货 + 美股）」**不写这个库** —— 它走 Tushare
             # 落 `data_futures/*.csv`，是回测/因子用的另一份数据，别指望它。
             period = "1d"
             periods = list(TQ_SOURCE_PERIODS)
             days = 1
-            contracts = False
+            contracts = True
             edb = False
-            options = False
+            options = True
+            # 新挂牌合约在 `write_contracts` 里从 `days` 起下（已有数据的按库尾
+            # 续），定时用 1 天会让「今天刚上市」的合约只有一根，展期曲线当天
+            # 就断。给 30 天：只影响 last 为空的那几个合约，代价很小。
+            contract_days = 30
         else:
             self._auto_run = False
             self._auto_queue = []       # 手动跑一趟就别再接着排定时的那几个市场
             period = "1d"
-            # 手动也补三个周期（用户 11-17 16:17 要求）：以前「界面选什么就补
-            # 什么」，选着 1h 点「开始补充」，5m 那半边库就一直是旧的，而日志
-            # 只报这一轮写了多少行 —— 看不出另一半根本没碰。
-            periods = list(TQ_SOURCE_PERIODS)
+            periods = self._checked_periods()
+            if not periods:
+                self._log("！一个周期都没勾（日线 / 1 小时 / 5 分钟至少选一个），没有启动。")
+                return
             days = int(self.cb_tq_range.currentData() or 7300)
             contracts = self.chk_tq_contracts.isChecked()
             edb = self.chk_tq_edb.isChecked()
             options = self.chk_tq_options.isChecked()
+            contract_days = 0           # 0 = 跟 `days`（手动那条用同一个回溯区间）
         self._tq_worker = TqWorker(period, days, contracts=contracts,
                                    edb=edb, options=options,
                                    # **切换表每轮都真刷**（手动、定时一样），不再按
@@ -2695,7 +2830,8 @@ class DataPage(QWidget):
                                    # 09:00 之后才暴露），那一根 −10% 的假跳空就
                                    # 得等到第二天才修。`update_switch` 只给**表里
                                    # 没有的**换月取价，日常几秒，扛得住每天刷。
-                                   force_switch=True, periods=periods)
+                                   force_switch=True, periods=periods,
+                                   contract_days=contract_days)
         self._tq_thread = QThread(self)
         self._tq_worker.moveToThread(self._tq_thread)
         self._tq_thread.started.connect(self._tq_worker.run)
@@ -2712,7 +2848,8 @@ class DataPage(QWidget):
         self.lbl_upd.setVisible(True)
         self.lbl_upd.setText(f"准备从天勤补 {span_lab}…")
         if auto:
-            self._log(f"—— 天勤 {span_lab}：切换表 → 主连（库尾 → 现在）→ 复权因子")
+            self._log(f"—— 天勤 {span_lab}：切换表 → 主连（库尾 → 现在）→ "
+                      "真实合约 + 期权（强制）→ 复权因子")
         else:
             span = self.cb_tq_range.currentText()
             self._log(
@@ -2772,8 +2909,9 @@ class DataPage(QWidget):
         # 而真正变了的 cn 反而没人管。
         self.data_changed.emit("cn")
         # 有品种没下全就弹一下：跑几小时的下载用户未必盯着 label 看，而缺的那几个
-        # 合约正是展期因子断掉的地方
-        if "没下全" in text:
+        # 合约正是展期因子断掉的地方。**定时那条不弹** —— 15:30 多半没人看着，
+        # 模态框会一直挂在屏幕上（现在定时强制补真实合约，这一条更容易命中）。
+        if "没下全" in text and not self._auto_run:
             QMessageBox.information(self, "天勤补齐", text)
 
     def _on_update_failed(self, message: str) -> None:
@@ -2796,13 +2934,11 @@ class DataPage(QWidget):
             if w is not None:
                 w.deleteLater()
                 setattr(self, attr, None)
-        # 定时任务还有下一步：**同日程里串行的下一件事**（宏观 → 基本面）。
-        # 放在市场队列之前判断 —— 两者不会同时存在，但先判链能少一次分支。
-        if self._auto_run and self._auto_chain:
-            step = self._auto_chain.pop(0)
-            if step == "edb":
-                self._start_edb(auto=True, keep_key=True)
-                return
+        # 定时任务还有下一步：**同日程里串行的下一件事**（宏观 → 基本面、
+        # 盘后 天勤 → Tushare）。放在市场队列之前判断 —— 两者不会同时存在，
+        # 但先判链能少一次分支。
+        if self._auto_run and self._auto_advance():
+            return
         # 定时任务还有下一个市场（日线那条是期货 → 美股）：接着起，
         # 按钮和进度条保持「忙」的样子，别让用户以为跑完了又点一次
         if self._auto_run and self._auto_queue:

@@ -27,7 +27,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -619,6 +619,147 @@ def update_futures(
     res.last_date = max(ends) if ends else ""
     res.elapsed = time.time() - t0
     _report(progress, total, total, "完成")
+    return res
+
+
+#: 盘后「等 Tushare 发布当日日线」的总预算（秒）。
+#:
+#: 2026-12-03 实测：15:30 那道定时跑完，96 个 CSV 的最新日期**全是 12-02**；
+#: 16:20 再手工查 RB/T/IF，12-03 的行都已经有了。也就是说当日行比收盘晚
+#: 半小时到一个半小时才发布，而 `update_futures` 把「今天还没数据」当成正常
+#: 增量（`new.empty → continue`）静默过了 —— 于是「每天收盘后补一次」的结果
+#: 是库尾永远停在 T-1，衍生数据（`pending_days` 拿 CSV 的日期当交易日历）
+#: 也跟着少一天。用户看到的就是「补过了，今天还是没有」。
+WAIT_TODAY_SEC = 900
+
+#: 退避阶梯（秒）。发布是「整批出现」的，越往后越可能是真没发布/节假日，
+#: 所以间隔递增；总预算由 `WAIT_TODAY_SEC` 收口。
+_WAIT_STEPS = (60, 120, 240, 480)
+
+
+def _lagging_symbols(data_dir: str, today: str) -> list[str]:
+    """CSV 最新日期还没到 `today` 的标的，`["RB_SHFE", …]` 形式。
+
+    只读 `date` 一列：96 个文件、每个几千行，亚秒级；比再问一遍 Tushare
+    「今天有没有」便宜得多，也不会因为某只票停牌/摘牌就误判整天没发布。
+    """
+    out: list[str] = []
+    try:
+        names = os.listdir(data_dir)
+    except OSError:
+        return out
+    for fn in names:
+        if not fn.endswith(".csv") or fn.startswith("_"):
+            continue
+        try:
+            df = pd.read_csv(os.path.join(data_dir, fn), usecols=["date"])
+        except Exception:      # noqa: BLE001 - 单个坏文件不该让整轮判不出来
+            continue
+        if df.empty:
+            continue
+        if str(df["date"].max())[:10] < today:
+            out.append(fn[:-4].upper())
+    return out
+
+
+def update_futures_wait_today(
+    data_dir: str | None = None,
+    range_key: str = "1m",
+    wait_sec: float = WAIT_TODAY_SEC,
+    progress=None,
+    cancel=None,
+) -> UpdateResult:
+    """盘后补数：一直补到**今天**，不是「跑一次、停在 T-1」。
+
+    与 `update_futures` 的唯一区别是收尾：跑完看一眼库尾，没到今天就在
+    `wait_sec` 预算内退避重试，**只重下落后的那几个品种**
+    （`update_futures(symbols=…)`，增量只请求尾部两天，代价很小）。
+
+    三条边界：
+
+    - **非交易日不空等**：`daylimit.trading_day()` 会把周六周日顺延到周一，
+      算出来不等于今天日期就说明今天不是交易日，直接返回；
+    - **收盘前不假装有数据**：今天还没收盘时 Tushare 当然没有当日行，但这条
+      只给盘后日程用（GUI 里 `wait_today>0` 的调用点都是 15:15 之后），
+      预算用完会写一条 note 说明「本轮停在 X」，不静默；
+    - **取消随时生效**：等待用 1 秒切片轮询 `cancel()`，用户点「取消」不必
+      等满 15 分钟。
+    """
+    t0 = time.time()
+    res = update_futures(data_dir, range_key, progress=progress, cancel=cancel)
+    if wait_sec <= 0 or res.cancelled:
+        return res
+
+    today = date.today().isoformat()
+    root = data_dir or resolve_data_dir("cn")
+
+    from .daylimit import trading_day
+
+    if trading_day() != today:
+        res.notes.append(f"今天不是交易日（{today}），不做盘后等待")
+        return res
+    # 收盘前等也没用：当日日线要收盘后才有。**15:15 是国债期货的收盘时刻**
+    # （商品 15:00、股指 15:00），过了它日盘才算全部结束。
+    from datetime import time as _time
+    if datetime.now().time() < _time(15, 15):
+        res.notes.append("还没到日盘收盘（商品 15:00 / 国债 15:15），不等当日日线")
+        return res
+    if str(res.last_date or "")[:10] >= today:
+        return res
+
+    deadline = t0 + float(wait_sec)
+    tries = 0
+    while time.time() < deadline:
+        if _cancelled(cancel):
+            res.cancelled = True
+            break
+        delay = min(_WAIT_STEPS[min(tries, len(_WAIT_STEPS) - 1)],
+                    max(1.0, deadline - time.time()))
+        left = delay
+        while left > 0:
+            if _cancelled(cancel):
+                res.cancelled = True
+                break
+            time.sleep(min(1.0, left))
+            left -= 1.0
+        if res.cancelled:
+            break
+        lag = _lagging_symbols(root, today)
+        if not lag:
+            break
+        tries += 1
+        _report(progress, 0, 0,
+                f"Tushare 当日日线还没发布（{len(lag)} 个品种停在 "
+                f"{res.last_date or '—'}），第 {tries} 次重试…")
+        try:
+            more = update_futures(root, range_key, progress=None, cancel=cancel,
+                                  symbols=lag)
+        except FileNotFoundError as exc:
+            # 过滤后的标的在清单里一个都没有（CSV 有、manifest 没记）时它会抛。
+            # 这一轮**主数据已经落盘了**，不能因为重试没得跑就把整轮判失败。
+            res.notes.append(f"重试跳过：{exc}")
+            break
+        except Exception as exc:      # noqa: BLE001
+            res.notes.append(f"重试失败（{type(exc).__name__}: {str(exc)[:80]}）")
+            break
+        res.added += more.added
+        res.ok = more.ok
+        res.failed = more.failed
+        for one in more.errors or []:
+            if one not in res.errors:
+                res.errors.append(one)
+        if str(more.last_date or "") > str(res.last_date or ""):
+            res.last_date = more.last_date
+        if str(res.last_date or "")[:10] >= today:
+            res.notes.append(
+                f"等 Tushare 发布当日日线：第 {tries} 次重试后已到 {res.last_date}")
+            break
+
+    if not res.cancelled and str(res.last_date or "")[:10] < today:
+        res.notes.append(
+            f"今天（{today}）的日线 Tushare 还没发布，本轮停在 "
+            f"{res.last_date or '—'}；下次到点会再补")
+    res.elapsed = time.time() - t0
     return res
 
 

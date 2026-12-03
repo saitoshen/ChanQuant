@@ -13242,8 +13242,10 @@ def _run() -> tuple[bool, list[str]]:
             opt_range_ok = False
             opt_range_info = f"{type(_exc).__name__}: {_exc}"
 
-        # 定时日程必须还是五条，且「宏观 / 基本面 / 天勤」这三条**不是补 CSV** 的
-        # 要各自带着 `macro` / `edb` / `tq` 标、`range` 置 None。
+        # 日程必须是三条，且「宏观 / 基本面」这条**不是补 CSV** 的要带着
+        # `macro` / `edb` 标、`range` 置 None；盘后的 `aux` 要把天勤那套挂进
+        # `chain`（12-03 合并：原来独立的 15:50 天勤日程已删，切换表只有
+        # TqWorker 会刷，漏了这一步就再也没人刷切换表）。
         # 漏掉或并回市场队列的后果是静默的：界面上勾着「每天补基本面」，到点
         # `_start_auto_next()` 却拿 `UpdateWorker` 去补期货 CSV，edb.duckdb
         # 一行不涨、也不报错。这条断言就是防它被谁合并回去。
@@ -13254,7 +13256,7 @@ def _run() -> tuple[bool, list[str]]:
             _keys = [j["key"] for j in _jobs]
             _bad = []
             for _j in _jobs:
-                _flags = [f for f in ("macro", "edb", "tq") if _j.get(f)]
+                _flags = [f for f in ("macro", "edb") if _j.get(f)]
                 if _j["key"] == "macro":
                     # 宏观 + 基本面**一条日程**（用户 11-17 17:01 要求合并），
                     # 两个时刻都要在，串行链也要在 —— 少了 `chain` 就只跑宏观，
@@ -13265,19 +13267,21 @@ def _run() -> tuple[bool, list[str]]:
                         _bad.append("宏观日程不是两个时刻")
                     if "edb" not in (_j.get("chain") or []):
                         _bad.append("宏观日程没有 edb 串行链")
-                elif _j["key"] == "tq":
-                    if _flags != ["tq"]:
-                        _bad.append(f"tq 标记是 {_flags}")
-                    if len(_j.get("times") or []) != 1:
-                        _bad.append("天勤日程时刻数不对")
                 else:
                     if _flags:
                         _bad.append(f"{_j['key']} 多带了标记")
                     if len(_j.get("times") or []) != 1:
                         _bad.append(f"{_j['key']} 时刻数不对")
-                if _j["key"] in ("macro", "tq") and _j.get("range") is not None:
+                if _j["key"] == "macro" and _j.get("range") is not None:
                     _bad.append(f"{_j['key']} 不该有区间")
-            auto_jobs_ok = _keys == ["aux", "daily", "macro", "tq"] and not _bad
+            _aux = next((j for j in _jobs if j["key"] == "aux"), {})
+            # 顺序也是判据：天勤在前（15:15 之后当日 bar 就齐了、几乎不等），
+            # Tushare 在后（要等当日日线发布）。反过来天勤那半段会陪着等十几分钟。
+            if (_aux.get("chain") or []) != ["tq", "cn"]:
+                _bad.append(f"盘后链是 {_aux.get('chain')}（应为 天勤 → Tushare）")
+            if not _aux.get("wait_today"):
+                _bad.append("盘后日程没等 Tushare 发布当日日线（会一直停在 T-1）")
+            auto_jobs_ok = _keys == ["aux", "daily", "macro"] and not _bad
             auto_jobs_info = " / ".join(_keys) + ("；" + "、".join(_bad) if _bad else "")
         except Exception as _exc:      # noqa: BLE001
             auto_jobs_ok = False
@@ -13334,8 +13338,14 @@ def _run() -> tuple[bool, list[str]]:
             if list(_dp2.TQ_OPT_PERIODS) != ["1d"]:
                 _bad.append(f"期权周期是 {_dp2.TQ_OPT_PERIODS}")
             _st = _inspect.getsource(_dp2.DataPage._start_tq)
-            if _st.count("TQ_SOURCE_PERIODS") < 2:
-                _bad.append("定时/手动没有都按三周期走")
+            # 12-03 起两条口径分开：定时那条**强制**三周期 + 真实合约 + 期权
+            # （不看界面勾选），手动那条按用户勾的周期走。
+            if "periods = list(TQ_SOURCE_PERIODS)" not in _st:
+                _bad.append("定时没有强制三周期")
+            if "contracts = True" not in _st or "options = True" not in _st:
+                _bad.append("定时没有强制真实合约/期权")
+            if "_checked_periods()" not in _st:
+                _bad.append("手动没按勾选周期走（分拆补会失效）")
             if "force_switch=True" not in _st:
                 _bad.append("切换表没做到每轮真刷（同一天手动补过就跳过）")
             _run2 = _inspect.getsource(_dp2.TqWorker.run)
@@ -13352,10 +13362,13 @@ def _run() -> tuple[bool, list[str]]:
             tq_periods_info = f"{type(_exc).__name__}: {_exc}"
 
         def _form_order_ok(d) -> bool:
-            """「开始补充」必须紧跟在下载项之后，成本和定时不许混进来。
+            """「开始补充」必须紧跟在下载项之后，成本和定时不许混进来；
+            「合成方式 / 实时补数天数」必须在它**下面**。
 
-            以前它压在「每日自动补充」和「交易成本」两段下面，看着像「把定时
-            和成本一起提交」，点下去却只补数据。这条断言防的就是它被搬回去。
+            前一条防的是按钮被压在「每日自动补充」和「交易成本」两段下面，
+            看着像「把定时和成本一起提交」，点下去却只补数据。
+            后一条是 12-03 用户的要求：这两项是读取端口径（都要重启才生效），
+            夹在「周期」和「区间」中间会被当成补数参数 —— 改完点按钮什么也没变。
             """
             lay = d.form_card.layout()
             idx = {}
@@ -13369,6 +13382,20 @@ def _run() -> tuple[bool, list[str]]:
             # 期权勾选必须在按钮前面（同一张卡里）
             if idx.get(d.chk_upd_options, 10 ** 6) > i_btn:
                 return False
+            # 三个周期勾必须在按钮前面（它们决定这一轮补什么）。它们装在一个
+            # 横向子布局里，`itemAt(i).widget()` 拿不到 —— 按子布局的序号比。
+            i_per = None
+            for i in range(lay.count()):
+                it = lay.itemAt(i)
+                sub = it.layout() if it is not None else None
+                if sub is not None and sub.indexOf(d.chk_periods["1d"]) >= 0:
+                    i_per = i
+            if i_per is None or i_per > i_btn:
+                return False
+            # 合成方式 / 实时补数天数必须在按钮**后面**
+            for w in (d.cb_resample, d.cb_live_days):
+                if w in idx and idx[w] < i_btn:
+                    return False
             # 成本 / 定时一个都不许留在数据源卡里
             for w in (d.chk_auto, d.chk_daily, d.cb_cost, d.lbl_cost):
                 if w in idx:
@@ -13385,10 +13412,11 @@ def _run() -> tuple[bool, list[str]]:
             return clay.indexOf(d.btn_update) < 0
 
         def _sched_ok(d) -> bool:
-            """两条每日补充日程要和**存盘的那份**一致。
+            """每日补充日程要和**存盘的那份**一致。
 
             早先这里写死「默认不勾 / 15:30 / 17:00」—— 用户把每日补充打开之后
             自检就必红，可那是用户设置，不是代码坏了。没存过盘才该是默认值。
+            天勤那条 12-03 并进了 `aux` 的 chain，不再单独比。
             """
             try:
                 with open(d._auto_path(), encoding="utf-8") as fh:
@@ -13404,8 +13432,6 @@ def _run() -> tuple[bool, list[str]]:
                 # 是 `time` 和 `time2` 两个键
                 ("macro", d.chk_macro_auto,
                  [d.time_macro_auto, d.time_macro_auto2], None),
-                # 天勤那条没有区间下拉（`range` 存的是 null），只比勾选和时刻
-                ("tq", d.chk_tq_auto, [d.time_tq_auto], None),
             ):
                 one = saved.get(key) or {}
                 if bool(one.get("enabled", False)) != chk.isChecked():
@@ -13439,28 +13465,27 @@ def _run() -> tuple[bool, list[str]]:
             and dp.stock_card.isHidden() == (dp.market != "cn_stock")
             and dp.form_card.isHidden() == (dp.market == "cn_stock")
             # 周期 / 回溯区间 / 真实合约只属于天勤那一路
-            and dp.cb_period.isHidden() == tq_vis
+            # 周期是三个独立的勾（12-03 起可分开补），天勤那一路才显示
+            and len(dp.chk_periods) == 3
+            and all(cb.isHidden() == tq_vis for cb in dp.chk_periods.values())
             and dp.cb_tq_range.isHidden() == tq_vis
             and dp.chk_tq_contracts.isHidden() == tq_vis
             and dp.chk_upd_contracts.isHidden() == (is_us or src_tq)
             and dp.chk_upd_options.isHidden() == (is_us or src_tq)
             and not dp.chk_upd_contracts.isChecked()
             and not dp.chk_upd_options.isChecked()
-            # 每日定时补充：几条日程（衍生 / 日线 / 宏观 / 基本面 / 天勤）的控件
+            # 每日定时补充：几条日程（盘后全量 / 日线 / 宏观 + 基本面）的控件
             # 都在、默认不勾（不能让用户装完就被自动跑一次几十分钟的下载），
-            # 市场那两条的区间都是「近 1 天 / 近 1 周」两档
+            # 市场那两条的区间都是「近 1 天 / 近 1 周」两档。
+            # 天勤那条 12-03 并进了盘后全量的 chain，界面上不该再有第二个开关 ——
+            # 留着就是两套判据，用户会以为它还在单独跑。
             and hasattr(dp, "chk_auto")
             and hasattr(dp, "time_auto")
             and hasattr(dp, "cb_auto_range")
             and hasattr(dp, "chk_daily")
             and hasattr(dp, "time_daily")
             and hasattr(dp, "cb_daily_range")
-            # 天勤那条（切换表 → 主连 → 复权）也要有开关和时刻。
-            # **不许断言它「默认没勾」**：用户打开定时之后自检就必红 —— 那是
-            # 设置，不是代码坏了。真正的判据是「界面上和存盘的一致」，在
-            # `_sched_ok()` 里比。
-            and hasattr(dp, "chk_tq_auto")
-            and hasattr(dp, "time_tq_auto")
+            and not hasattr(dp, "chk_tq_auto")
             and dp.cb_auto_range.count() == 2
             and dp.cb_daily_range.count() == 2
             and _sched_ok(dp)
