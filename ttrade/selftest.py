@@ -2540,6 +2540,63 @@ def _run() -> tuple[bool, list[str]]:
 
     check("截面逐笔金额口径", _cross_trade_money)
 
+    def _market_order_kwargs() -> str:
+        """天勤那条路的**市价单**怎么写（2026-12-03 用户报「IC2612 不支持市价单」）。
+
+        根因不在交易所，在旧版 `tqsdk/api.py`：`limit_price is None` 这条分支把
+        中金所 / 上期所 / 上期能源 / 上交所 / 深交所**客户端写死拒掉**。交易所
+        早就支持市价了（用户：「这些交易所应该支持市价单了」），只能换等价写法：
+
+            中金所        limit_price="BEST"（天勤只允许这一家这么写）
+            上期 / 能源   对手价 + advanced="FAK"（立即成交、剩余撤销）
+            大商所 / 郑商所 / 广期所   不传 limit_price（原生 ANY + IOC）
+        """
+        from types import SimpleNamespace as NS
+
+        from ttrade import tqlive as TL
+
+        class Q(dict):
+            pass
+
+        class Api:
+            def __init__(self, q):
+                self.q = q
+
+            def get_quote(self, _sym):
+                return self.q
+
+        live = object.__new__(TL.LiveHub)
+        live.api = Api(Q(ask_price1=6588.6, bid_price1=6588.4,
+                         upper_limit=7200.0, lower_limit=6000.0,
+                         ins_class="FUTURE"))
+
+        got = live._market_kwargs("CFFEX.IC2612", "BUY")
+        if got.get("limit_price") != "BEST":
+            raise RuntimeError(f"中金所没走 BEST：{got}")
+        got = live._market_kwargs("SHFE.rb2701", "BUY")
+        if got.get("limit_price") != 6588.6 or got.get("advanced") != "FAK":
+            raise RuntimeError(f"上期所买没走对手价+FAK：{got}")
+        got = live._market_kwargs("SHFE.rb2701", "SELL")
+        if got.get("limit_price") != 6588.4:
+            raise RuntimeError(f"上期所卖该用买一价：{got}")
+        if live._market_kwargs("INE.lu2702", "BUY").get("advanced") != "FAK":
+            raise RuntimeError("能源所没走 FAK")
+        for sym in ("DCE.i2601", "CZCE.SA601", "GFEX.lc2701"):
+            if live._market_kwargs(sym, "BUY"):
+                raise RuntimeError(f"{sym} 该走原生市价（不传 limit_price）")
+
+        live.api = Api(Q())                       # 盘口还没到
+        try:
+            live._market_kwargs("SHFE.rb2701", "BUY")
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("没有盘口居然还算出了市价单价格")
+        return ("中金所 BEST / 上期+能源 对手价+FAK / 大商郑商广期 原生市价 / "
+                "没盘口就拒（等下一 tick）")
+
+    check("天勤市价单：按交易所给等价写法", _market_order_kwargs)
+
     def _smartsheet_rows() -> str:
         """企业微信智能表格：LiveState → 三张表的行（2026-12-03）。
 

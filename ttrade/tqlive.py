@@ -878,6 +878,26 @@ def est_commission(trades, mult_of=None, exchange_of=None,
     return trades
 
 
+def _qnum(q, name: str, default: float = 0.0) -> float:
+    """从天勤的 quote 里取一个数 —— 它既是 dict 子类也带属性，两种都试。
+
+    `LiveHub._num()` 只走 `getattr`，对纯 dict 的报价会一律返回 0，市价单就
+    退化成「盘口还没到」。
+    """
+    v = None
+    try:
+        v = q.get(name)          # 天勤 quote 是 dict 子类
+    except Exception:                                # noqa: BLE001
+        v = None
+    if v is None:
+        v = getattr(q, name, None)
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return default
+    return default if (x != x) else x                # NaN → default
+
+
 @dataclass
 class LiveState:
     """一次快照，界面拿去直接刷控件。全是普通 dict/list，不持有天勤对象。
@@ -1746,6 +1766,9 @@ class LiveHub:
         kwargs = {}
         if limit_price is not None and limit_price > 0:
             kwargs["limit_price"] = float(limit_price)
+        else:
+            # 市价单：**按交易所给这个版本的天勤能接受的写法**
+            kwargs.update(self._market_kwargs(symbol, direction))
         if len(self._accs) > 1:
             kwargs["account"] = self._acc_obj(account)
         order = self.api.insert_order(
@@ -1753,6 +1776,52 @@ class LiveHub:
         )
         self._order_book[order.order_id] = order
         return order.order_id
+
+    def _market_kwargs(self, symbol: str, direction: str) -> dict:
+        """市价单的参数 —— 天勤（这个版本）对「市价」的支持是**按交易所分档**的。
+
+        `tqsdk/api.py` 里 `limit_price is None` 这条分支写死了：
+        中金所 / 上期所 / 上期能源 / 上交所 / 深交所 **一律拒**（客户端拦，不是
+        交易所拦），大商所期权也拒。用户 2026-12-03 反馈「这些交易所现在都支持
+        市价单了」—— 对的，交易所支持，但**旧版 TqSdk 的客户端校验不认**，所以
+        只能换成各所对应的等价写法：
+
+        | 交易所 | 写法 | 语义 |
+        |---|---|---|
+        | 中金所 | `limit_price="BEST"` + IOC | 市价（最优价），天勤支持 |
+        | 上期 / 能源 | 对手价 + `advanced="FAK"` | 立即成交、剩余撤销 = 市价 |
+        | 大商所 / 郑商所 / 广期所 | 不传 `limit_price` | 原生市价（ANY + IOC）|
+
+        对手价取不到（盘口还没订上、全是 NaN）就抛 —— 宁可让引擎「等盘口」
+        （`strategy_runner` 会重试），也不能拿 0 当价格发出去。
+        """
+        ex = symbols_info.contract_product(str(symbol or ""))[1]
+        if ex == "CFFEX":
+            return {"limit_price": "BEST"}       # 天勤只允许中金所这么写
+        if ex in ("SHFE", "INE"):
+            q = {}
+            try:
+                q = self.api.get_quote(symbol) or {}
+            except Exception:                        # noqa: BLE001
+                q = {}
+            buy = str(direction or "").upper() == "BUY"
+            px = _qnum(q, "ask_price1" if buy else "bid_price1")
+            if not (px and px > 0):                  # 退化到涨跌停价（仍是"必定成交"）
+                px = _qnum(q, "upper_limit" if buy else "lower_limit")
+            if not (px and px > 0):
+                raise ValueError(f"{symbol} 盘口还没到，市价单先不发（等下一个 tick）")
+            return {"limit_price": float(px), "advanced": "FAK"}
+        if ex == "DCE":
+            try:
+                q = self.api.get_quote(symbol) or {}
+                if str(q.get("ins_class") or "").upper().endswith("OPTION"):
+                    raise ValueError(
+                        f"{symbol} 是大商所期权，天勤不收市价单：请指定价格")
+            except ValueError:
+                raise
+            except Exception:                        # noqa: BLE001
+                pass
+        return {}                                    # 原生市价（ANY + IOC）
 
     @staticmethod
     def _stock_side(symbol: str, direction: str, offset: str) -> tuple[str, str]:
