@@ -827,6 +827,8 @@ class DataPage(QWidget):
         self.market_label = "美股"
         self.market_dir = ""
         self._user_picked = False
+        # 数据源是否由用户亲手选过（`_apply_market` 据此决定要不要按市场切默认值）
+        self._src_picked = False
         self._upd_worker: UpdateWorker | None = None
         self._upd_thread: QThread | None = None
         self._tq_worker: TqWorker | None = None
@@ -875,8 +877,25 @@ class DataPage(QWidget):
         self.market_label = label
         self.market_dir = data_dir
         self.lbl_market.setText(f"当前市场：{label}")
+        # 默认数据源跟着市场走（用户 2026-12-03 要求的「打开默认选项」）：
+        # 国内期货 / A 股的日常补数走天勤（日线 + 分钟线），美股只有 Tushare ——
+        # 天勤那条路根本没有美股，写死任何一个都会在另一半场景里被 `_sync_controls`
+        # 当场切回去，还留一句莫名其妙的话。
+        # 🔴 只在**用户没亲手选过**的时候切：他选 Tushare 补过一次期货之后，
+        # 切一下市场就被改回天勤，那叫抢方向盘。
+        if hasattr(self, "cb_source") and not self._src_picked:
+            want = SRC_TUSHARE if market == "us" else SRC_TQ
+            i = self.cb_source.findData(want)
+            if i >= 0 and self.cb_source.currentIndex() != i:
+                self.cb_source.blockSignals(True)
+                self.cb_source.setCurrentIndex(i)
+                self.cb_source.blockSignals(False)
         self._sync_controls()
         self._sync_stock_card()
+
+    def _on_src_picked(self, *_args) -> None:
+        """用户亲手选过数据源：之后不再按市场自动切。"""
+        self._src_picked = True
 
     def _on_market_radio(self, market: str) -> None:
         info = self._markets.get(market) or {}
@@ -983,7 +1002,12 @@ class DataPage(QWidget):
         self.chk_sheet.setToolTip(
             "把实盘持仓 / 逐笔成交 / 当日盈亏推到企业微信智能表格。\n"
             "数据来自**交易页已经连着的那条会话**，不另开 CTP 登录。\n"
-            "链接与字段 ID 在同目录的 smartsheet.json（「打开配置」可直接改）。")
+            "链接与字段 ID 在同目录的 smartsheet.json（「打开配置」可直接改）。\n\n"
+            "只在 09:00–15:15 与 21:00–02:30 推（其余时段跳过）：非交易时段反复\n"
+            "读账户会把 SimNow 的登录挤掉 —— 同一投资者只让先来的会话查持仓。\n"
+            "账户没登录 / 权益还没回来时也不推，两条一起当保险。\n"
+            "手动点「立即推送」在时段外照推，但数值按 0，不会把几小时前的\n"
+            "仓位和盈亏当成现在。")
         lay.addWidget(self.chk_sheet)
 
         lay.addWidget(QLabel("账户"))
@@ -1080,24 +1104,43 @@ class DataPage(QWidget):
             self._log(f"打不开配置文件：{exc}（路径：{path}）")
 
     def _sheet_push(self, manual: bool = False) -> None:
-        """推一次。**不抛异常**：失败只写状态行，别把界面打挂。"""
+        """推一次。**不抛异常**：失败只写状态行，别把界面打挂。
+
+        两道保险（用户 2026-12-03）：
+
+        1. **时段**：只在 09:00–15:15 与 21:00–02:30 之间推。非交易时段反复去读
+           账户会把 SimNow 的登录挤掉（同一投资者只让先来的会话查持仓/资金）。
+           自动那条在时段外**直接跳过**；手动那条人在跟前、明确要推，就照推，
+           但数值一律按 0 —— 表格上不会把几小时前的仓位和盈亏当成现在。
+        2. **登录**：账户没登录 / 权益还没回（首帧 NaN）就不推，自动手动都一样。
+           拿一份旧快照推上去，表格看着正常，其实仓位早变了。
+        """
         if self._live_provider is None:
             if manual:
                 self._log("智能表格：主窗口还没接上交易页的数据源")
             return
+        in_win = smartsheet.in_push_window()
+        if not manual and not in_win:
+            self.lbl_sheet.setText(
+                f"非推送时段（{smartsheet.push_window_text()}），本轮跳过")
+            return
         try:
             state = self._live_provider()
             name, by = smartsheet.pick_account(state, self._sheet_cfg.get("account"))
-            if not by:
-                self.lbl_sheet.setText("交易页没有已登录的账户")
+            ready, why = smartsheet.account_ready(by)
+            if not ready or not bool(getattr(state, "connected", True)):
+                why = why or "账户未连接"
+                self.lbl_sheet.setText(f"{why}，本轮不推")
                 if manual:
-                    self._log("智能表格：交易页没有已登录的账户，先登录再点")
+                    self._log(f"智能表格：{why}，本轮不推")
                 return
-            res = smartsheet.push(by, self._sheet_cfg)
+            res = smartsheet.push(by, self._sheet_cfg, zero_numbers=not in_win)
             stamp = datetime.now().strftime("%H:%M:%S")
-            self.lbl_sheet.setText(f"{stamp} · {name} · {smartsheet.summary_line(res)}")
+            tail = "（非推送时段，数值按 0）" if not in_win else ""
+            self.lbl_sheet.setText(
+                f"{stamp} · {name} · {smartsheet.summary_line(res)}{tail}")
             if manual or res.get("error"):
-                self._log(f"智能表格 {stamp}：{name} {smartsheet.summary_line(res)}")
+                self._log(f"智能表格 {stamp}：{name} {smartsheet.summary_line(res)}{tail}")
         except Exception as exc:                       # noqa: BLE001
             self.lbl_sheet.setText(f"推送失败：{type(exc).__name__}: {exc}")
             self._log(f"智能表格推送失败：{type(exc).__name__}: {exc}")
@@ -1109,6 +1152,12 @@ class DataPage(QWidget):
             return
         if self._live_provider is None:
             self.lbl_sheet.setText("等交易页连上账户…")
+            return
+        # 时段外要明说「在休息」：否则状态行一直停在上一轮的时刻（比如 17:06），
+        # 用户会以为它还在每分钟推，实际已经被拦住了。
+        if not smartsheet.in_push_window():
+            self.lbl_sheet.setText(
+                f"已启用 · 非推送时段（{smartsheet.push_window_text()}），跳过推送")
             return
         self.lbl_sheet.setText("已启用，等待下一轮推送…")
 
@@ -1432,6 +1481,9 @@ class DataPage(QWidget):
         self.cb_source.addItem("Tushare · 日线", SRC_TUSHARE)
         self.cb_source.addItem("天勤 TqSdk · 日线 / 分钟线", SRC_TQ)
         self.cb_source.currentIndexChanged.connect(self._sync_controls)
+        # 只有**用户亲手选**才算「他选过了」。`currentIndexChanged` 程序调用也会发，
+        # 用它当判据的话一次 `_apply_market` 就锁死，之后再切市场也不跟着换了。
+        self.cb_source.activated.connect(self._on_src_picked)
         lay.addWidget(self.cb_source)
 
         # 现在装的是哪个天勤库。轻量库只含主连，用户看不到这句就会以为
@@ -1454,9 +1506,11 @@ class DataPage(QWidget):
         self.chk_periods: dict[str, QCheckBox] = {}
         row_per = QHBoxLayout()
         row_per.setSpacing(10)
+        # 默认只勾日线（用户 2026-12-03 指定的打开默认值）：日线几十秒就跑完，
+        # 是每天都要的那一份；1h / 5m 按需再勾。定时那条不看这里，它固定补三个。
         for _p, _lab in TQ_PERIODS:
             cb = QCheckBox(_lab)
-            cb.setChecked(True)
+            cb.setChecked(_p == "1d")
             cb.setToolTip(
                 f"补{_lab}的主连（勾了「真实合约」的话，真实合约也只补这几个周期）。\n"
                 + ("日线还兼作**交易日历**的来源：不补它，缺天检测和策略端的缺口闸"
@@ -1489,7 +1543,9 @@ class DataPage(QWidget):
         self.cb_tq_range = QComboBox()
         for days, label in TQ_RANGES:
             self.cb_tq_range.addItem(label, days)
-        self.cb_tq_range.setCurrentIndex(len(TQ_RANGES) - 1)
+        # 默认「近 1 周」（用户 2026-12-03）：日常补的是增量，库尾往前一周足够
+        # 接上「漏跑几天」的缺口。「近 20 年」是首次回填用的，别当默认。
+        self.cb_tq_range.setCurrentIndex(self.cb_tq_range.findData(7))
         self.cb_tq_range.setToolTip(
             "只补这一段，库里已有的部分不会重下。\n"
             "主连、真实合约、**期权**共用这一个区间 —— 选「近 1 天」，期权也只补\n"
@@ -1515,7 +1571,9 @@ class DataPage(QWidget):
         # 利润都是按品种走的，补 5m 的时候顺带刷一遍也只需要几秒，所以放在
         # 周期选择器外面，任何周期下都能勾。
         self.chk_tq_edb = QCheckBox("一并更新基本面（EDB：现货价 / 仓单 / 库存 / 交割量 / 利润）")
-        self.chk_tq_edb.setChecked(True)
+        # 默认不勾（用户 2026-12-03 的打开默认值）：EDB 有独立的 08:30 / 20:45
+        # 那条日程在跑，手动补行情时没必要顺带刷一遍。
+        self.chk_tq_edb.setChecked(False)
         self.chk_tq_edb.setToolTip(
             "天勤 EDB 的 243 个基本面指标，写 data_tq/edb.duckdb（和行情库分开）。\n\n"
             "全量约 26 万行、8 MB，第一次 5 秒左右；之后只补最近 30 天的重叠区。\n"
@@ -1528,6 +1586,9 @@ class DataPage(QWidget):
         # 期权。5m 只有中金所三个股指期权（IO/MO/HO）—— 商品期权 5m 十年
         # 是几百 GB，而 5m 期权的用途只有股指日内，没必要全下。
         self.chk_tq_options = QCheckBox("一并更新期权（隐含波动率）")
+        # 默认勾上（用户 2026-12-03 的打开默认值）。默认区间只有近 1 周，期权
+        # 那条链也就几十秒；IV / 偏度 / 曲率那几个因子断了很难一眼看出来。
+        self.chk_tq_options.setChecked(True)
         self.chk_tq_options.setToolTip(
             "从天勤下全部期货期权（商品期权 + 中金所股指期权；ETF 期权不收）的 K 线，\n"
             "算平值 IV / 偏度 / 曲率 / 看跌看涨比，写 data_tq/option.duckdb\n"
@@ -2422,6 +2483,11 @@ class DataPage(QWidget):
     # ---- 执行 ----
 
     def _log(self, text: str) -> None:
+        # 构造过程中也可能走到这里（`_sync_controls` 在 `_build_form` 末尾就会被调
+        # 一次，那时最右栏的日志控件还没建）。写不进去就静默丢掉 —— 为了「天勤在
+        # 美股下不可用」这一句话把启动搞崩，不值。
+        if not hasattr(self, "txt_log"):
+            return
         self.txt_log.appendPlainText(text)
 
     # ---- 每日定时补充 ----
