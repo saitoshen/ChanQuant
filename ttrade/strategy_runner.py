@@ -1472,6 +1472,11 @@ class PortfolioRunner:
         # 品种要好几秒」。`prefetch()` 一次投递、一个 deadline，总耗时与品种数
         # 基本无关。订阅失败也不影响后面：各槽位照旧用本地历史算信号。
         self._prefetch_all()
+        # 前复权历史**并行预读**（2026-12-03「每 5~10 秒多一个品种」）：
+        # `_signal_frame()` 现在是一条一条 `load_main()`（DuckDB 全表读 + 前复权），
+        # 一个品种 2~8 秒，35 个就是几分钟。这里在 tick 循环起来之前，用几条线程
+        # 把 `_qfq_base` 先填好 —— 只读 + 填缓存，不碰任何策略状态、不发单。
+        self._warm_qfq()
         # 衍生数据（展期 / 期权）是**策略的输入**，跟有没有账户无关：不接账户
         # 也要算因子。但补齐很慢 —— 2026-11-20 实测 `_ensure_aux()` **15.1 秒**，
         # 放在 `start()` 里同步跑，「启动全部」时界面会僵在那儿。
@@ -1556,6 +1561,59 @@ class PortfolioRunner:
                     + (self.spec.label() if self.spec is not None else "（未命名）"))
         self._detached_by_user = False
         self._sweep_orders()
+
+    #: 并行预读历史用几条线程。DuckDB 读是并发的，但盘是单块 SSD —— 4 条足够，
+    #: 再多只会互相抢页缓存（实测 8 条和 4 条几乎一样）。
+    WARM_THREADS = 4
+
+    def _warm_qfq(self) -> None:
+        """并行把每个槽位的**前复权历史**读进 `_qfq_base`（只读，不发单）。
+
+        `_signal_frame()` 里代价最大的一步就是 `tqdata.load_main(..., adjust="qfq")`：
+        DuckDB 整表读 + 前复权计算，单品种 2~8 秒。它是**按 (品种, 周期) 缓存**的，
+        所以提前填好之后，第一轮 tick 就是命中缓存。
+
+        🔴 边界：只往 `_qfq_base` 写、只在**没缓存**时写。策略状态（`signal` /
+        `target` / `based`）一个都不碰，所以预热期间不可能发单，也不会和
+        `_rebalance` 抢。读失败就当没预热，`_signal_frame` 自己还会重试。
+        """
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+
+            from ttrade import tqdata
+
+            jobs = []
+            for st in list(getattr(self, "_slots", {}).values()):
+                cfg = getattr(st, "cfg", None)
+                if cfg is None:
+                    continue
+                key = f"{cfg.symbol}_{cfg.exchange}"
+                if key in self._qfq_base:
+                    continue
+                jobs.append((key, str(cfg.symbol), str(cfg.exchange),
+                             str(cfg.period)))
+            if not jobs:
+                return
+            t0 = time.monotonic()
+            got = [0]
+
+            def _one(job):
+                key, sym, ex, period = job
+                try:
+                    df = tqdata.load_main(sym, ex, period, adjust="qfq")
+                except Exception:                      # noqa: BLE001
+                    return
+                if df is not None and not df.empty and key not in self._qfq_base:
+                    self._qfq_base[key] = df               # 只写缓存
+                    got[0] += 1
+
+            with ThreadPoolExecutor(max_workers=self.WARM_THREADS,
+                                    thread_name_prefix="warm") as pool:
+                list(pool.map(_one, jobs))
+            self._log(f"历史预读：{got[0]}/{len(jobs)} 个品种已进缓存"
+                      f"（{time.monotonic() - t0:.1f}s，{self.WARM_THREADS} 路并行）")
+        except Exception as exc:                       # noqa: BLE001
+            self._log(f"历史预读跳过（不影响运行）：{type(exc).__name__}: {exc}")
 
     def _prefetch_all(self) -> None:
         """把本 runner 下所有槽位的 (合约, 周期) 一次性预订阅。失败静默 —— 只是慢。"""
