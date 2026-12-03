@@ -21702,10 +21702,29 @@ def _run() -> tuple[bool, list[str]]:
                 CL._log = old_log
                 shutil.rmtree(tmp, ignore_errors=True)
 
+        # marker 归属（2026-12-03）：重复启动不许动「还在跑那个实例」的 marker。
+        # 这里只钉判据与源码，不真跑 `install()` —— 那个会在这个进程里起一条
+        # 心跳线程、注册 atexit，等于把自检自己变成了另一个「实例」。
+        import os as _os2
+
+        if not CL._pid_alive(_os2.getpid()):
+            raise RuntimeError("`_pid_alive` 连自己的 pid 都判成死的 ⇒ 判据不可用")
+        if CL._pid_alive(999999):
+            raise RuntimeError("`_pid_alive` 把不存在的 pid 判成活的 ⇒ 会永远不报异常")
+        if CL._marker_pid("2026-12-03 18:32:20 pid=27092 tag=gui py=3.14.6") != 27092:
+            raise RuntimeError("`_marker_pid` 取不出 pid")
+        src_i = inspect.getsource(CL.install)
+        if "busy_other" not in src_i or "_OWNS_MARKER" not in src_i:
+            raise RuntimeError("`install` 没判「另一个实例还在跑」⇒ 会改写别人的 marker")
+        if "if not _OWNS_MARKER" not in inspect.getsource(CL.mark_clean_exit):
+            raise RuntimeError("`mark_clean_exit` 会删别人的 marker"
+                               "（在跑那个实例的崩溃检测就断了）")
+
         return ("关窗不再碰 CTP（6 次 0xc0000005 @ thosttraderapi 0x25d9e0 的现场）；"
                 "退出时留引用防 SWIG 析构；正常断开只 Release、绝不 RegisterSpi(None)；"
                 "收尾后 os._exit(0) 跳过解释器 finalize，自检进程放行；"
-                "mark_clean_exit 手删 marker，不再误报「上次异常退出」")
+                "mark_clean_exit 手删 marker，不再误报「上次异常退出」；"
+                "重复启动不动活实例的 marker")
 
     check("关窗不 Release CTP（0xc0000005 的真凶）", _ctp_exit_no_release)
 

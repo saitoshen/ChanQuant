@@ -62,6 +62,9 @@ _THREAD = None
 _STOP = threading.Event()
 #: 上次异常退出的提示（空串 = 正常）
 LAST_EXIT = ""
+#: `logs/run.marker` 是不是**这次进程**写的。重复启动的那个实例读到的是活着的
+#: 另一个实例的 marker，它既不该改那个文件，也不该在退出时删掉（见 `_pid_alive`）。
+_OWNS_MARKER = True
 
 
 def _log(name: str) -> str:
@@ -69,6 +72,52 @@ def _log(name: str) -> str:
     d = log_dir()
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, name)
+
+
+def _pid_alive(pid: int) -> bool:
+    """这个 pid 现在是不是还活着（只用来判「marker 是不是被活进程占着」）。
+
+    判不出来一律当**死的**：那条路只会让「上次异常退出」多报一次（无害的假
+    警报），反过来当活的话，真崩了也会被当成重复启动而永远不报。
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            k32 = ctypes.windll.kernel32
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000（Win7+ 够用，不需要调试权限）
+            h = k32.OpenProcess(0x1000, 0, pid)
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            try:
+                ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            finally:
+                k32.CloseHandle(h)
+            return bool(ok) and int(code.value) == 259     # STILL_ACTIVE
+        os.kill(pid, 0)
+        return True
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def _marker_pid(text: str) -> int:
+    """从 marker 第一行里取 `pid=NNN`（没有就 0）。"""
+    for tok in str(text or "").split():
+        if tok.startswith("pid="):
+            try:
+                return int(tok[4:])
+            except ValueError:
+                return 0
+    return 0
 
 
 def _frame_line(frame) -> str:
@@ -201,7 +250,7 @@ def _beat() -> None:
 
 def install(tag: str = "gui") -> str:
     """装好取证。返回一句人话（上次是不是异常退出）。幂等。"""
-    global _INSTALLED, _FH, _LINES, _THREAD, LAST_EXIT
+    global _INSTALLED, _FH, _LINES, _THREAD, LAST_EXIT, _OWNS_MARKER
     with _LOCK:
         if _INSTALLED:
             return LAST_EXIT
@@ -209,19 +258,33 @@ def install(tag: str = "gui") -> str:
 
     marker = _log("run.marker")
     try:
+        busy_other = False
         if os.path.isfile(marker):
             with open(marker, "r", encoding="utf-8", errors="replace") as fh:
                 prev = fh.read().strip().splitlines()
-            LAST_EXIT = ("上一次是**异常退出**（没走正常关闭流程）。"
-                         f"出事时刻的线程栈见 logs/heartbeat.log"
-                         + (f"；上一轮启动于 {prev[0]}" if prev else ""))
-            try:
-                os.replace(marker, marker + ".bak")
-            except OSError:
-                pass
-        with open(marker, "w", encoding="utf-8") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
-                     f"tag={tag} py={sys.version.split()[0]}\n")
+            # 🔴 marker 里写着启动那个进程的 pid。**那个进程还活着 ⇒ 这是重复启动**
+            # （2026-12-03：我多点了两次启动，第二个实例把正在跑的那个的 marker
+            # 改名成 .bak、写了自己的、退出时又删掉 ⇒ 活着那个的 marker 没了，
+            # 它真崩了下次也检测不到；而且用户会看到一句假的「上次异常退出」）。
+            # 重复启动的实例既不该动这个文件，也不该报异常 —— 什么都不做。
+            prev_pid = _marker_pid(prev[0] if prev else "")
+            busy_other = bool(prev_pid and prev_pid != os.getpid()
+                              and _pid_alive(prev_pid))
+            if busy_other:
+                _OWNS_MARKER = False
+            else:
+                LAST_EXIT = ("上一次是**异常退出**（没走正常关闭流程）。"
+                             f"出事时刻的线程栈见 logs/heartbeat.log"
+                             + (f"；上一轮启动于 {prev[0]}" if prev else ""))
+                try:
+                    os.replace(marker, marker + ".bak")
+                except OSError:
+                    pass
+        if not busy_other:
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
+                         f"tag={tag} py={sys.version.split()[0]}\n")
+            _OWNS_MARKER = True
     except OSError:
         LAST_EXIT = LAST_EXIT or ""
 
@@ -272,6 +335,18 @@ def mark_clean_exit(reason: str = "正常退出") -> None:
     `atexit`，不调的话下一轮开界面又会误报「上次是异常退出」。
     """
     global _FH
+    # 重复启动的实例不拥有 marker（那是在跑的那个实例的），删了就等于把它的
+    # 「崩溃检测」关掉。心跳照常写，只是不碰这个文件。
+    if not _OWNS_MARKER:
+        try:
+            if _FH is not None and not _FH.closed:
+                with _LOCK:
+                    _FH.write("\n".join(snapshot(reason)) + "\n")
+                    _FH.flush()
+                    _FH.close()
+        except Exception:                                # noqa: BLE001
+            pass
+        return
     try:
         if _FH is not None and not _FH.closed:
             with _LOCK:
