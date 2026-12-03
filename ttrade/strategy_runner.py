@@ -1774,6 +1774,14 @@ class PortfolioRunner:
 
     def _add_one(self, cfg: SStore.StrategyConfig) -> SlotState:
         st = SlotState(cfg=cfg)
+        # 首算耗时打点（2026-12-03，用户「每 5~10 秒才多一个品种」）。
+        # `_warm_t0` 在建槽那一刻记下，`_seed_theo` 里 `based` 一立起来就报一次；
+        # 只记第一个就绪时刻，之后重算不再报。
+        try:
+            st._warm_t0 = time.monotonic()
+            st._warm_logged = False
+        except Exception:                            # noqa: BLE001
+            pass
         # 🔴 2026-11-28 定稿：策略只有两个内存数 —— `target`（理论持仓）和
         # `based_target`（已按哪个理论仓发过单）。**没有台账、不落盘**。
         #   · 这里 `_add_one()` 只建空槽，磁盘上一个字也没有；
@@ -4913,6 +4921,35 @@ class PortfolioRunner:
                              f"frame_ok={bool(getattr(st, 'frame_ok', True))}")
         st.based_target = int(st.target or 0)
         st.based = True
+        # ---- 首算耗时打点 ----
+        # 一行说完「这个品种从建槽到算出第一份信号花了多久」，以及钱花在哪：
+        # 帧长度（读库/复权的规模）、信号、手数、帧是否降级。用户看到的是
+        # 「每 5~10 秒多一个品种」，靠这几行才能定位是读库慢还是因子慢。
+        try:
+            if not getattr(st, "_warm_logged", False):
+                st._warm_logged = True
+                _t0 = float(getattr(st, "_warm_t0", 0.0) or 0.0)
+                _cost = (time.monotonic() - _t0) if _t0 > 0 else 0.0
+                _diag = getattr(self, "_diagw", None)
+                _slots = list(getattr(self, "_slots", {}).values())
+                _done = [x for x in _slots if getattr(x, "based", False)]
+                if _diag is not None:
+                    _diag("WARM",
+                          f"{st.title()}：首算 {_cost:.1f}s"
+                          f"（{len(_done)}/{len(_slots)}，"
+                          f"signal={int(getattr(st, 'signal', 0) or 0)} "
+                          f"target={int(st.target or 0)} "
+                          f"lots={int(getattr(st, 'lots', 0) or 0)} "
+                          f"frame_ok={bool(getattr(st, 'frame_ok', True))}）")
+                if _slots and len(_done) == len(_slots) and _diag is not None:
+                    _tt0 = min((float(getattr(x, "_warm_t0", 0.0) or 0.0)
+                                for x in _slots), default=0.0)
+                    _total = (time.monotonic() - _tt0) if _tt0 > 0 else 0.0
+                    _diag("WARM",
+                          f"启动预热完成 {len(_done)}/{len(_slots)} 个品种，"
+                          f"合计 {_total:.1f}s")
+        except Exception:                            # noqa: BLE001
+            pass
         return int(st.target or 0)
 
     def _ib_signal(self, st: SlotState) -> int:
