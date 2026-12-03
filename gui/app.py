@@ -1580,6 +1580,10 @@ class MainWindow(QMainWindow):
         # 市场单选归数据页自己管（和本页的品种类别解耦），这里只把两个市场的
         # 标签和目录递进去，省得数据页反过来 import 主窗口造成循环依赖
         self.data_page = DataPage(MARKETS)
+        # 智能表格读的是**交易页那条会话**的最新快照（共用 CTP/天勤连接，
+        # 不另开一条 —— 同账户第二条会话查不到持仓与资金）
+        self.data_page.set_live_provider(
+            lambda: getattr(self.trade_page, "latest_state", lambda: None)())
         self.pages.addWidget(self.data_page)
         # 首屏是 ChanAgent（见 `DEFAULT_PAGE` 的说明）。直接设索引而不是走
         # `_switch_page`：那一版会在启动时顺手 reload 一遍 Agent 页的三个清单，

@@ -1813,6 +1813,14 @@ class TradePage(QWidget):
         self.lbl_conn.setStyleSheet(f"color: {C_OK}; font-size: 11px;")
 
     # ---------------------------------------------------------- 渲染
+    def latest_state(self):
+        """最近一份快照（给「数据管理 → 企业微信智能表格」读）。
+
+        那边共用**这条会话**的账户/持仓/成交，不再另开 CTP 登录 —— SimNow 对同一
+        投资者只让先来的会话查持仓与资金（2026-12-03 实测 091435）。
+        """
+        return getattr(self, "_state", None)
+
     def on_state(self, st: LiveState, force: bool = False) -> None:
         self._state = st
         self._fill_accounts(st.accounts or [])

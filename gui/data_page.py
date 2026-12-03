@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -50,12 +50,13 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QSizePolicy,
+    QSpinBox,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from ttrade import barclock, tqdata, updater
+from ttrade import barclock, smartsheet, tqdata, updater
 
 SRC_TUSHARE = "tushare"
 SRC_TQ = "tq"
@@ -912,6 +913,9 @@ class DataPage(QWidget):
         # 宏观因子也是全市场共用的一条独立链路（Tushare + 东方财富），
         # 和凭据横条同理：放在页级而不是塞进某张卡，三个市场下都点得到。
         outer.addWidget(self._build_macro_bar())
+        # 企业微信智能表格：全市场共用一条链路（读的是交易页那条 CTP/天勤会话），
+        # 所以和凭据、宏观一样放在**页级**，不塞进任何一张卡
+        outer.addWidget(self._build_sheet_bar())
 
         body = QHBoxLayout()
         body.setSpacing(12)
@@ -932,6 +936,161 @@ class DataPage(QWidget):
         outer.addLayout(body, 1)
         self._sync_db_label()
         self._sync_stock_card()
+
+    # ---------------------------------------------------- 企业微信智能表格
+    def set_live_provider(self, fn) -> None:
+        """注入「拿最新 LiveState 的函数」（由主窗口接到交易页）。
+
+        数据来自交易页**已经在跑的那条会话** —— 不再另开一条 CTP 登录：
+        SimNow 对同一投资者只让先来的会话查持仓/资金，第二条会话登录成功但
+        持仓和资金永远是空的（2026-12-03 实测 091435）。
+        """
+        self._live_provider = fn
+        self._sync_sheet_label()
+
+    def _build_sheet_bar(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("Card")
+        lay = QHBoxLayout(card)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(10)
+
+        title = QLabel("企业微信智能表格")
+        title.setObjectName("CardTitle")
+        lay.addWidget(title)
+
+        self.chk_sheet = QCheckBox("启用")
+        self.chk_sheet.setToolTip(
+            "把实盘持仓 / 逐笔成交 / 当日盈亏推到企业微信智能表格。\n"
+            "数据来自**交易页已经连着的那条会话**，不另开 CTP 登录。\n"
+            "链接与字段 ID 在同目录的 smartsheet.json（「打开配置」可直接改）。")
+        lay.addWidget(self.chk_sheet)
+
+        lay.addWidget(QLabel("账户"))
+        self.cb_sheet_acct = QComboBox()
+        self.cb_sheet_acct.setMinimumWidth(150)
+        self.cb_sheet_acct.setToolTip("留「当前选中」＝用交易页当前选中的那个账户")
+        lay.addWidget(self.cb_sheet_acct)
+
+        lay.addWidget(QLabel("间隔"))
+        self.sp_sheet_iv = QSpinBox()
+        self.sp_sheet_iv.setRange(10, 600)
+        self.sp_sheet_iv.setSuffix(" 秒")
+        lay.addWidget(self.sp_sheet_iv)
+
+        self.btn_sheet_push = QPushButton("立即推送")
+        self.btn_sheet_push.setToolTip("推一次三张表，不改任何配置")
+        lay.addWidget(self.btn_sheet_push)
+
+        self.btn_sheet_open = QPushButton("打开配置")
+        self.btn_sheet_open.setToolTip("用系统默认程序打开 smartsheet.json")
+        lay.addWidget(self.btn_sheet_open)
+
+        self.lbl_sheet = QLabel("—")
+        self.lbl_sheet.setObjectName("AppSub")
+        self.lbl_sheet.setWordWrap(False)
+        lay.addWidget(self.lbl_sheet, 1)
+
+        self._sheet_cfg = smartsheet.load()
+        self._live_provider = None
+        self._fill_sheet_accts()
+        self.chk_sheet.setChecked(bool(self._sheet_cfg.get("enabled")))
+        self.sp_sheet_iv.setValue(int(self._sheet_cfg.get("interval") or 60))
+        self.chk_sheet.toggled.connect(self._on_sheet_toggle)
+        self.sp_sheet_iv.valueChanged.connect(self._on_sheet_interval)
+        self.cb_sheet_acct.currentIndexChanged.connect(self._on_sheet_account)
+        self.btn_sheet_push.clicked.connect(lambda: self._sheet_push(manual=True))
+        self.btn_sheet_open.clicked.connect(self._on_sheet_open)
+
+        self._sheet_timer = QTimer(self)
+        self._sheet_timer.setInterval(int(self._sheet_cfg.get("interval") or 60) * 1000)
+        self._sheet_timer.timeout.connect(lambda: self._sheet_push(manual=False))
+        if self._sheet_cfg.get("enabled"):
+            self._sheet_timer.start()
+        return card
+
+    def _fill_sheet_accts(self) -> None:
+        self.cb_sheet_acct.blockSignals(True)
+        self.cb_sheet_acct.clear()
+        self.cb_sheet_acct.addItem("当前选中", "")
+        try:
+            from ttrade import tqlive
+            for spec in tqlive.load_accounts() or []:
+                name = str(getattr(spec, "name", "") or "")
+                if name:
+                    self.cb_sheet_acct.addItem(name, name)
+        except Exception:                              # noqa: BLE001
+            pass
+        want = str(self._sheet_cfg.get("account") or "")
+        i = self.cb_sheet_acct.findData(want) if want else 0
+        self.cb_sheet_acct.setCurrentIndex(max(0, i))
+        self.cb_sheet_acct.blockSignals(False)
+
+    def _on_sheet_toggle(self, on: bool) -> None:
+        self._sheet_cfg["enabled"] = bool(on)
+        smartsheet.save(self._sheet_cfg)
+        if on:
+            self._sheet_timer.start()
+            self._sheet_push(manual=False)
+        else:
+            self._sheet_timer.stop()
+        self._sync_sheet_label()
+
+    def _on_sheet_interval(self, val: int) -> None:
+        self._sheet_cfg["interval"] = int(val)
+        smartsheet.save(self._sheet_cfg)
+        self._sheet_timer.setInterval(int(val) * 1000)
+
+    def _on_sheet_account(self, _i: int = 0) -> None:
+        self._sheet_cfg["account"] = str(self.cb_sheet_acct.currentData() or "")
+        smartsheet.save(self._sheet_cfg)
+
+    def _on_sheet_open(self) -> None:
+        path = smartsheet.config_path()
+        if not os.path.exists(path):                   # 第一次：先把默认值落盘
+            smartsheet.save(self._sheet_cfg)
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)                    # noqa: S606
+            elif sys.platform == "darwin":
+                os.system(f'open "{path}"')           # noqa: S605
+            else:
+                os.system(f'xdg-open "{path}"')       # noqa: S605
+        except Exception as exc:                       # noqa: BLE001
+            self._log(f"打不开配置文件：{exc}（路径：{path}）")
+
+    def _sheet_push(self, manual: bool = False) -> None:
+        """推一次。**不抛异常**：失败只写状态行，别把界面打挂。"""
+        if self._live_provider is None:
+            if manual:
+                self._log("智能表格：主窗口还没接上交易页的数据源")
+            return
+        try:
+            state = self._live_provider()
+            name, by = smartsheet.pick_account(state, self._sheet_cfg.get("account"))
+            if not by:
+                self.lbl_sheet.setText("交易页没有已登录的账户")
+                if manual:
+                    self._log("智能表格：交易页没有已登录的账户，先登录再点")
+                return
+            res = smartsheet.push(by, self._sheet_cfg)
+            stamp = datetime.now().strftime("%H:%M:%S")
+            self.lbl_sheet.setText(f"{stamp} · {name} · {smartsheet.summary_line(res)}")
+            if manual or res.get("error"):
+                self._log(f"智能表格 {stamp}：{name} {smartsheet.summary_line(res)}")
+        except Exception as exc:                       # noqa: BLE001
+            self.lbl_sheet.setText(f"推送失败：{type(exc).__name__}: {exc}")
+            self._log(f"智能表格推送失败：{type(exc).__name__}: {exc}")
+
+    def _sync_sheet_label(self) -> None:
+        cfg = self._sheet_cfg
+        if not cfg.get("enabled"):
+            self.lbl_sheet.setText("未启用")
+            return
+        if self._live_provider is None:
+            self.lbl_sheet.setText("等交易页连上账户…")
+            return
+        self.lbl_sheet.setText("已启用，等待下一轮推送…")
 
     def _build_cred_bar(self) -> QWidget:
         """账号 / 密钥横条：两条通道各一行状态 + 一个配置按钮。

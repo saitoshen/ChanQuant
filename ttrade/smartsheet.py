@@ -1,0 +1,489 @@
+"""企业微信智能表格：把**实盘持仓 / 成交 / 当日盈亏**推到三张表。
+
+从 `future_quant` 的 `scripts/tq_position_watch.py` + `utils/smartsheet_router.py`
+搬过来（2026-12-03 用户：「把 tqwatch 写截面策略的功能转移到 ChanQuant，
+这样就可以共用 ChanQuant 这边 CTP 的会话」）。
+
+和原版的**唯一实质差别**：数据源
+--------------------------------
+原版自己再登一条 CTP 会话去查持仓/资金 —— 实测在 091435 上**查不到**：
+SimNow 对同一投资者只让**先来的那条会话**做结算确认与查询，后来者只能查成交
+（登录成功、成交有、持仓和资金全空）。而 ChanQuant 的组合页/交易页本来就握着
+那条会话，`LiveState` 里 `account / positions / trades` 全是现成的。
+
+所以这里只做「翻译 + 推送」，不连柜台：
+    LiveState(某账户) ──► positions / signals / pnl 三张表
+
+三张表的链接与字段 ID
+--------------------
+落在 `user_dir()/smartsheet.json`（第一次运行会把现在 xsec 那三张表的
+URL 与字段 ID 种进去）。字段 ID 必须是 `fkPHMx` 这种，中文标题写进去会 2022004。
+
+硬约束（实测，勿踩）
+--------------------
+* `date_time` 字段传**毫秒** unix 时间戳字符串；
+* `single_select` 传 `[{"text": "多"}]`；
+* webhook **只能 add / update，不能删** ⇒ 平掉的腿把手数置 0；
+* `add_records` 每项必须是 `{"values": {...}}`，少这层包裹企微**静默建空行**；
+* 批量是原子的：一个字段 ID 不存在整批全灭（2022004）、一个 record_id 失效整批
+  全灭（2022003）⇒ 后者要自愈（丢掉失效 id，改走 add）。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import time
+import urllib.request
+from datetime import datetime
+
+from ttrade import specs, symbols_info
+
+logger = logging.getLogger("ttrade.smartsheet")
+
+#: 三张表的顺序（配置里的键）
+SHEETS = ("positions", "signal", "pnl")
+
+#: 方向 → 表格里的单选项文本
+SIDE_LABEL = {"LONG": "多", "SHORT": "空"}
+SIGNAL_LABEL = {
+    ("BUY", "OPEN"): "买入开多",
+    ("BUY", "CLOSE"): "买入平空",
+    ("SELL", "OPEN"): "卖出开空",
+    ("SELL", "CLOSE"): "卖出平多",
+}
+
+#: 第一次运行种进配置的默认值 —— 就是「期货量化截面对冲（HL-cross）」那三张表，
+#: 与原 `future_quant/config/hl_smartsheet_webhook.json` 的 xsec 组同一份。
+DEFAULT_CONFIG = {
+    "_comment": "企业微信智能表格。字段 ID 必须是 fkPHMx 这种，不能写中文标题；"
+                "三张表都可以留空（跳过）。由「数据管理 → 企业微信智能表格」维护。",
+    "enabled": False,
+    "account": "",              # 空 = 用界面上选中的账户
+    "interval": 60,             # 自动推送间隔（秒）
+    "strategy_label": "HL-cross",
+    "closed_volume": 0,
+    "timeout": 20,
+    "retries": 3,
+    "positions": {
+        "_comment": "持仓表：合约 / 方向 / 手数 / 持仓盈亏 / 当日盈亏",
+        "url": ("https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "5Jfvax0tFuISGfIZUeBXEgUHtEHxJvTUkZWpv7zts7gIMITQoYSrODmDJJO3azHtpG2b"
+                "CifpeTexVTeye6CmuXTPcbQQ5UAbUjb7Uzd0cv3o"),
+        "fields": {"symbol": "fkPHMx", "side": "foWm2j", "volume": "fVhX1A",
+                   "hold_pnl": "fPlXXv", "day_pnl": "fWw96R"},
+    },
+    "signal": {
+        "_comment": "交易信号表：品种 / 时间 / 方向 / 手数 / 价格 / 策略（逐笔成交）",
+        "url": ("https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "7PzHFmpR2cM71w8PRYQpBbjp7AClKj3cRLiZ0HSwbkvQQdMri39lTj5oXSz5YN1amj0y"
+                "LG5KeMafV5wvU6Nr14pDhTr3YeWKtytKvct6GDf9"),
+        "fields": {"symbol": "fbMaei", "time": "fnjDxd", "side": "fSd5DV",
+                   "volume": "fjupic", "price": "fZWRiS", "strategy": "f71aTw"},
+    },
+    "pnl": {
+        "_comment": "盈亏汇总：按交易日 upsert，一天一行",
+        "url": ("https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "JdCinKPMzsxDdlW7UUgSySdCM7mUbQxP46l"),
+        "fields": {"date": "fKP88S", "total": "f4STVh"},
+    },
+}
+
+
+# --------------------------------------------------------------------- 配置
+
+def config_path() -> str:
+    from ttrade.paths import user_dir
+    return os.path.join(user_dir(), "smartsheet.json")
+
+
+def state_path() -> str:
+    from ttrade.paths import user_dir
+    return os.path.join(user_dir(), "smartsheet_state.json")
+
+
+def load(path: str | None = None) -> dict:
+    """读配置。文件不存在时用 `DEFAULT_CONFIG`（不自动写盘，等用户点保存）。"""
+    p = path or config_path()
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))     # 深拷贝，别让调用方改到常量
+    try:
+        with open(p, encoding="utf-8") as fh:
+            cfg.update(json.load(fh) or {})
+    except FileNotFoundError:
+        pass
+    except Exception as exc:                          # noqa: BLE001
+        logger.warning("智能表格配置读不出来（%s），按默认值处理", exc)
+    return _normalize(cfg)
+
+
+def _normalize(cfg: dict) -> dict:
+    for key in SHEETS:
+        sect = cfg.get(key)
+        if not isinstance(sect, dict):
+            cfg[key] = {"url": "", "fields": {}}
+            continue
+        sect["url"] = str(sect.get("url") or "").strip()
+        sect["fields"] = {k: str(v).strip() for k, v in (sect.get("fields") or {}).items()
+                          if str(v or "").strip()}
+    try:
+        cfg["interval"] = max(10, int(cfg.get("interval") or 60))
+    except (TypeError, ValueError):
+        cfg["interval"] = 60
+    cfg["enabled"] = bool(cfg.get("enabled"))
+    cfg["account"] = str(cfg.get("account") or "")
+    cfg["strategy_label"] = str(cfg.get("strategy_label") or "HL-cross")
+    return cfg
+
+
+def save(cfg: dict, path: str | None = None) -> bool:
+    """写配置（原子替换）。返回是否成功 —— 界面要拿它决定提示哪句。"""
+    p = path or config_path()
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(_normalize(dict(cfg)), fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, p)
+        return True
+    except Exception as exc:                          # noqa: BLE001
+        logger.error("智能表格配置写不进去：%s", exc)
+        return False
+
+
+# --------------------------------------------------------------------- 工具
+
+def _f(v, default: float = 0.0) -> float:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return default
+    return default if math.isnan(x) or math.isinf(x) else x
+
+
+def _cell(text: str) -> list:
+    return [{"text": text}]
+
+
+def _ms(ts) -> str:
+    """`"09:35:12"` / `datetime` / 毫秒 → 毫秒字符串（表格里的 date_time 要这个）。"""
+    if isinstance(ts, (int, float)) and ts:
+        return str(int(ts if ts > 1e11 else ts * 1000))
+    s = str(ts or "").strip()
+    if s.isdigit() and len(s) >= 12:
+        return s
+    today = datetime.now().date()
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            t = datetime.strptime(s, fmt).time()
+            return str(int(datetime.combine(today, t).timestamp() * 1000))
+        except ValueError:
+            continue
+    return str(int(time.time() * 1000))
+
+
+def full_symbol(symbol: str) -> str:
+    """裸合约 → `GFEX.lc2701`（表里一直用带交易所的形式）。"""
+    s = str(symbol or "")
+    if "." in s:
+        return s
+    # 🔴 `_exchange_of` 吃的是**品种**（`lc`）而不是合约（`lc2701`），而且要给它
+    # 数据目录 —— 直接扔合约进去会「认不出来 → 表里就少一截交易所前缀」。
+    prod = "".join(c for c in s if c.isalpha()).upper()
+    try:
+        ex = specs._exchange_of(prod, specs.data_dir("cn")) or ""
+    except Exception:                                 # noqa: BLE001
+        ex = ""
+    return f"{ex}.{s}" if ex else s
+
+
+def _trading_day() -> str:
+    try:
+        from ttrade import daylimit
+        return str(daylimit.trading_day())
+    except Exception:                                 # noqa: BLE001
+        return datetime.now().strftime("%Y-%m-%d")
+
+
+# --------------------------------------------------------------------- 组行
+
+def position_rows(by_acct: dict) -> list[dict]:
+    """`LiveState.by_account[name]` → 持仓表的行（每个「合约×方向」一行）。"""
+    rows = []
+    for p in (by_acct or {}).get("positions") or []:
+        sym = full_symbol(p.get("symbol"))
+        long_q = int(_f(p.get("pos_long")))
+        short_q = int(_f(p.get("pos_short")))
+        if long_q > 0:
+            rows.append({"key": f"{sym}|LONG", "symbol": sym, "side": "多",
+                         "volume": long_q,
+                         "hold_pnl": round(_f(p.get("float_profit_long")), 2),
+                         "day_pnl": round(_f(p.get("position_profit")), 2)})
+        if short_q > 0:
+            rows.append({"key": f"{sym}|SHORT", "symbol": sym, "side": "空",
+                         "volume": short_q,
+                         "hold_pnl": round(_f(p.get("float_profit_short")), 2),
+                         "day_pnl": round(_f(p.get("position_profit")), 2)})
+    return rows
+
+
+def signal_rows(by_acct: dict, label: str = "HL-cross") -> list[dict]:
+    """`LiveState.by_account[name]` → 交易信号表（逐笔成交）。"""
+    out = []
+    for t in (by_acct or {}).get("trades") or []:
+        direction = str(t.get("direction") or "").upper()
+        offset = str(t.get("offset") or "").upper()
+        off = "OPEN" if offset.startswith("OPEN") else (
+            "CLOSE" if offset.startswith("CLOSE") else "")
+        side = SIGNAL_LABEL.get((direction, off))
+        if side is None:
+            continue
+        tid = str(t.get("trade_id") or "")
+        oid = str(t.get("order_id") or "")
+        out.append({
+            "key": f"{oid}|{tid}",
+            "symbol": full_symbol(t.get("symbol")),
+            "time_ms": _ms(t.get("trade_date_time") or t.get("time")),
+            "side": side,
+            "volume": int(_f(t.get("volume"))),
+            "price": round(_f(t.get("price")), 4),
+            "strategy": str(label or ""),
+        })
+    out.sort(key=lambda r: int(r["time_ms"]))
+    return out
+
+
+def pnl_value(by_acct: dict) -> float:
+    """当日盈亏 = 权益 − 上日权益（CTP 口径，含手续费与已平仓）。"""
+    acc = (by_acct or {}).get("account") or {}
+    return round(_f(acc.get("balance")) - _f(acc.get("pre_balance")), 2)
+
+
+# --------------------------------------------------------------------- 推送
+
+def _post(url: str, body: dict, timeout: float = 20.0,
+          retries: int = 3) -> tuple[bool, dict]:
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    last = {}
+    for i in range(max(1, retries)):
+        req = urllib.request.Request(
+            url, data=data, method="POST",
+            headers={"Content-Type": "application/json; charset=utf-8"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                last = json.loads(resp.read().decode("utf-8") or "{}")
+            if int(last.get("errcode") or 0) == 0:
+                return True, last
+        except Exception as exc:                      # noqa: BLE001
+            last = {"errcode": -1, "errmsg": f"{type(exc).__name__}: {exc}"}
+        time.sleep(min(2.0, 0.4 * (i + 1)))
+    return False, last
+
+
+def _rec_ids(resp: dict, n: int) -> list[str]:
+    node = resp
+    for key in ("add_records", "records", "data"):
+        if isinstance(node, dict) and key in node:
+            node = node[key]
+    ids = []
+    if isinstance(node, list):
+        for item in node[:n]:
+            if isinstance(item, dict):
+                ids.append(str(item.get("record_id") or ""))
+            else:
+                ids.append(str(item))
+    return ids
+
+
+def _load_state() -> dict:
+    try:
+        with open(state_path(), encoding="utf-8") as fh:
+            return json.load(fh) or {}
+    except Exception:                                 # noqa: BLE001
+        return {}
+
+
+def _save_state(doc: dict) -> None:
+    try:
+        p = state_path()
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+    except Exception as exc:                          # noqa: BLE001
+        logger.warning("智能表格状态写不进去：%s", exc)
+
+
+def push(by_acct: dict, cfg: dict | None = None, dry: bool = False) -> dict:
+    """把一份账户明细推到三张表。返回 `{"positions": n, "signal": n, "pnl": n}`。
+
+    不抛异常（推送失败不该把界面打挂）：每个表的失败原因写进日志与返回值。
+    """
+    cfg = cfg or load()
+    acct_name = str(cfg.get("account") or "")
+    st = _load_state()
+    out = {"positions": 0, "signal": 0, "pnl": 0, "error": ""}
+    if not by_acct:
+        out["error"] = "没有该账户的数据（未登录 / 账户名不对）"
+        logger.warning("智能表格：%s", out["error"])
+        return out
+
+    closed_vol = int(cfg.get("closed_volume") or 0)
+
+    # ---- 持仓：镜像（新增 / 更新 / 平掉置 0） ----
+    sect = cfg.get("positions") or {}
+    if sect.get("url") and sect.get("fields"):
+        f = sect["fields"]
+        rows = position_rows(by_acct)
+        prev = st.setdefault("pos", {})
+        seen, adds, upd = set(), [], []
+        for r in rows:
+            seen.add(r["key"])
+            vals = {f[k]: r[k] for k in ("symbol", "volume", "hold_pnl", "day_pnl")
+                    if k in f}
+            if "side" in f:
+                vals[f["side"]] = _cell(r["side"])
+            rid = str((prev.get(r["key"]) or {}).get("rid") or "")
+            if rid:
+                upd.append({"record_id": rid, "values": vals, "_key": r["key"]})
+            else:
+                adds.append({"values": vals, "_key": r["key"], "_row": r})
+        for key, old in list(prev.items()):
+            if key in seen or not old.get("rid"):
+                continue
+            vals = {f[k]: old.get(k, 0) for k in ("symbol", "hold_pnl")
+                    if k in f}
+            if "volume" in f:
+                vals[f["volume"]] = closed_vol
+            if "day_pnl" in f:
+                vals[f["day_pnl"]] = 0
+            if "side" in f:
+                vals[f["side"]] = _cell(old.get("side") or "多")
+            upd.append({"record_id": old["rid"], "values": vals, "_key": key})
+        logger.info("智能表格：持仓 %d 条腿，新增 %d / 更新 %d",
+                    len(rows), len(adds), len(upd))
+        if dry:
+            out["positions"] = len(adds) + len(upd)
+        else:
+            if adds:
+                ok, resp = _post(sect["url"], {"add_records": [{"values": a["values"]}
+                                                               for a in adds]},
+                                 _f(cfg.get("timeout"), 20), int(cfg.get("retries") or 3))
+                if ok:
+                    for a, rid in zip(adds, _rec_ids(resp, len(adds))):
+                        prev[a["_key"]] = {"rid": rid, **a["_row"]}
+                else:
+                    out["error"] = f"持仓新增失败：{resp.get('errmsg')}"
+            if upd:
+                ok, resp = _post(sect["url"], {"update_records": [
+                    {"record_id": u["record_id"], "values": u["values"]} for u in upd]},
+                    _f(cfg.get("timeout"), 20), int(cfg.get("retries") or 3))
+                if not ok:
+                    # 2022003 = record_id 失效（表被清过）：丢掉这些 id，下轮重 add
+                    logger.warning("持仓更新失败（%s），下轮重建这些行", resp.get("errmsg"))
+                    for u in upd:
+                        prev.pop(u["_key"], None)
+                else:
+                    out["positions"] = len(adds) + len(upd)
+            elif adds:
+                out["positions"] = len(adds)
+
+    # ---- 交易信号：只推新成交（跨所有日期桶去重） ----
+    sect = cfg.get("signal") or {}
+    if sect.get("url") and sect.get("fields"):
+        f = sect["fields"]
+        pushed = st.setdefault("sig", [])
+        try:
+            seen_ids = set(pushed)
+        except TypeError:
+            seen_ids = set()
+        rows = [r for r in signal_rows(by_acct, cfg.get("strategy_label"))
+                if r["key"] not in seen_ids]
+        if rows:
+            payload = []
+            for r in rows:
+                vals = {}
+                for k in ("symbol", "volume", "price", "strategy"):
+                    if k in f:
+                        vals[f[k]] = r[k]
+                if "time" in f:
+                    vals[f["time"]] = r["time_ms"]
+                if "side" in f:
+                    vals[f["side"]] = _cell(r["side"])
+                payload.append({"values": vals})
+            if dry:
+                out["signal"] = len(payload)
+            else:
+                ok, resp = _post(sect["url"], {"add_records": payload},
+                                 _f(cfg.get("timeout"), 20), int(cfg.get("retries") or 3))
+                if ok:
+                    out["signal"] = len(payload)
+                    pushed.extend(r["key"] for r in rows)
+                    del pushed[:-3000]
+                else:
+                    out["error"] = (out["error"] + "；" if out["error"] else "") + \
+                        f"信号写入失败：{resp.get('errmsg')}"
+        logger.info("智能表格：新成交 %d 笔", out["signal"])
+
+    # ---- 盈亏汇总：按交易日 upsert ----
+    sect = cfg.get("pnl") or {}
+    if sect.get("url") and sect.get("fields"):
+        f = sect["fields"]
+        day = _trading_day()
+        val = pnl_value(by_acct)
+        vals = {}
+        if "date" in f:
+            vals[f["date"]] = _ms(day)
+        if "total" in f:
+            vals[f["total"]] = val
+        rows = st.setdefault("pnl", {})
+        rid = str(rows.get(day) or "")
+        if dry:
+            out["pnl"] = 1
+        elif vals:
+            if rid:
+                ok, resp = _post(sect["url"],
+                                 {"update_records": [{"record_id": rid, "values": vals}]},
+                                 _f(cfg.get("timeout"), 20), int(cfg.get("retries") or 3))
+                if not ok:
+                    rows.pop(day, None)
+                    rid = ""
+            if not rid:
+                ok, resp = _post(sect["url"], {"add_records": [{"values": vals}]},
+                                 _f(cfg.get("timeout"), 20), int(cfg.get("retries") or 3))
+                if ok:
+                    ids = _rec_ids(resp, 1)
+                    if ids and ids[0]:
+                        rows[day] = ids[0]
+            out["pnl"] = 1
+            for k in sorted(rows)[:-30]:
+                rows.pop(k, None)
+
+    if not dry:
+        st["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _save_state(st)
+    return out
+
+
+def pick_account(state, account: str = "") -> tuple[str, dict]:
+    """从一份 `LiveState` 里挑出要推的账户 → `(账户名, by_account 那一份)`。"""
+    by = dict(getattr(state, "by_account", None) or {})
+    name = str(account or "")
+    if name and name in by:
+        return name, by[name]
+    if name:                                   # 名字带后缀之类，做一次包含匹配
+        for k in by:
+            if name in k or k in name:
+                return k, by[k]
+    if len(by) == 1:
+        k = next(iter(by))
+        return k, by[k]
+    return "", {}
+
+
+def summary_line(res: dict) -> str:
+    """给界面状态行用的一句话。"""
+    if res.get("error"):
+        return f"推送有问题：{res['error']}"
+    return (f"持仓 {res.get('positions', 0)} 行 · 信号 {res.get('signal', 0)} 笔 · "
+            f"盈亏 {res.get('pnl', 0)} 行")

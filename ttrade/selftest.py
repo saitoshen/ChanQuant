@@ -2540,6 +2540,81 @@ def _run() -> tuple[bool, list[str]]:
 
     check("截面逐笔金额口径", _cross_trade_money)
 
+    def _smartsheet_rows() -> str:
+        """企业微信智能表格：LiveState → 三张表的行（2026-12-03）。
+
+        这件事以前在 `future_quant` 的 tqwatch 里做，它自己再开一条 CTP 会话去查
+        持仓/资金；实测在 091435 上查不到（SimNow 只让先来的会话确认结算与查询）。
+        搬到 ChanQuant 之后改成读**交易页那条会话**的 `LiveState`，所以这里只要
+        钉住「翻译」这一段：符号带交易所、方向文本、成交去重键、当日盈亏口径。
+        """
+        from ttrade import smartsheet as S
+
+        if S.full_symbol("lc2701") != "GFEX.lc2701":
+            raise RuntimeError(f"裸合约没补交易所：{S.full_symbol('lc2701')}")
+        if S.full_symbol("SR701") != "CZCE.SR701":
+            raise RuntimeError(f"郑商所大写品种认错：{S.full_symbol('SR701')}")
+        if S.full_symbol("GFEX.lc2701") != "GFEX.lc2701":
+            raise RuntimeError("已经带交易所的符号被改写了")
+
+        by = {
+            "account": {"balance": 1_001_400.0, "pre_balance": 1_000_000.0},
+            "positions": [
+                {"symbol": "lc2701", "pos_long": 5, "pos_short": 0,
+                 "float_profit_long": 1200.0, "position_profit": 600.0},
+                {"symbol": "lu2702", "pos_long": 0, "pos_short": 29,
+                 "float_profit_short": -800.0, "position_profit": -300.0},
+            ],
+            "trades": [
+                {"trade_id": "T1", "order_id": "2001", "symbol": "lc2701",
+                 "direction": "BUY", "offset": "OPEN", "price": 86000.0,
+                 "volume": 5, "time": "09:35:12"},
+                {"trade_id": "T2", "order_id": "2002", "symbol": "lu2702",
+                 "direction": "SELL", "offset": "CLOSEYESTERDAY", "price": 4805.0,
+                 "volume": 29, "time": "09:30:12"},
+            ],
+        }
+        pos = S.position_rows(by)
+        if [p["side"] for p in pos] != ["多", "空"]:
+            raise RuntimeError(f"方向文本不对：{[p['side'] for p in pos]}")
+        if pos[0]["volume"] != 5 or pos[1]["volume"] != 29:
+            raise RuntimeError(f"手数不对：{pos}")
+        if pos[1]["hold_pnl"] != -800.0 or pos[1]["day_pnl"] != -300.0:
+            raise RuntimeError(f"两个盈亏列不对：{pos[1]}")
+
+        sig = S.signal_rows(by, "HL-cross")
+        if len(sig) != 2:
+            raise RuntimeError(f"成交没翻成信号行：{sig}")
+        bykey = {r["key"]: r for r in sig}
+        if bykey["2002|T2"]["side"] != "卖出平多":
+            raise RuntimeError(f"平昨没映射成平多：{bykey['2002|T2']}")
+        if bykey["2001|T1"]["side"] != "买入开多":
+            raise RuntimeError(f"开多没映射对：{bykey['2001|T1']}")
+        # 按时间升序：09:30 的平昨排在 09:35 的开多前面
+        if sig[0]["key"] != "2002|T2":
+            raise RuntimeError(f"没按时间排序：{[r['key'] for r in sig]}")
+        if not str(sig[0]["time_ms"]).isdigit() or len(str(sig[0]["time_ms"])) < 12:
+            raise RuntimeError(f"时间没折成毫秒：{sig[0]['time_ms']}")
+
+        if abs(S.pnl_value(by) - 1400.0) > 1e-9:
+            raise RuntimeError(f"当日盈亏口径不对：{S.pnl_value(by)}")
+
+        cfg = S._normalize({"enabled": "x", "interval": 0, "positions": None})
+        if not cfg["enabled"] or cfg["interval"] != 60:
+            raise RuntimeError(f"配置归一化不对：{cfg}")
+        if cfg["positions"] != {"url": "", "fields": {}}:
+            raise RuntimeError(f"缺表时没补空结构：{cfg['positions']}")
+
+        res = S.push(by, S.load(), dry=True)
+        if res["positions"] != 2 or res["signal"] != 2 or res["pnl"] != 1 or res["error"]:
+            raise RuntimeError(f"dry-run 计数不对：{res}")
+        if S.push({}, S.load(), dry=True).get("error") == "":
+            raise RuntimeError("空账户没报错")
+        return ("符号补交易所 / 方向文本 / 平昨映射 / 毫秒时间 / 去重键 / 当日盈亏口径 / "
+                "配置归一化 / dry-run 三表计数")
+
+    check("企业微信智能表格：LiveState → 三张表", _smartsheet_rows)
+
     def _mult_snap() -> str:
         """乘数反推要吸附到「真实存在的整乘数」。
 
