@@ -13267,6 +13267,8 @@ def _run() -> tuple[bool, list[str]]:
         auto_jobs_info = ""
         auto_jobs_ok = True
         try:
+            import inspect as _insp
+
             _jobs = dp._auto_jobs() if dp is not None else []
             _keys = [j["key"] for j in _jobs]
             _bad = []
@@ -13304,6 +13306,19 @@ def _run() -> tuple[bool, list[str]]:
                 _bad.append("17:00 那条没跑期货衍生（期限结构 / IV 会断）")
             if not _day.get("wait_today"):
                 _bad.append("17:00 那条没等 Tushare 发布当日日线（会停在 T-1）")
+            # 17:45 口径：Tushare 只补期货，美股走东方财富（`us_daily` 只有
+            # 5 次/天，17:30 那轮连续 3 个标的全挂在超频上）。
+            if (_day.get("markets") or []) != ["cn"]:
+                _bad.append(f"17:00 那条的市场是 {_day.get('markets')}（应只有 cn）")
+            if "us_em" not in (_day.get("chain") or []):
+                _bad.append(f"17:00 那条的链是 {_day.get('chain')}（缺 us_em：美股没人补）")
+            if ((_day.get("sources") or {}).get("us")) != "eastmoney":
+                _bad.append(f"美股源不是东方财富：{_day.get('sources')}")
+            if 'if step == "us_em"' not in _insp.getsource(type(dp)._auto_advance):
+                _bad.append("`_auto_advance` 没处理 us_em")
+            if "self._auto_src.get(mk)" not in _insp.getsource(
+                    type(dp)._start_auto_next):
+                _bad.append("起市场那步没按 `_auto_src` 取源（美股会被推回 Tushare）")
             auto_jobs_ok = _keys == ["aux", "daily", "macro"] and not _bad
             auto_jobs_info = " / ".join(_keys) + ("；" + "、".join(_bad) if _bad else "")
         except Exception as _exc:      # noqa: BLE001
@@ -14512,10 +14527,10 @@ def _run() -> tuple[bool, list[str]]:
             )
         if not auto_jobs_ok:
             raise RuntimeError(
-                f"每日定时日程不对（{auto_jobs_info}）：应该是 aux / daily / macro / "
-                "edb / tq 五条，宏观、基本面、天勤各自带 macro / edb / tq 标且没有"
-                "区间 —— 少了标记它们就会被当市场队列，到点补的是 CSV，"
-                "基本面一行不涨还不报错"
+                f"每日定时日程不对（{auto_jobs_info}）：应该是 aux / daily / macro "
+                "三条；15:30 那条只补天勤（链只有 tq），17:00 那条跑期货日线 + 衍生"
+                "（aux / wait_today），美股走东方财富（链上的 us_em）—— 少了任何一个"
+                "都是静默的：切换表没人刷、衍生整列无数据、库尾停在 T-1"
             )
         if not switch_src_ok:
             raise RuntimeError(

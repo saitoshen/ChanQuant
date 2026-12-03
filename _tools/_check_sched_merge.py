@@ -51,6 +51,13 @@ def main() -> int:
         bad.append("17:00 没跑期货衍生")
     if not day.get("wait_today"):
         bad.append("17:00 没开 wait_today")
+    # 17:45 口径：Tushare 只补期货，美股走东方财富
+    if (day.get("markets") or []) != ["cn"]:
+        bad.append(f"17:00 的市场是 {day.get('markets')}（应只有 cn）")
+    if "us_em" not in (day.get("chain") or []):
+        bad.append(f"17:00 的链是 {day.get('chain')}（缺 us_em）")
+    if (day.get("sources") or {}).get("us") != "eastmoney":
+        bad.append(f"美股源不是东财：{day.get('sources')}")
 
     # ---- 2. 链推进（天勤 → Tushare）----
     class FakePage:
@@ -87,6 +94,18 @@ def main() -> int:
         bad.append(f"第二步起了 {fp.started[-1]}")
     if DataPage._auto_advance(fp) is not False:
         bad.append("链走完了还返回 True")
+
+    # 链上的 `us_em`：只把 us 排进队列，并把源配成东方财富
+    fp2 = FakePage()
+    fp2._auto_chain = ["us_em"]
+    fp2._auto_queue = []
+    fp2._auto_src = {}
+    if DataPage._auto_advance(fp2) is not True:
+        bad.append("us_em 这一步没起来")
+    if fp2.started[-1] != ("mk", ("us",)):
+        bad.append(f"us_em 排的队是 {fp2.started[-1]}")
+    if fp2._auto_src.get("us") != "eastmoney":
+        bad.append(f"us_em 没把美股源配成东财：{fp2._auto_src}")
 
     # ---- 3. 周期勾选 ----
     def page(flags):

@@ -842,6 +842,9 @@ class DataPage(QWidget):
         # 「一天两个时刻」那条第二次到点就会被当成「今天已经跑过」而跳过。
         self._auto_last: dict[str, str] = {}
         self._auto_queue: list[str] = []       # 定时任务还要跑的市场
+        # 市场 → 行情源。定时那条里期货固定 Tushare、美股固定东方财富
+        # （`us_daily` 只有 5 次/天，跑不完这条日程）。每轮 `_start_auto` 重设。
+        self._auto_src: dict[str, str] = {}
         # 同一条日程里还要接着跑的步骤（宏观 → 基本面）。`_on_thread_done` 里取。
         self._auto_chain: list[str] = []
         self._auto_key = ""             # 当前跑的是哪条日程（aux / daily / macro）
@@ -1152,8 +1155,7 @@ class DataPage(QWidget):
         t1 = self.time_auto.time().toString("HH:mm")
         t2 = self.time_daily.time().toString("HH:mm")
         self.chk_auto.setText(f"每天 {t1} 只补天勤：切换表 → 主连 → 合约 → 期权")
-        self.chk_daily.setText(
-            f"每天 {t2} 补日线（期货 + 美股）+ 期货衍生（期限结构 / IV）")
+        self.chk_daily.setText(f"每天 {t2} 补期货日线 + 衍生，美股走东方财富")
 
     def _sync_sheet_label(self) -> None:
         cfg = self._sheet_cfg
@@ -1883,16 +1885,19 @@ class DataPage(QWidget):
         row_auto.addWidget(self.cb_auto_range, 1)
         lay.addLayout(row_auto)
 
-        self.chk_daily = QCheckBox("每天 17:00 补日线（期货 + 美股）+ 期货衍生（期限结构 / IV）")
+        self.chk_daily = QCheckBox("每天 17:00 补期货日线 + 衍生，美股走东方财富")
         self.chk_daily.setToolTip(
-            "到点先补国内期货主力连续日线，再补美股日线，最后补**期货衍生**\n"
-            "（真实合约期限结构 + 期权 IV，写 data_futures_aux/）。\n\n"
+            "到点先补国内期货主力连续日线，再补**期货衍生**（真实合约期限结构 +\n"
+            "期权 IV，写 data_futures_aux/），最后补美股日线 —— 美股**走东方财富**。\n\n"
             "为什么 17:00：美东 16:00 收盘折成北京时间 04:00/05:00，17:00 时\n"
             "两边的日线都收完了；而且 Tushare 的期货当日日线 15:40~16:10 才发布，\n"
             "17:00 一定有今天那一行 —— 衍生数据靠日线的日期当交易日历，跟着一起就齐了。\n\n"
+            "为什么美股不用 Tushare：`us_daily` 实测只有 **5 次/天**，17:30 那轮\n"
+            "连续 3 个标的全挂在「频率超频」上（2026-12-03 日志）。东财不限速，\n"
+            "而且是后复权，与本地美股历史同口径。\n\n"
             "衍生数据原本在 15:30 那条（那时常常拿到的是昨天的日历，库尾永远差一天），\n"
-            "12-03 挪到这里；15:30 那条只补天勤。\n"
-            "跑完会核对库尾，没到今天会在 15 分钟预算内退避重试。"
+            "12-03 挪到这里；15:30 那条只补天勤。跑完会核对库尾，没到今天会在\n"
+            "15 分钟预算内退避重试（只有期货这一段等，美股不等）。"
         )
         lay.addWidget(self.chk_daily)
 
@@ -1934,9 +1939,12 @@ class DataPage(QWidget):
         # 一条：**15:30 只补天勤**（切换表 → 主连 → 真实合约 → 期权 → 复权），
         # Tushare 的日线/衍生挪到 17:00。切换表**只在这个 TqWorker 里刷**，
         # 所以搬过来而不是删掉。
+        # 不写死时刻：时刻是可改的（盘上存的是 17:30），提示里写「17:00」就会
+        # 和下面那行的时刻框对不上，用户分不清哪个在生效。
         self.lbl_tq_hint = QLabel(
-            "天勤那条（切换表 → 主连 → 真实合约 → 期权 → 复权）已并进上面 15:30，"
-            "Tushare 的日线 / 衍生在 17:00 那条。"
+            "天勤那条（切换表 → 主连 → 真实合约 → 期权 → 复权）已并进上面那条，"
+            "Tushare 的期货日线 / 衍生在下面「补期货日线 + 衍生」那条，"
+            "美股也在那条、走东方财富。"
         )
         self.lbl_tq_hint.setObjectName("Hint")
         self.lbl_tq_hint.setWordWrap(True)
@@ -2698,8 +2706,9 @@ class DataPage(QWidget):
     def _auto_jobs(self) -> list[dict]:
         """三条日程的控件与目标市场。
 
-        `markets` 是这条日程要跑的市场，按顺序跑 —— 日线那条要期货和美股都补，
-        而衍生数据只有期货有。
+        `markets` 是这条日程要跑的市场，按顺序跑（现在只有期货）；`sources` 给
+        每个市场配行情源，没配的按 Tushare。美股不在 `markets` 里 —— 它是链上的
+        `us_em` 步骤（见下）。
 
         `times` 是**一条日程可以有的多个时刻**。只有宏观 + 基本面那条是两个
         （08:45 / 20:45），其余一个。两个时刻各跑一整轮，不是「早上跑一个、
@@ -2731,10 +2740,14 @@ class DataPage(QWidget):
              "chk": self.chk_auto, "times": [self.time_auto],
              "range": self.cb_auto_range, "markets": [],
              "aux": False, "chain": ["tq"]},
-            {"key": "daily", "label": "日线（期货 + 美股）+ 期货衍生",
+            {"key": "daily", "label": "日线（期货）+ 期货衍生 + 美股（东方财富）",
              "chk": self.chk_daily, "times": [self.time_daily],
-             "range": self.cb_daily_range, "markets": ["cn", "us"], "aux": True,
-             "wait_today": True},
+             "range": self.cb_daily_range, "markets": ["cn"], "aux": True,
+             "wait_today": True,
+             # 美股放在链末尾、**走东方财富**：Tushare 的 `us_daily` 实测只有
+             # 5 次/天，17:30 那轮连续 3 个标的全挂（日志里 us_daily 超频），
+             # 而这条日程要能天天跑完。东财是后复权，与本地历史同口径。
+             "chain": ["us_em"], "sources": {"us": updater.SOURCE_EASTMONEY}},
             {"key": "macro", "label": "宏观因子 + 基本面（EDB）",
              "chk": self.chk_macro_auto,
              "times": [self.time_macro_auto, self.time_macro_auto2],
@@ -2753,6 +2766,7 @@ class DataPage(QWidget):
         self._auto_run = True
         self._auto_key = key
         self._auto_queue = list(job["markets"])
+        self._auto_src = dict(job.get("sources") or {})
         self._auto_range = job["range"].currentData() or "1d"
         self._auto_aux = bool(job["aux"])
         self._auto_wait = bool(job.get("wait_today"))
@@ -2767,10 +2781,10 @@ class DataPage(QWidget):
     def _auto_advance(self) -> bool:
         """推进同一条日程的下一步；起了新的就返回 True。
 
-        链上的步骤三种：`edb`（基本面）、`tq`（天勤全套）、市场键（`cn`/`us`，
-        回到 Tushare 那条队列）。抽成一个函数是因为「下一步」有两个入口 ——
-        日程刚排好时（队列为空）和每一步跑完时（`_on_thread_done`），
-        两边各写一遍必然会漂。
+        链上的步骤四种：`edb`（基本面）、`tq`（天勤全套）、`us_em`（美股走东方
+        财富）、市场键（`cn`/`us`，进队列按 `_auto_src` 里配的源跑）。抽成一个
+        函数是因为「下一步」有两个入口 —— 日程刚排好时（队列为空）和每一步跑完
+        时（`_on_thread_done`），两边各写一遍必然会漂。
         """
         while self._auto_chain:
             step = self._auto_chain.pop(0)
@@ -2782,6 +2796,15 @@ class DataPage(QWidget):
                 # 期权 → 复权。`keep_key=True` 保住日程键（`aux`），收尾那行
                 # 日志才会打 `_auto_jobs()` 里的中文标签，而不是内部键名。
                 self._start_tq(auto=True, keep_key=True)
+                return True
+            if step == "us_em":
+                # 美股改走**东方财富**（用户 2026-12-03 17:45）：Tushare 的
+                # `us_daily` 实测只有 5 次/天，17:30 那轮连续 3 个标的全挂
+                # （日志里的 us_daily 超频），而这条日程要的是「每天都能跑完」。
+                # 东财是后复权，与本地历史同口径（见 `updater` 里那两条警告）。
+                self._auto_src["us"] = updater.SOURCE_EASTMONEY
+                self._auto_queue.append("us")
+                self._start_auto_next()
                 return True
             if step in self._markets:
                 self._auto_queue.append(step)
@@ -2802,8 +2825,11 @@ class DataPage(QWidget):
         # 盘后等 Tushare 发布当日日线。只在定时 + 国内期货上开：美股那条的
         # 「今天」是美东日期，等也没用（东财/ Tushare us_daily 的口径不同）。
         wait = updater.WAIT_TODAY_SEC if (self._auto_wait and mk == "cn") else 0.0
+        # 源按市场取：期货固定 Tushare；美股由 `_auto_advance` 的 `us_em` 步骤
+        # 配成东方财富（`us_daily` 只有 5 次/天，定时那条必须能跑完）。
+        src = self._auto_src.get(mk) or updater.SOURCE_TUSHARE
         self._upd_worker = UpdateWorker(
-            mk, dir_mk, self._auto_range, updater.SOURCE_TUSHARE,
+            mk, dir_mk, self._auto_range, src,
             float(self.cb_upd_rate.currentData() or 60.0),
             aux_contracts=self._auto_aux, aux_options=self._auto_aux,
             wait_today=wait,
