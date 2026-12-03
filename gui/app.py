@@ -7651,6 +7651,52 @@ class MainWindow(QMainWindow):
         self._apply_live_bars(live_df, "study")
 
     def _apply_live_bars(self, live_df, src: str) -> None:
+        """实时帧入口：**重入保护 + 慢帧计时**（2026-12-03，用户报「实时中卡壳」）。
+
+        🔴 卡壳的机理不在「等数据」：worker 每 0.4~0.8 秒推一帧，而一帧里
+        「`merge_live` + 因子尾窗重算 + 整张 K 线重绘」可能要几百毫秒。Qt 的排队
+        事件**不会丢**，前一帧还没画完后一帧又到了 ⇒ 队列越积越长，界面表现就是
+        「点了没反应、越跑越卡」。所以：
+          ① 正在画的时候来的帧直接丢掉（实时图只需要最新那帧）；
+          ② 单帧超过 250ms 落一行 `[LIVE]` 耗时，把「合并 / 信号 / 绘制」分开记，
+             下次再有人报卡，直接看是哪一段，不用猜。
+        """
+        if getattr(self, "_live_busy", False):
+            self._live_dropped = getattr(self, "_live_dropped", 0) + 1
+            return
+        self._live_busy = True
+        t0 = time.monotonic()
+        try:
+            self._apply_live_bars_impl(live_df, src)
+        finally:
+            self._live_busy = False
+            cost = time.monotonic() - t0
+            if cost >= 0.25:
+                self._live_slow = getattr(self, "_live_slow", 0) + 1
+                self._log_live(
+                    f"[LIVE] 单帧 {cost * 1000:.0f}ms"
+                    f"（丢弃 {getattr(self, '_live_dropped', 0)} 帧）"
+                    f" src={src} {self._live_period or self._period()}")
+
+    def _log_live(self, text: str) -> None:
+        """实时慢帧日志：进「数据管理 → 日志」那一栏 + 标准日志文件。
+
+        不弹窗、不写状态栏 —— 卡顿的现场不该再触发一次界面动作。
+        """
+        try:
+            import logging
+            logging.getLogger("ttrade.live").warning(text)
+        except Exception:                              # noqa: BLE001
+            pass
+        page = getattr(self, "data_page", None)
+        logger_fn = getattr(page, "_log", None)
+        if callable(logger_fn):
+            try:
+                logger_fn(text)
+            except Exception:                          # noqa: BLE001
+                pass
+
+    def _apply_live_bars_impl(self, live_df, src: str) -> None:
         """实时 K 线到了：新 bar 就整体重算，同一根内只刷价格。"""
         if src != self._live_src:
             return          # 另一条会话在画这张图，这条的推送丢掉

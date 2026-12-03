@@ -2605,7 +2605,17 @@ def _run() -> tuple[bool, list[str]]:
         if cfg["positions"] != {"url": "", "fields": {}}:
             raise RuntimeError(f"缺表时没补空结构：{cfg['positions']}")
 
-        res = S.push(by, S.load(), dry=True)
+        # 状态文件必须换成临时路径：真实的 `smartsheet_state.json` 里已经记着
+        # 用户点过「立即推送」之后的行 id，拿它算计数会莫名其妙多出几十条
+        import os as _os
+        import tempfile
+        _tmp = tempfile.mkdtemp(prefix="smartsheet_")
+        _orig = S.state_path
+        S.state_path = lambda: _os.path.join(_tmp, "state.json")
+        try:
+            res = S.push(by, S.load(), dry=True)
+        finally:
+            S.state_path = _orig
         if res["positions"] != 2 or res["signal"] != 2 or res["pnl"] != 1 or res["error"]:
             raise RuntimeError(f"dry-run 计数不对：{res}")
         if S.push({}, S.load(), dry=True).get("error") == "":
@@ -2640,6 +2650,19 @@ def _run() -> tuple[bool, list[str]]:
         return "AU 中位数 999.4905 → 吸附 1000；AG/BU/RB/AL 不受影响"
 
     check("乘数反推：就近吸附到整乘数（AU 999 → 1000）", _mult_snap)
+
+    def _live_src(GA) -> str:
+        """取实时帧处理的**实现体**源码。
+
+        2026-12-03 起 `_apply_live_bars` 外面包了一层「重入保护 + 慢帧计时」的
+        壳（防实时帧堆积把界面拖死），真正干活的搬到了 `_apply_live_bars_impl`。
+        断言要看的是实现体，别被判到壳上。
+        """
+        import inspect
+        src = inspect.getsource(GA.MainWindow._apply_live_bars)
+        if "_apply_live_bars_impl" in src:
+            src = inspect.getsource(GA.MainWindow._apply_live_bars_impl)
+        return src
 
     def _cross_lots() -> str:
         """截面交易记录必须有手数（2026-11-23 用户：「截面对冲策略的交易记录没有手数」）。
@@ -6672,7 +6695,7 @@ def _run() -> tuple[bool, list[str]]:
 
         import gui.app as GA
 
-        src = inspect.getsource(GA.MainWindow._apply_live_bars)
+        src = _live_src(GA)
         if "run_analysis" in src:
             raise RuntimeError("实时帧还在走整段回测 run_analysis")
         if "self._live_refresh(" not in src:
@@ -6990,7 +7013,7 @@ def _run() -> tuple[bool, list[str]]:
         if "aux_snapshot" not in inspect.getsource(GL.LiveController._start_one) \
                 or "aux_snapshot" not in inspect.getsource(GL.LiveController._on_aux):
             raise RuntimeError("现算快照没从 worker 转到主线程")
-        ga = inspect.getsource(GA.MainWindow._apply_live_bars)
+        ga = _live_src(GA)
         if "live_data.overlay_snapshot" not in ga:
             raise RuntimeError("研究页没把现算值注入实时帧")
         if "aux_keys=keys" not in inspect.getsource(GA.MainWindow._start_study_live):
