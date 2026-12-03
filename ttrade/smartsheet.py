@@ -116,7 +116,18 @@ def load(path: str | None = None) -> dict:
         pass
     except Exception as exc:                          # noqa: BLE001
         logger.warning("智能表格配置读不出来（%s），按默认值处理", exc)
-    return _normalize(cfg)
+    before = json.dumps(cfg, ensure_ascii=False, sort_keys=True)
+    cfg = _normalize(cfg)
+    # 🔴 归一化改动了什么就**落盘**。只在内存里改的话，用户打开配置文件看到的
+    # 还是旧值（2026-12-03 用户就是对着文件问「为什么还是截断的链接」）——
+    # 明明运行期已经修好了，却让人怀疑没生效。
+    try:
+        if json.dumps(cfg, ensure_ascii=False, sort_keys=True) != before:
+            save(cfg, p)
+            logger.info("智能表格配置已就地更新：%s", p)
+    except Exception:                                 # noqa: BLE001
+        pass
+    return cfg
 
 
 def _normalize(cfg: dict) -> dict:
