@@ -1466,6 +1466,12 @@ class PortfolioRunner:
             if not self.feed.ready:
                 self._log(f"行情源未连上（{self.feed.error or '原因不明'}）："
                           "先按最后一根已完成的 bar 算信号，不进新仓")
+        # 🔴 先把整批品种**一次投进**行情源（2026-12-03）：`feed.kline()` 是
+        # 「投一个等一个」的串行语义，35 个品种就要等 35 轮泵（0.12s 限速 +
+        # wait_update 0.5s + 每次往返）≈ 20~40 秒，用户看到的就是「每订阅一个
+        # 品种要好几秒」。`prefetch()` 一次投递、一个 deadline，总耗时与品种数
+        # 基本无关。订阅失败也不影响后面：各槽位照旧用本地历史算信号。
+        self._prefetch_all()
         # 衍生数据（展期 / 期权）是**策略的输入**，跟有没有账户无关：不接账户
         # 也要算因子。但补齐很慢 —— 2026-11-20 实测 `_ensure_aux()` **15.1 秒**，
         # 放在 `start()` 里同步跑，「启动全部」时界面会僵在那儿。
@@ -1550,6 +1556,33 @@ class PortfolioRunner:
                     + (self.spec.label() if self.spec is not None else "（未命名）"))
         self._detached_by_user = False
         self._sweep_orders()
+
+    def _prefetch_all(self) -> None:
+        """把本 runner 下所有槽位的 (合约, 周期) 一次性预订阅。失败静默 —— 只是慢。"""
+        try:
+            from ttrade import tqsdk_symbols as TS
+            from ttrade.tqfetch import PERIOD_SEC
+
+            jobs = []
+            for st in list(getattr(self, "_slots", {}).values()):
+                cfg = getattr(st, "cfg", None)
+                if cfg is None:
+                    continue
+                dur = PERIOD_SEC.get(str(getattr(cfg, "period", "") or ""))
+                if not dur:
+                    continue            # 2h/4h 这类合成周期不预订阅
+                sym = str(getattr(cfg, "symbol", "") or "")
+                ex = str(getattr(cfg, "exchange", "") or "")
+                if not sym or not ex:
+                    continue
+                jobs.append((TS.main_symbol(sym, ex), int(dur), 3000))
+            if not jobs or not hasattr(self.feed, "prefetch"):
+                return
+            ok = self.feed.prefetch(jobs, timeout=25.0)
+            n = sum(1 for v in ok.values() if v)
+            self._log(f"行情预订阅：{n}/{len(ok)} 个品种已就绪")
+        except Exception as exc:                     # noqa: BLE001
+            self._log(f"行情预订阅失败（不影响运行）：{type(exc).__name__}: {exc}")
 
     def _feed_label(self) -> str:
         try:

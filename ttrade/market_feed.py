@@ -813,6 +813,44 @@ class MarketFeed:
 
     # ------------------------------------------------------------------ 转发
 
+    def prefetch(self, jobs, timeout: float = 20.0) -> dict:
+        """**批量**预订阅：一次投递、一次等待（2026-12-03 启动慢的修法）。
+
+        `kline()` 是「投一个 → 等它就绪」的串行语义。泵线程本来一轮就能把
+        `_pending` 里的**整批**建好（见 `_loop`），但调用方一个一个来，于是每加
+        一个品种都要再等一轮：限速 0.12s + `wait_update` 最多 0.5s + 一次往返。
+        35 个品种就是 20~40 秒 —— 用户报的「每订阅一个品种要好几秒」就是它。
+
+        这里把所有请求一次性丢进 `_pending`，然后只等**一个** deadline：泵一轮
+        全建好，总耗时 ≈ 单批（0.6s + 一次往返），与实际品种数基本无关。
+
+        `jobs` = `[(tq_symbol, duration_sec, length), ...]`；返回
+        `{tq_symbol: bool}`（是否就绪）。**单个合约订不上不影响其余**
+        —— 超时后按实际已就绪的逐个报告，调用方照旧用本地历史兜底。
+        """
+        jobs = [(str(t), int(d or 0), int(n or 0)) for t, d, n in (jobs or [])
+                if str(t or "")]
+        want = [t for t, _d, _n in jobs]
+        if not jobs:
+            return {}
+        ch = self.chan()
+        try:
+            # 渠道对象就是 `_Chan` 的子类（`_ask` 里也是同一个 `_cond` / `_serials`），
+            # 这里复用它，**不新建任何连接**、也不改泵线程的节奏
+            with ch._cond:
+                if ch._api is None:
+                    return {t: False for t in want}
+                for tq, dur, length in jobs:
+                    if ch._kk(tq, dur) not in ch._serials:
+                        ch._pending[(tq, dur, "k")] = (tq, dur, length, "k")
+                ch._cond.wait_for(
+                    lambda: ch._api is None
+                    or all(ch._kk(t, d) in ch._serials for t, d, _n in jobs),
+                    timeout)
+                return {t: ch._kk(t, d) in ch._serials for t, d, _n in jobs}
+        except Exception:                              # noqa: BLE001
+            return {t: False for t in want}
+
     def kline(self, tq: str, duration_sec: int, length: int = 3000):
         return self.chan().kline(tq, duration_sec, length)
 

@@ -2597,6 +2597,75 @@ def _run() -> tuple[bool, list[str]]:
 
     check("天勤市价单：按交易所给等价写法", _market_order_kwargs)
 
+    def _prefetch_batch() -> str:
+        """批量预订阅：35 个品种一次投递，总耗时 ≈ 单批（2026-12-03 启动慢）。
+
+        `feed.kline()` 是「投一个等一个」，每加一个品种都要再等一轮泵
+        （0.12s 限速 + wait_update 0.5s + 往返）。`prefetch()` 把整批一次投进去，
+        泵一轮就全建好 —— 判据是**总耗时与品种数基本无关**。
+        """
+        import threading
+        import time as _t
+
+        from ttrade import market_feed as M
+
+        class FakeChan:
+            def __init__(self):
+                self._cond = threading.Condition(threading.RLock())
+                self._api = object()
+                self._serials: dict = {}
+                self._pending: dict = {}
+
+            @staticmethod
+            def _kk(tq, dur):
+                return (tq, int(dur))
+
+        class FakeFeed(M.MarketFeed):
+            def __init__(self):
+                self._ch = FakeChan()
+
+            def chan(self):
+                return self._ch
+
+        f = FakeFeed()
+        ch = f.chan()
+        jobs = [(f"KQ.m@DCE.s{i}", 3600, 3000) for i in range(35)]
+
+        def pump():
+            _t.sleep(0.3)
+            with ch._cond:                     # 一轮把整批建好
+                for tq, dur, _ln, _k in list(ch._pending.values()):
+                    ch._serials[(tq, dur)] = object()
+                ch._pending.clear()
+                ch._cond.notify_all()
+
+        threading.Thread(target=pump, daemon=True).start()
+        t0 = _t.time()
+        got = f.prefetch(jobs, timeout=5.0)
+        cost = _t.time() - t0
+        if len(got) != 35 or not all(got.values()):
+            raise RuntimeError(f"预订阅没全就绪：{sum(got.values())}/35")
+        if cost > 1.0:
+            raise RuntimeError(f"预订阅还是按品种累加：{cost:.2f}s（应≈一轮泵）")
+
+        # 没有连接时不能抛，直接全 False，让各槽位退回本地历史
+        ch2 = FakeChan()
+        ch2._api = None
+
+        class FakeFeed2(M.MarketFeed):
+            def __init__(self):
+                self._ch = FakeChan()
+                self._ch._api = None
+
+            def chan(self):
+                return self._ch
+
+        if any(FakeFeed2().prefetch(jobs).values()):
+            raise RuntimeError("没连接居然报就绪")
+        return f"35 个品种一次预订阅 {cost * 1000:.0f}ms（一轮泵）/ 未连接时全 False"
+
+    check("行情批量预订阅（启动提速）", _prefetch_batch)
+
     def _live_tail_for_backtest() -> str:
         """「查看回测」要和实盘同一刻 —— 复用已推下来的实时帧，零请求。
 
