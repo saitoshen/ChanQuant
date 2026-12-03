@@ -394,7 +394,8 @@ class AccountDialog(QDialog):
             "AnyPrice + IOC，全部交易所已开放）。\n"
             "融航资管中台**也不走天勤**：用户名 / 密码 / 经纪商代码 / 交易服务器 / "
             "行情服务器 / 产品名称 / 授权编码这七项要填全，缺一项柜台就登不上。\n"
-            "**不同柜台的账户可以同时勾选、一起登录**，那时上面会出现「行情源」"
+            "**不同柜台的账户可以一起勾选**，登录时会**串行**连：先 CTP、再天勤、"
+            "最后融航，前一户连上（或失败）才连下一户。那时上面会出现「行情源」"
             "下拉框，用来指定 K 线和盘口取哪一家（账户和持仓照旧全部合并显示）。\n"
             "密码明文存在本机用户目录，不会进仓库。"
         )
@@ -517,8 +518,9 @@ class AccountTimerDialog(QDialog):
         self.chk_start.setChecked(bool(cfg.get("start_all_on_login")))
         self.chk_start.setToolTip(
             "账户定时登录成功之后，自动点组合页的「启动全部」。\n"
-            "等的是**连接成功信号**，不是发出登录请求的那一刻 —— "
-            "登录要几秒，早一步启策略会让它对着没连上的柜台下单。")
+            "等的是**全部账户都连上**（串行登录排完队那一刻），不是第一个连上的\n"
+            "那一刻 —— 早一步启策略会让它对着还没连上的柜台下单。\n"
+            "一个都没连上就不启。")
         form.addRow(self.chk_start)
 
         self.chk_stop = QCheckBox("自动登出前，停止全部策略")
@@ -630,6 +632,8 @@ class TradePage(QWidget):
         live.log.connect(self.on_log)
         live.started.connect(self._on_started)
         live.stopped.connect(self._on_stopped)
+        # 串行登录排完队（全部连上或失败）—— 定时登录要等这一刻再启动策略
+        live.all_ready.connect(self._on_all_ready)
         live.sessions.connect(self._on_sessions)
         live.order_sent.connect(self._on_order_sent)
         live.quote_got.connect(self._on_quote)
@@ -1761,14 +1765,25 @@ class TradePage(QWidget):
     def _on_started(self, key: str) -> None:
         self._sync_conn_buttons()
         self._sync_conn_label()
-        # 定时登录是异步的，只有在 `started` 到了之后才算「真的连上」。
-        # 第一个连上的账户到了就启动全部 —— 多账户是一批一起连的，等最后一户
-        # 没有可靠的「全部完成」信号，早一点比晚一点安全（策略启动本身会
-        # 检查账户会话）。
-        if self._acc_start_all_pending:
-            self._acc_start_all_pending = False
-            self.start_all_requested.emit()
-            self.on_log(f"账户定时：{key} 连接成功，启动全部策略")
+        # 🔴 这里**不再**启动全部策略。账户是串行登录的（CTP → 天勤 → 融航），
+        # `started` 每连上一户就发一次；在第一个上就启策略，等于让策略对着
+        # 还没连上的柜台下单。改成等 `all_ready`（队列排空那一刻），见下。
+
+    def _on_all_ready(self) -> None:
+        """串行登录全部排完：这一刻才启动全部策略。
+
+        以前是「第一个连上就启」—— 那时多账户是一批同时连的，没有可靠的
+        「全部完成」信号，早一点比晚一点安全。现在串行之后这个时刻是确定的。
+        一个都没连上就不启（`running` 为假），`_on_stopped` 也会清掉这个标记。
+        """
+        if not self._acc_start_all_pending:
+            return
+        self._acc_start_all_pending = False
+        if not self.live.running:
+            self.on_log("账户定时：这一批一个账户都没连上，不启动策略")
+            return
+        self.start_all_requested.emit()
+        self.on_log("账户定时：账户已全部连上，启动全部策略")
 
     def _on_stopped(self) -> None:
         self._sync_conn_buttons()

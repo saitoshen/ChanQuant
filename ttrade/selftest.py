@@ -16224,8 +16224,12 @@ def _run() -> tuple[bool, list[str]]:
                      "stop_all_requested.emit", "self.live.running"):
             if must not in src:
                 raise RuntimeError(f"`_acc_tick` 少了 {must}（不会真连/真断）")
-        if "start_all_requested.emit" not in inspect.getsource(TradePage._on_started):
+        # 「启动全部」必须等**全部账户都连上**（串行登录排完队），不能挂在
+        # 第一个账户的 `started` 上 —— 那时天勤/融航还没连，策略会打空
+        if "start_all_requested.emit" not in inspect.getsource(TradePage._on_all_ready):
             raise RuntimeError("登录成功后不会启动全部策略（提前发请求会打空）")
+        if "start_all_requested.emit" in inspect.getsource(TradePage._on_started):
+            raise RuntimeError("`_on_started` 还在第一个账户上就启动策略（串行登录要等全部）")
         if "start_all_on_login" not in inspect.getsource(AccountTimerDialog.result_cfg):
             raise RuntimeError("策略联动开关没存进账户定时配置")
         # 账户定时 → 整批启停的接线在 `_build_ui()`（页面搭好之后才有
@@ -16274,8 +16278,13 @@ def _run() -> tuple[bool, list[str]]:
         A = AccountSpec(name="自检A", kind="kq", user="u", password="p")
         B = AccountSpec(name="自检B", kind="ctp", user="u", password="p")
         ctl.start([A, B], "rb", "SHFE", "5m", need_history=False, feed="tq")
-        if starts != ["自检A", "自检B"] or ctl.running_names != {"自检A", "自检B"}:
-            raise RuntimeError(f"一次登录两个账户没建两条会话：{starts}")
+        # 串行登录（用户 2026-12-03 17:57）：一批只起**一户**，且柜台优先 ——
+        # B 是 CTP，排在 kq（当天勤）的 A 前面
+        if starts != ["自检B"]:
+            raise RuntimeError(f"一批账户没有串行起（一口气全起了）：{starts}")
+        ctl._login_step_done("自检B")
+        if starts != ["自检B", "自检A"] or ctl.running_names != {"自检A", "自检B"}:
+            raise RuntimeError(f"串行登录没把两户都建起来：{starts}")
         # 再点一次「连接」（只勾了 A）：A 不能被掐掉重开
         starts.clear()
         ctl.start([A], "rb", "SHFE", "5m", need_history=False)
@@ -19602,6 +19611,61 @@ def _run() -> tuple[bool, list[str]]:
                 "失败冷却在闸门外、天勤不受影响")
 
     check("登录全部：CTP/融航建连串行（前置并发受限）", _connect_gate_serial)
+
+    def _serial_login() -> str:
+        """多账户登录必须**串行**：先 CTP，再天勤，最后融航（用户 2026-12-03）。
+
+        以前 `LiveController.start()` 在 for 循环里逐个 `_start_one()`，线程全起
+        —— 4 个账户几乎同一刻 `Init()` 连前置，11-27 就是这么挂的。串行之后还
+        顺手解决另一件事：定时登录可以等「队列排空」再启动策略，而不是第一个
+        账户连上就启（那会对着还没连上的柜台下单）。
+        """
+        import inspect as _insp
+
+        from gui import live as _LV
+
+        if _LV.LOGIN_ORDER != {"ctp": 0, "tq": 1, "rohon": 2}:
+            raise RuntimeError(f"登录顺序不对：{_LV.LOGIN_ORDER}")
+
+        ctl = _LV.LiveController()
+        started: list = []
+        ctl._start_one = lambda spec, name, *a: started.append(name)
+        ready: list = []
+        ctl.all_ready.connect(lambda: ready.append(True))
+
+        class _S:
+            def __init__(self, name, back):
+                self.name, self.backend = name, back
+
+        # 勾选顺序故意打乱
+        ctl.start([_S("融航A", "rohon"), _S("天勤A", "tq"), _S("CTPA", "ctp")],
+                  "RB", "SHFE", "5m")
+        if started != ["CTPA"]:
+            raise RuntimeError(f"一批账户把线程全起了：{started}")
+        ctl._login_step_done("CTPA")
+        ctl._login_step_done("CTPA")        # 失败后线程还会再退一次
+        if started != ["CTPA", "天勤A"]:
+            raise RuntimeError(f"重复回调把队列吃了：{started}")
+        ctl._login_step_done("天勤A")
+        if started != ["CTPA", "天勤A", "融航A"]:
+            raise RuntimeError(f"顺序不对：{started}")
+        ctl._login_step_done("融航A")
+        if ready != [True]:
+            raise RuntimeError(f"排空后 all_ready 次数不对：{ready}")
+
+        # 三处回调都要推进队列，少一处就会卡在某个账户上等不到下一户
+        for fn in ("_on_ready", "_on_failed", "_on_thread_finished"):
+            if "_login_step_done" not in _insp.getsource(getattr(_LV.LiveController, fn)):
+                raise RuntimeError(f"{fn} 没推进登录队列")
+        from gui import trade_page as _TP
+
+        if "_on_all_ready" not in _insp.getsource(_TP.TradePage._on_started) and \
+                "不再" not in _insp.getsource(_TP.TradePage._on_started):
+            raise RuntimeError("`_on_started` 还在第一个账户上就启动策略")
+        return ("一次只连一户、CTP → 天勤 → 融航、重复回调不吃队列、"
+                "排空发 all_ready（定时登录等它再启策略）")
+
+    check("多账户登录串行（CTP → 天勤 → 融航）", _serial_login)
 
     def _stale_session_retry() -> str:
         """失败几次后必须还能重新登录（2026-11-26 用户反馈）。

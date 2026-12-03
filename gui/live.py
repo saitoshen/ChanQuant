@@ -526,6 +526,21 @@ def _as_list(spec) -> list:
     return [spec]
 
 
+#: 串行登录的顺序（用户 2026-12-03 17:57）：**先 CTP，再天勤，最后融航**。
+#:
+#: 以前是一批账户**同时**起线程：4 个账户几乎同一刻 `Init()` 连前置，11-27 就是
+#: 这么挂的（CTP 前置并发受限，谁先谁后不确定）；天勤那条又要跑 Python 侧握手，
+#: 和柜台挤在一起时「第一根 bar 收不到」的概率明显变高。一次连一个，前一户
+#: 就绪（或失败）再起下一户，顺序也就固定了。
+LOGIN_ORDER = {"ctp": 0, "tq": 1, "rohon": 2}
+
+
+def _login_rank(spec) -> int:
+    """这个账户在串行登录里排第几。认不出的后端排最后（不丢、不乱序）。"""
+    back = str(getattr(spec, "backend", "tq") or "tq")
+    return LOGIN_ORDER.get(back, len(LOGIN_ORDER))
+
+
 class LiveController(QObject):
     """主线程这一侧：起停线程、转发信号、排队界面操作。
 
@@ -541,6 +556,7 @@ class LiveController(QObject):
     failed = Signal(str)
     started = Signal(str)
     stopped = Signal()
+    all_ready = Signal()            # 串行登录排完队（全部连上或失败）
     order_sent = Signal(str)
     quote_got = Signal(object)      # 下单面板「填最新价」的回执（异步）
     sessions = Signal(object)       # 当前连着哪些账户（set[str]）
@@ -558,6 +574,11 @@ class LiveController(QObject):
         # 会让上层把 K 线状态重置三遍（每遍都要重读一次本地历史）
         self._emitted_key = ""
         self._stop_notified = False
+        # 串行登录：待登队列、正在登的那个、以及这一批的品种/周期参数
+        self._login_pend: list = []
+        self._login_one = ""
+        self._login_ctx: tuple = ()
+        self._login_active = False
 
     def live_api(self):
         """**已有会话**的天勤 api（只读；没有就 None）。
@@ -632,12 +653,16 @@ class LiveController(QObject):
         `feed` 是行情源（`tq` / `ctp` / `rohon`），多柜台同时登录时才需要传；
         空表示按固定顺序挑第一个连上的。**只传一次就记住** —— 单点某个账户登录
         时界面不会传 feed，不能把它清掉。
+
+        🔴**一次只连一个账户**（用户 2026-12-03 17:57）：按 CTP → 天勤 → 融航
+        排队，前一户就绪或失败之后才起下一户。见 `LOGIN_ORDER`。
         """
         if feed:
             self.feed = feed
         self.spec = spec
         self.period = period
         self.aux_keys = list(aux_keys or [])
+        pend = []
         for s in _as_list(spec):
             name = _session_key(s)
             old = self._sessions.get(name)
@@ -647,7 +672,43 @@ class LiveController(QObject):
                 if old.symbol == symbol and old.period == period:
                     continue
                 self.stop_one(name, wait=True)
-            self._start_one(s, name, symbol, exchange, period, need_history)
+            pend.append((s, name))
+        # 稳定排序（同后端保持勾选顺序）：柜台在前、天勤居中、融航最后
+        pend.sort(key=lambda x: _login_rank(x[0]))
+        self._login_pend = pend
+        self._login_ctx = (symbol, exchange, period, need_history)
+        self._login_active = bool(pend)
+        self._start_next_login()
+
+    def _start_next_login(self) -> None:
+        """起待登队列里的下一个账户；队列空了就宣布这一批结束。"""
+        while self._login_pend:
+            spec, name = self._login_pend.pop(0)
+            if name in self._sessions:
+                continue            # 排队期间被别的路径连上了，跳过
+            self._login_one = name
+            self.log.emit(f"登录排队：正在连「{name}」"
+                          f"（还剩 {len(self._login_pend)} 个）"
+                          if self._login_pend else f"登录排队：正在连「{name}」")
+            self._start_one(spec, name, *self._login_ctx)
+            return
+        self._login_one = ""
+        if self._login_active:
+            self._login_active = False
+            # 「全部排完」的时刻：定时登录要等这一刻再启动策略 —— 串行之后这个
+            # 时刻是确定的，不用再像以前那样「第一个连上就当全连上了」。
+            self.all_ready.emit()
+
+    def _login_step_done(self, name: str) -> None:
+        """某一户登录结束（就绪 / 失败 / 线程退出），轮到下一户。
+
+        三处回调都会调它（`_on_ready` / `_on_failed` / `_on_thread_finished`），
+        所以必须按 `_login_one` 判重 —— 同一个账户失败之后线程还会退一次，
+        不判就会把队列一次吃掉两个。
+        """
+        if name and name == self._login_one:
+            self._login_one = ""
+            self._start_next_login()
 
     def _start_one(self, spec, name: str, symbol: str, exchange: str,
                    period: str, need_history: bool) -> None:
@@ -712,6 +773,7 @@ class LiveController(QObject):
             self._emitted_key = key
             self.started.emit(key)
         self._emit_sessions()
+        self._login_step_done(name)
 
     def _on_bars(self, name: str, df) -> None:
         """只转发**行情源**那一路的 K 线。
@@ -742,9 +804,16 @@ class LiveController(QObject):
         if len(self._sessions) > 1:
             msg = f"{name}：{msg}"
         self.failed.emit(msg)
+        # 这一户失败了照样轮到下一户 —— 一个柜台连不上不该把整批登录卡住
+        self._login_step_done(name)
 
     def _on_thread_finished(self, name: str) -> None:
         self._sessions.pop(name, None)
+        # 先轮到下一户（串行登录）。`_start_one` 在返回前就把新会话登记进
+        # `_sessions`，这样下面那句「全都断了」不会在「上一户刚退、下一户还没
+        # 起来」的空档里误报一次 `stopped` —— `_on_stopped` 会清掉定时登录的
+        # 「启动全部」标记，等于整批白跑。
+        self._login_step_done(name)
         self._emit_state()
         self._emit_sessions()
         if self._sessions or self._stop_notified:
