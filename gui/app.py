@@ -7728,10 +7728,10 @@ class MainWindow(QMainWindow):
         # （`_render_kline_impl()` 里先 `canvas.fresh()` 再建所有图元，实测
         # 500~900ms/帧）。原来限到 0.4 秒一次，等于主线程一半以上时间在重画
         # 一张只差最后几毛钱的图 —— 用户看到的就是「实时中，卡壳」。
-        # 5 分钟周期的图，3 秒刷一次肉眼几乎看不出差别，CPU 却少 7 倍。
-        # 真要做到「每 tick 都动」，得改成 blitting（存背景 + 只重画那一根），
-        # 那是另一件事，别在这里硬调小。
-        interval = float(getattr(self, "_live_patch_sec", 3.0))
+        # 2026-12-03 起 result_view 有了 blit 快路径（存背景 + 只改最后一根的
+        # 三个集合，10ms 量级），所以这里可以调回「跟手」的 0.3 秒；
+        # 万一那一帧出界/根数变了回落整图重建，也就慢这一次。
+        interval = float(getattr(self, "_live_patch_sec", 0.3))
         # 价格没变（同一个 tick 被重复推下来）就什么都不做 —— 重建一次 500ms
         # 换一个一模一样的画面，纯浪费
         px_now = round(float(live_df["close"].iloc[-1]), 6)

@@ -30,6 +30,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -407,6 +409,26 @@ EXCHANGE_CN = {
 
 
 # ------------------------------------------------------------------ 视图
+
+
+def _set_last_quad(coll, x0: float, y0: float, x1: float, y1: float) -> None:
+    """把集合里**最后一根**的矩形顶点原地改掉（形状按原样，闭合路径补末点）。
+
+    模块级函数而不是方法：自检/探针常常拿一个精简替身调 `_k_blit_last`，
+    用 `self._set_last_quad` 会 AttributeError，blit 就悄悄回落了。
+    """
+    paths = coll.get_paths()
+    if not paths:
+        return
+    pth = paths[-1]
+    n_v = len(pth.vertices)
+    quad = np.array([[x0, y0], [x0, y1], [x1, y1], [x1, y0]], dtype=float)
+    if n_v == 5:                           # 闭合路径：末点复制首点
+        quad = np.vstack([quad, quad[0]])
+    elif n_v != 4:
+        raise ValueError(f"预期 4/5 个顶点，实际 {n_v}")
+    pth.vertices = quad                    # 形状一致 ⇒ codes 仍然合法
+    coll.stale = True
 
 
 class ResultView(QObject):
@@ -1402,6 +1424,8 @@ class ResultView(QObject):
             return
         with self.canvas_k.frozen():
             self._render_kline_impl()
+        # 重建完存一份背景：同根内刷价格只走 blit（见 `_k_blit_last`）
+        self._k_prepare_blit()
 
     # ---------------------------------------------------------- 画布总闸
 
@@ -1632,15 +1656,14 @@ class ResultView(QObject):
         wick_seg = np.stack(
             [np.column_stack([x, l]), np.column_stack([x, h])], axis=1
         )
-        ax.add_collection(
-            LineCollection(
+        self._k_wick = LineCollection(
                 wick_seg,
                 colors=np.where(up, C_UP, C_DOWN),
                 linewidths=0.75,
                 antialiaseds=False,
                 zorder=3,
             )
-        )
+        ax.add_collection(self._k_wick)
 
         bottom = np.minimum(o, c)
         top = np.maximum(o, c)
@@ -1658,10 +1681,9 @@ class ResultView(QObject):
         face = np.where(
             up[:, None], np.array(to_rgba(C_UP)), np.array(to_rgba(C_DOWN))
         )
-        ax.add_collection(
-            PolyCollection(verts, facecolors=face, edgecolors="none",
-                           antialiaseds=False, zorder=3)
-        )
+        self._k_body = PolyCollection(verts, facecolors=face, edgecolors="none",
+                                      antialiaseds=False, zorder=3)
+        ax.add_collection(self._k_body)
 
         # 策略指标线
         overlay_cfg = {
@@ -1788,10 +1810,9 @@ class ResultView(QObject):
         v_face = np.where(
             up[:, None], np.array(to_rgba(C_UP, 0.55)), np.array(to_rgba(C_DOWN, 0.55))
         )
-        axv.add_collection(
-            PolyCollection(v_verts, facecolors=v_face, edgecolors="none",
-                           antialiaseds=False, zorder=2)
-        )
+        self._k_vol = PolyCollection(v_verts, facecolors=v_face, edgecolors="none",
+                                    antialiaseds=False, zorder=2)
+        axv.add_collection(self._k_vol)
         axv.set_ylabel("量", fontsize=8, color=C_MUTED, rotation=0, labelpad=12)
         axv.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v/1e6:.0f}M" if v >= 1e6 else f"{v/1e3:.0f}K"))
 
@@ -3249,4 +3270,93 @@ class ResultView(QObject):
             if c in self.df.columns:
                 self.df.loc[ts, c] = merged.loc[ts, c]
             view.loc[ts, c] = merged.loc[ts, c]
+        # 🔴 同根内**不再整图重建**：`_render_kline_impl()` 开头就
+        # `canvas.fresh()`，一次 500~900ms，实时刷价格时主线程一半以上时间
+        # 在重画只差几毛钱的图（这就是「实时中卡壳」）。blit 路径只改最后一根
+        # 的 wick / body / 量柱三个集合的顶点，再把存好的背景贴回来，10ms 量级。
+        # 出界（价格超出当前 y 范围）/ 根数变了 / 没有背景 ⇒ 自动回落整图重建。
+        if self._k_blit_last():
+            return
         self._render_kline()
+
+    def _k_prepare_blit(self) -> None:
+        """整图重建之后存背景 + 记下最后一根的坐标范围，供同根内 blit。"""
+        self._k_bg = None
+        self._k_live = None
+        try:
+            cv = self.canvas_k
+            cv.draw()
+            fig = getattr(cv, "fig", None) or cv.figure   # 画布包装类叫 fig，Agg 叫 figure
+            self._k_bg = cv.copy_from_bbox(fig.bbox)
+            ax, axv = self._k_axes[0], self._k_axes[1]
+            self._k_live = {
+                "n": int(len(self._k_bars)),
+                "ylim": ax.get_ylim(),
+                "vylim": axv.get_ylim(),
+                "arts": [a for a in (getattr(self, "_k_wick", None),
+                                     getattr(self, "_k_body", None),
+                                     getattr(self, "_k_vol", None)) if a is not None],
+            }
+        except Exception as exc:                        # noqa: BLE001
+            # 拿不到背景就老老实实走整图重建 —— 只是慢，不会错
+            logging.getLogger("ttrade.result_view").debug("blit 背景没存上：%r", exc)
+            self._k_bg = None
+            self._k_live = None
+
+    def _k_blit_last(self) -> bool:
+        """只重画**最后一根**（背景贴回 + 三个集合改顶点）。成功返回 True。
+
+        顶点改动一律「原地写」：`PolyCollection` 的路径对象被复用，
+        `set_paths` 会重建整批路径（几千根），那就又回到几百毫秒了。
+        """
+        st = self._k_live
+        if not st or self._k_bg is None:
+            return False
+        view = self._k_bars
+        if view is None or len(view) != st["n"] or not len(view):
+            return False
+        i = len(view) - 1
+        try:
+            o = float(view["open"].iloc[i])
+            h = float(view["high"].iloc[i])
+            l = float(view["low"].iloc[i])
+            c = float(view["close"].iloc[i])
+            v = float(view["volume"].iloc[i])
+        except Exception:                              # noqa: BLE001
+            return False
+        lo, hi = st["ylim"]
+        if not (lo <= l and h <= hi):
+            return False           # 出界要重算 y 轴，只能整图重建
+        half = 0.31 if len(view) < 400 else (0.375 if len(view) < 1200 else 0.45)
+        span = max(float(hi - lo), 1e-9)
+        eps = span * 0.0008
+        top = c if c >= o else o
+        bottom = o if c >= o else c
+        if top - bottom < eps:
+            top = bottom + eps
+        try:
+            # 影线：最后一个线段
+            segs = self._k_wick.get_segments()
+            segs[-1] = [[i, l], [i, h]]
+            self._k_wick.set_segments(segs)
+            # 实体：最后一个 4 顶点路径
+            x0, x1 = i - half, i + half
+            # 🔴 顶点必须**原地按原形状写**：PolyCollection 的路径是「闭合」的，
+            # 4 个角的矩形在 Path 里实际是 5 个点（末点重复首点）+ CLOSEPOLY。
+            # 直接赋 4 个点会 `ValueError: Invalid codes array`（2026-12-03 实测），
+            # blit 就悄悄回落成整图重建了 —— 看着「没变快」但没有任何报错。
+            _set_last_quad(self._k_body, x0, bottom, x1, top)
+            vtop = max(v, float(st["vylim"][1]) * 1e-6 or 1e-9)
+            _set_last_quad(self._k_vol, x0, 0.0, x1, vtop)
+            cv = self.canvas_k
+            cv.restore_region(self._k_bg)
+            for a in st["arts"]:
+                a.axes.draw_artist(a)
+            fig = getattr(cv, "fig", None) or cv.figure
+            cv.blit(fig.bbox)
+            return True
+        except Exception as exc:                       # noqa: BLE001
+            # 只在 DEBUG 下说：正常回落是设计，不该刷屏；但排查「怎么没变快」
+            # 时需要知道是哪一个图元改不动
+            logging.getLogger("ttrade.result_view").debug("blit 回落：%r", exc)
+            return False
