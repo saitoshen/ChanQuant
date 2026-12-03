@@ -37,6 +37,7 @@ import os
 import time
 import urllib.request
 from datetime import datetime
+from datetime import time as dtime
 
 from ttrade import specs, symbols_info
 
@@ -288,6 +289,62 @@ def pnl_value(by_acct: dict) -> float:
     return round(_f(acc.get("balance")) - _f(acc.get("pre_balance")), 2)
 
 
+#: 允许推送的时段（本地时间，两端都含）。用户 2026-12-03：
+#: 「只在晚上 21:00 到凌晨 2:30 之间，和白天 9:00 到 15:15 之间推送，其余时间
+#:  不推送，否则可能账户登陆不上去」。
+#:
+#: 为什么这跟「登不上去」有关：推一次要读一次账户/持仓快照，而 SimNow 对同一
+#: 投资者只让**先来的那条会话**查持仓与资金（2026-12-03 实测 091435）。半夜、
+#: 早上那些非交易时段反复去动会话，是真会把登录挤掉的。
+PUSH_WINDOWS = ((dtime(9, 0), dtime(15, 15)), (dtime(21, 0), dtime(2, 30)))
+
+
+def in_push_window(ts=None) -> bool:
+    """此刻在不在允许推送的时段里。
+
+    第二段**跨零点**（21:00 → 次日 02:30），所以不能只写 `a <= t <= b`：
+    那样 `21:00–02:30` 永远判假，夜盘一笔都推不出去。
+    """
+    t = (ts or datetime.now()).time()
+    for a, b in PUSH_WINDOWS:
+        if a <= b:
+            if a <= t <= b:
+                return True
+        elif t >= a or t <= b:
+            return True
+    return False
+
+
+def push_window_text() -> str:
+    """时段的给人看的写法，界面和日志共用。"""
+    return " / ".join(f"{a.strftime('%H:%M')}–{b.strftime('%H:%M')}"
+                      for a, b in PUSH_WINDOWS)
+
+
+def account_ready(by_acct: dict) -> tuple[bool, str]:
+    """这一份账户明细能不能推 → `(行不行, 原因)`。
+
+    用户 2026-12-03 要的**第二道保险**：登录不上就不推。判据不用「有没有会话」
+    这种间接信号 —— 直接看这份快照里到底有没有一个能用的权益：
+
+    - 空的那份 ⇒ 没登录 / 账户名不对；
+    - `balance` 取不到或是 NaN ⇒ 登录了但首帧还没回来（天勤的 `Account.balance`
+      第一帧就是 NaN，见 #251），这时候推上去的持仓和盈亏全是空的。
+
+    宁可这一轮不推，也不能拿一份旧快照把表格刷成「看着正常其实早变了」。
+    """
+    if not by_acct:
+        return False, "没有该账户的数据（未登录 / 账户名不对）"
+    acc = by_acct.get("account") or {}
+    try:
+        v = float(acc.get("balance"))
+    except (TypeError, ValueError):
+        return False, "账户还没登录（拿不到权益）"
+    if math.isnan(v):
+        return False, "账户还没登录（权益还是空的，首帧没回来）"
+    return True, ""
+
+
 # --------------------------------------------------------------------- 推送
 
 def _post(url: str, body: dict, timeout: float = 20.0,
@@ -343,10 +400,17 @@ def _save_state(doc: dict) -> None:
         logger.warning("智能表格状态写不进去：%s", exc)
 
 
-def push(by_acct: dict, cfg: dict | None = None, dry: bool = False) -> dict:
+def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
+         zero_numbers: bool = False) -> dict:
     """把一份账户明细推到三张表。返回 `{"positions": n, "signal": n, "pnl": n}`。
 
     不抛异常（推送失败不该把界面打挂）：每个表的失败原因写进日志与返回值。
+
+    `zero_numbers=True` 把**数值**（持仓盈亏 / 当日盈亏）一律按 0 推。用户
+    2026-12-03 的口径：「其余时间不推送……推送把本来数值用 0 替代」。自动那条
+    在时段外直接不推（见 `in_push_window`）；手动点「立即推送」时人在跟前、
+    明确要推，就推 0 出去 —— 表格上不会留下「几小时前的仓位和盈亏被当成现在」。
+    信号表不动：那是逐笔成交，没有「时效数值」这回事。
     """
     cfg = cfg or load()
     acct_name = str(cfg.get("account") or "")
@@ -364,6 +428,8 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False) -> dict:
     if sect.get("url") and sect.get("fields"):
         f = sect["fields"]
         rows = position_rows(by_acct)
+        if zero_numbers:
+            rows = [{**r, "hold_pnl": 0, "day_pnl": 0} for r in rows]
         prev = st.setdefault("pos", {})
         seen, adds, upd = set(), [], []
         for r in rows:
@@ -459,7 +525,7 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False) -> dict:
     if sect.get("url") and sect.get("fields"):
         f = sect["fields"]
         day = _trading_day()
-        val = pnl_value(by_acct)
+        val = 0.0 if zero_numbers else pnl_value(by_acct)
         vals = {}
         if "date" in f:
             vals[f["date"]] = _ms(day)

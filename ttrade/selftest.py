@@ -2796,8 +2796,23 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(f"dry-run 计数不对：{res}")
         if S.push({}, S.load(), dry=True).get("error") == "":
             raise RuntimeError("空账户没报错")
+
+        # 两道保险（用户 2026-12-03）：时段 + 登录
+        from datetime import datetime as _dt
+
+        for _t, _want in (("2026-12-03 08:59", False), ("2026-12-03 09:00", True),
+                          ("2026-12-03 15:15", True), ("2026-12-03 17:06", False),
+                          ("2026-12-03 21:00", True), ("2026-12-04 02:30", True),
+                          ("2026-12-04 02:31", False)):
+            _got = S.in_push_window(_dt.strptime(_t, "%Y-%m-%d %H:%M"))
+            if _got != _want:
+                raise RuntimeError(f"推送时段判错：{_t} 得 {_got}（应 {_want}）")
+        if S.account_ready({"account": {"balance": float("nan")}})[0]:
+            raise RuntimeError("权益是 NaN 还说能推（持仓/盈亏会全是空）")
+        if not S.account_ready({"account": {"balance": 1e6}})[0]:
+            raise RuntimeError("正常权益被判成不能推")
         return ("符号补交易所 / 方向文本 / 平昨映射 / 毫秒时间 / 去重键 / 当日盈亏口径 / "
-                "配置归一化 / dry-run 三表计数")
+                "配置归一化 / dry-run 三表计数 / 推送时段（含跨零点）/ 登录检查")
 
     check("企业微信智能表格：LiveState → 三张表", _smartsheet_rows)
 
@@ -13552,6 +13567,15 @@ def _run() -> tuple[bool, list[str]]:
             and dp.chk_upd_options.isHidden() == (is_us or src_tq)
             and not dp.chk_upd_contracts.isChecked()
             and not dp.chk_upd_options.isChecked()
+            # 数据源卡「打开时的默认选项」（用户 2026-12-03 指定的那套）：
+            # 天勤 / 只勾日线 / 近 1 周 / 真实合约 ✓ / 基本面 ✗ / 期权 ✓
+            and dp.chk_periods["1d"].isChecked()
+            and not dp.chk_periods["1h"].isChecked()
+            and not dp.chk_periods["5m"].isChecked()
+            and dp.cb_tq_range.currentData() == 7
+            and dp.chk_tq_contracts.isChecked()
+            and not dp.chk_tq_edb.isChecked()
+            and dp.chk_tq_options.isChecked()
             # 每日定时补充：几条日程（盘后全量 / 日线 / 宏观 + 基本面）的控件
             # 都在、默认不勾（不能让用户装完就被自动跑一次几十分钟的下载），
             # 市场那两条的区间都是「近 1 天 / 近 1 周」两档。
