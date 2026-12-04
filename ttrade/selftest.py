@@ -1288,6 +1288,67 @@ def _run() -> tuple[bool, list[str]]:
         return ("默认线性 / 切对数真变 log / 亏穿退回线性并置灰＋说明 / "
                 "重画与换腿都保住选择")
 
+    def _trades_csv() -> str:
+        """交易记录「导出 CSV」（用户 2026-12-04）。
+
+        三件事必须钉住：**组合报告和单策略报告都要有按钮**、**数字写成真数字**
+        （界面上是 `+1,234`，原样写进 CSV 会被 Excel 当文本，求和排序全废）、
+        **导的是当前那张表**（按「看哪一条腿」过滤过的那一份）。
+        """
+        import csv as _csv
+        import tempfile
+
+        from PySide6.QtWidgets import (QFileDialog as _QFD, QMessageBox as _QMB,
+                                       QTableWidgetItem as _IT)
+
+        from gui import result_view as RV
+
+        if RV._csv_cell("+1,234") != 1234 or RV._csv_cell("-3,210") != -3210:
+            raise RuntimeError("`_csv_cell` 没把千分位转成数字")
+        if RV._csv_cell("—") != "" or RV._csv_cell("买入开多") != "买入开多":
+            raise RuntimeError("`_csv_cell` 把空值/文本列改坏了")
+
+        tmp = tempfile.mkdtemp(prefix="cq_csv_")
+        target = os.path.join(tmp, "trades.csv")
+        old = (_QMB.information, _QMB.warning, _QFD.getSaveFileName)
+        _QMB.information = staticmethod(lambda *a, **k: None)   # 别弹框卡住自检
+        _QMB.warning = staticmethod(lambda *a, **k: None)
+        _QFD.getSaveFileName = staticmethod(lambda *a, **k: (target, ""))
+        try:
+            for kind in ("single", "portfolio"):
+                v = RV.ResultView(kind)
+                page = v._build_trades_page()      # 留住引用，否则控件被回收
+                if getattr(v, "btn_trades_csv", None) is None:
+                    raise RuntimeError(f"{kind} 报告的交易记录页没有导出按钮")
+                t = v.tbl_trades
+                t.setRowCount(1)
+                vals = ["1", "买入开多", "2026-10-22 09:00", "3,150", "", "", "5",
+                        "+3,200", "80", "+3,120", "42", "进场：突破"]
+                for c in range(min(len(vals), t.columnCount())):
+                    t.setItem(0, c, _IT(vals[c]))
+                if os.path.isfile(target):
+                    os.remove(target)
+                v._export_trades_csv()
+                if not os.path.isfile(target):
+                    raise RuntimeError(f"{kind} 报告导出没写出文件")
+                with open(target, "rb") as fh:
+                    if not fh.read(3) == b"\xef\xbb\xbf":
+                        raise RuntimeError("导出的 CSV 没有 UTF-8 BOM，"
+                                           "Excel 打开中文是乱码")
+                with open(target, encoding="utf-8-sig", newline="") as fh:
+                    rows = list(_csv.reader(fh))
+                if rows[0][0] != "#" or "备注" not in rows[0]:
+                    raise RuntimeError(f"表头不对：{rows[0]}")
+                if rows[1][3] != "3150":
+                    raise RuntimeError(f"开仓价的千分位没去掉：{rows[1][3]!r}")
+                if rows[1][7] != "3200":
+                    raise RuntimeError(f"收益列没写成数字：{rows[1][7]!r}")
+                page.deleteLater()
+        finally:
+            _QMB.information, _QMB.warning, _QFD.getSaveFileName = old
+        return ("单策略 / 组合报告都有「导出 CSV」；导当前那一条腿；"
+                "千分位写成真数字（Excel 能求和）；UTF-8 BOM 不乱码")
+
     # 注意：`check()` 是立即执行的，这一项 import 了 Qt，
     # 要等下面的 `_window` 把 QApplication 建起来之前再验（见文件末尾的 check）
 
@@ -16548,6 +16609,7 @@ def _run() -> tuple[bool, list[str]]:
 
     check("截面腿查看回测：K线/阶段页不因缺 signal 崩溃", _cross_leg_chart_no_signal)
     check("资金曲线纵轴（线性 / 对数 / 亏穿退回）", _perf_yscale)
+    check("交易记录导出 CSV（单策略 / 组合）", _trades_csv)
 
     def _trade_pnl_quote():
         """交易页四处：持仓「当日盈亏」、成交「平仓盈亏」、CTP 委托时间、「报价」框。

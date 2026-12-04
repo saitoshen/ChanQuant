@@ -31,10 +31,12 @@
 from __future__ import annotations
 
 import logging
-
+import csv
+import os
 import time
 import traceback
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -49,10 +51,13 @@ from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMessageBox,
+    QPushButton,
     QScrollBar,
     QSizePolicy,
     QSplitter,
@@ -429,6 +434,27 @@ def _set_last_quad(coll, x0: float, y0: float, x1: float, y1: float) -> None:
         raise ValueError(f"预期 4/5 个顶点，实际 {n_v}")
     pth.vertices = quad                    # 形状一致 ⇒ codes 仍然合法
     coll.stale = True
+
+
+def _csv_cell(text):
+    """表格里的一格 → CSV 里的一格。**数字列写成真数字**。
+
+    界面上金额带千分位（`+1,234`），直接写进 CSV 会被 Excel 当成文本，
+    求和 / 排序全废。这里去掉逗号转成 int/float；`—`（空值）写空串。
+    纯文本列（备注、方向、日期）原样返回。
+    """
+    s = str(text if text is not None else "").strip()
+    if not s:
+        return ""
+    t = s.replace(",", "")
+    if t in ("—", "-", "–", "nan", "NaN", "None"):
+        return ""
+    try:
+        if t.lstrip("+-").replace(".", "", 1).isdigit():
+            return float(t) if "." in t else int(t)
+    except ValueError:
+        pass
+    return s
 
 
 class ResultView(QObject):
@@ -1048,7 +1074,20 @@ class ResultView(QObject):
         self.lbl_trades = QLabel("")
         self.lbl_trades.setObjectName("Hint")
         self.lbl_trades.setWordWrap(True)
-        lay.addWidget(self.lbl_trades)
+        # 提示占满一行，导出按钮贴右 —— 按钮跟着表格走（不是页脚），这样窄窗口
+        # 也不会被挤到看不见的地方
+        row_h = QHBoxLayout()
+        row_h.setSpacing(8)
+        row_h.addWidget(self.lbl_trades, 1)
+        self.btn_trades_csv = QPushButton("导出 CSV")
+        self.btn_trades_csv.setToolTip(
+            "把这张交易记录导成 CSV（Excel 双击直接打开，中文不乱码）。\n\n"
+            "导的是**当前看到的那一份**：上面「看哪一条腿」选了什么，就只导那一条\n"
+            "（单策略报告没有这个下拉，导全表）。\n\n"
+            "数字列写成真数字（去掉千分位），Excel 里能直接求和 / 排序。")
+        self.btn_trades_csv.clicked.connect(self._export_trades_csv)
+        row_h.addWidget(self.btn_trades_csv, 0)
+        lay.addLayout(row_h)
 
         # 「收益 / 成本 / 累计盈亏」三列都是**金额**。百分比说不出「这笔亏了
         # 3200 块」，成本更只有折成钱才看得见疼 —— 一笔毛赚 0.05%、成本 0.1%
@@ -1086,6 +1125,82 @@ class ResultView(QObject):
         h.setStretchLastSection(True)
         lay.addWidget(self.tbl_trades, 1)
         return w
+
+    def _dlg_parent(self):
+        """弹框的父窗口：`parent()` 不一定是个 QWidget（宿主可能传 QObject），
+        直接丢给 `QMessageBox` 会 TypeError。不是窗口就给 None（还能弹，只是不居中）。"""
+        p = self.parent()
+        return p if isinstance(p, QWidget) else None
+
+    def _trades_csv_default(self) -> str:
+        """导出对话框的默认文件名。
+
+        带上「现在看的是哪条腿」和时间戳：一份报告里不同品种 / 策略各导一次，
+        名字一样会互相覆盖（用户在同一个目录连导三次，前两次就没了）。
+        """
+        from ttrade.paths import user_dir
+
+        leg = self._leg_key()
+        if leg:
+            base = str(leg)
+        else:
+            base = "组合报告" if self.kind == "portfolio" else "回测交易记录"
+        # 腿名可能是「AG_SHFE」这种，也可能带 `/`（多品种标签）—— 路径分隔符和
+        # Windows 的非法字符一律换掉，否则保存对话框会报「文件名无效」
+        for ch in '\\/:*?"<>|':
+            base = base.replace(ch, "_")
+        return os.path.join(user_dir(),
+                            f"{base}_交易记录_{datetime.now():%Y%m%d_%H%M}.csv")
+
+    def _export_trades_csv(self) -> None:
+        """把**当前这张**交易记录表导成 CSV（用户 2026-12-04）。
+
+        导的是表格里看到的那一份：`_fill_trades` 按「看哪一条腿」过滤、按开仓
+        时间排过序，这里直接照抄单元格 —— 另起一条「从 `self.trades` 重新筛」
+        的路，两边迟早会漂（组合报告的腿是策略名、截面是品种名，判据本来就有
+        两套）。数字列用 `_csv_cell()` 去掉千分位写成真数字。
+        """
+        tbl = getattr(self, "tbl_trades", None)
+        if tbl is None:
+            return
+        n = tbl.rowCount()
+        if n <= 0:
+            QMessageBox.information(
+                self._dlg_parent(), "导出交易记录",
+                "现在这张表是空的（这次回测没有产生交易，或者选中的那条腿是空仓）。")
+            return
+        cols = tbl.columnCount()
+        head = []
+        for c in range(cols):
+            it = tbl.horizontalHeaderItem(c)
+            head.append(it.text() if it is not None else f"列{c + 1}")
+        path, _ = QFileDialog.getSaveFileName(
+            self._dlg_parent(), "导出交易记录",
+            self._trades_csv_default(), "CSV 文件 (*.csv)")
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        body = []
+        for r in range(n):
+            row = []
+            for c in range(cols):
+                it = tbl.item(r, c)
+                row.append(_csv_cell(it.text() if it is not None else ""))
+            body.append(row)
+        try:
+            # utf-8-sig：带 BOM，Excel 双击打开中文表头才不乱码（utf-8 会乱）
+            with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                wr = csv.writer(fh)
+                wr.writerow(head)
+                wr.writerows(body)
+        except OSError as exc:                       # 只读目录 / 文件被占用
+            QMessageBox.warning(self._dlg_parent(), "导出失败",
+                                f"写不进这个文件：{exc}\n\n{path}")
+            return
+        QMessageBox.information(
+            self._dlg_parent(), "导出交易记录",
+            f"已导出 {n} 笔，共 {len(head)} 列到：\n{path}")
 
     # ---- 阶段分析
 
