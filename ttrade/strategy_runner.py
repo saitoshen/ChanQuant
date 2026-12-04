@@ -2823,8 +2823,23 @@ class PortfolioRunner:
                 self._sync_underlying(st, key)
                 df = self._signal_frame(st, kl)
                 if df is None or df.empty or not st.frame_ok:
-                    return {}, (f"{st.cfg.symbol}：{st.frame_note or '行情帧不可用'}，"
-                                "截面本轮不算（保持上一组权重）")
+                    # 🔴 **换月不许整篮停**（2026-12-04 用户：截面策略里一个品种换月，
+                    # 整条截面就不算了）。截面是一篮子同时刻的横截面，缺一条腿本来
+                    # 就没法排序；但「那条腿只是最后几根 bar 的复权因子待重刷」和
+                    # 「那条腿根本没数据」是两回事 —— 前者用「库尾为止」的前复权历史
+                    # 就能继续（价格链连续，不会拿 `adj_factor=1.0` 造出假跳空），
+                    # 后者才该等。
+                    # 因子重刷走 `_maybe_switch_topup()`（叫天勤写库 + 按新切换表重刷），
+                    # 完成之后 `_refresh_db_stamp()` 会让 `_qfq_base` 作废、自动恢复全量。
+                    df = self._cross_history_only(st)
+                    if df is None or df.empty:
+                        return {}, (f"{st.cfg.symbol}：{st.frame_note or '行情帧不可用'}，"
+                                    "截面本轮不算（保持上一组权重）")
+                    note = (f"{st.cfg.symbol}：{st.frame_note or '行情帧降级'}"
+                            " → 该腿改按「库尾为止」的前复权历史参与，不整篮停")
+                    if getattr(st, "_cross_fb_note", "") != note:
+                        st._cross_fb_note = note
+                        self._diagw("XSEC", f"{x.cfg.title()}：{note}")
                 if len(df) > 1 and barclock.tail_is_live(
                         df.index[-1], st.cfg.symbol, st.cfg.exchange, st.cfg.period):
                     # 和 `_refresh_signal` 同一条规矩：最后一根还在走，不算它
@@ -2834,6 +2849,28 @@ class PortfolioRunner:
                 st.last_bar = last
             out[k] = x.get(k)
         return out, ""
+
+    def _cross_history_only(self, st: SlotState) -> pd.DataFrame | None:
+        """该腿拿不到可用帧时，退回「库尾为止」的前复权历史。
+
+        只用在截面里（`_cross_frames`）。单品种的 `_refresh_signal` 仍然宁可不算
+        也不拿半截数据 —— 那里一个品种就是一条策略，宁可不交易也不能瞎算；而截面
+        是一篮子排序，缺一条腿的代价是**整篮停摆**，比这一条腿少几根新 bar 糟得多。
+        """
+        base = self._qfq_base.get(self._skey(st.cfg))
+        if base is None or base.empty:
+            return None
+        df = base.copy()
+        if len(df) > 1 and barclock.tail_is_live(
+                df.index[-1], st.cfg.symbol, st.cfg.exchange, st.cfg.period):
+            df = df.iloc[:-1]
+        if len(df) < 2:
+            return None
+        try:
+            df = self._with_aux(st, df)
+        except Exception:                        # noqa: BLE001 - 衍生列拿不到也要能算
+            pass
+        return _fill_trading_day(df)
 
     def _cross_load_period(self, cfg, period: str) -> dict:
         """截面第一步 / 第二步专用周期的**全品种**行情（前复权 + 衍生列 + 同区间）。

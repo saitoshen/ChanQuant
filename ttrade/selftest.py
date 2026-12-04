@@ -17140,6 +17140,37 @@ def _run() -> tuple[bool, list[str]]:
 
     check("行情源全系统只有一份（策略 / K 线 / 组合页同源）", _one_feed_source)
 
+    def _cross_switch_no_stall():
+        """截面里一条腿换月，**不许整篮停**（用户 2026-12-04）。
+
+        现场：`全品种截面对冲4: CY: 库尾之后有换月，复权因子待重刷 … 截面本轮不算
+        （保持上一组权重）` —— 30 个品种里一个换月，整篮停摆一整轮。
+
+        `_cross_frames()` 原来只要有一条腿 `frame_ok=False` 就 `return {}, 原因`。
+        现在该腿退回「库尾为止的前复权历史」（价格链连续，不会用 `adj_factor=1.0`
+        造假跳空），其余腿照常；因子重刷完自动恢复全量。
+        """
+        import inspect
+
+        from ttrade import strategy_runner as SR
+
+        src = inspect.getsource(SR.PortfolioRunner._cross_frames)
+        i_fb = src.find("_cross_history_only")
+        i_ret = src.find('return {}, (f"{st.cfg.symbol}：')
+        if i_fb < 0:
+            raise RuntimeError("`_cross_frames` 没有兜底 ⇒ 一条腿换月整篮停")
+        if 0 <= i_ret < i_fb:
+            raise RuntimeError("兜底写在放弃之后（永远走不到）")
+        fb = inspect.getsource(SR.PortfolioRunner._cross_history_only)
+        if "_qfq_base" not in fb:
+            raise RuntimeError("兜底没取本地前复权历史")
+        if "tail_is_live" not in fb:
+            raise RuntimeError("兜底帧没裁掉正在走的那根")
+        return ("换月那条腿退回「库尾为止的前复权历史」继续参与截面；"
+                "其余腿照常；库里没历史时仍然整篮停")
+
+    check("截面里一条腿换月不整篮停", _cross_switch_no_stall)
+
     def _strat_pnl_three_cols():
         """策略列表的「品种价格 / 当日盈亏 / 持仓盈亏」三列。
 
