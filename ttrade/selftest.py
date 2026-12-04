@@ -21784,6 +21784,110 @@ def _run() -> tuple[bool, list[str]]:
 
     check("因子不吃未来数据（截断不变性 · slope_20/60 曾整条前视）", _factor_no_lookahead)
 
+    def _sector_no_lookahead():
+        """板块类因子（含「板块动量 10」）不许吃未来数据（用户 2026-12-04）。
+
+        这一族**不是纯算术**：值来自一个另建的板块指数面板，中间隔着一层
+        「日频 → bar」的日期映射。映射写错一天（比如盘中 09:00 那根拿到当天
+        收盘算的板块收益）就是标准未来函数，而且回测照样能跑、IC 还更好看。
+
+        三条判据：
+        ① 截断不变性：`f(df)[t] == f(df[:t+1])[t]`（真日线，逐位相等，
+           并且必须**真的比过**足够多点 —— 全 NaN 的空过是假绿）；
+        ② 5m 哨兵探针：把**当天**的板块指数改成 999%，当天所有 bar 的映射值
+           必须一个都不变（说明用的是前一交易日）；同一天内所有 bar 的值一致；
+        ③ 日线反向对照：改当天值**必须**影响当天那根（收盘后算、下一根才下单），
+           但**不许**影响更早的任何一根。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import factors as F
+        from ttrade import factors_ext as FX
+        from ttrade import tqdata
+
+        try:
+            d = tqdata.load_main("RB", "SHFE", "1d")
+        except Exception as exc:                     # noqa: BLE001
+            return f"跳过（取不到日线：{type(exc).__name__}）"
+        if d is None or len(d) < 800:
+            return "跳过（本地日线太短）"
+
+        keys = ["sector_mom_10", "sector_ret_20", "sector_vol_20",
+                "sector_corr_20", "commodity_mom_10", "commodity_vol_20"]
+        bad: list[str] = []
+        for key in keys:
+            fn = F.FACTORS[key].func
+            full = fn(d)
+            if int(full.notna().sum()) < 200:
+                bad.append(f"{key} 几乎全是 NaN（因子没算出来，判据会空过）")
+                continue
+            tried = 0
+            for t in (600, 1200, 2000, len(d) - 1):
+                if t >= len(d) or t <= 0:
+                    continue
+                a, b = full.iloc[t], fn(d.iloc[: t + 1]).iloc[t]
+                if pd.isna(a) and pd.isna(b):
+                    continue
+                tried += 1
+                if pd.isna(a) != pd.isna(b):
+                    bad.append(f"{key} t={t}: 全样本={a!r} 截断={b!r}")
+                    break
+                if float(a) != float(b):             # 逐位，不给容差
+                    bad.append(f"{key} t={t}: {float(a):.10g} ≠ {float(b):.10g}")
+                    break
+            if tried < 3:
+                bad.append(f"{key} 只比了 {tried} 个点（切点都落在 NaN 上）")
+
+        # ---- 5m：哨兵探针 + 日内一致性 ----
+        try:
+            m = tqdata.load_main("RB", "SHFE", "5m").iloc[-2500:]
+        except Exception:                            # noqa: BLE001
+            m = None
+        if m is not None and len(m) > 500:
+            sec = FX._SECTOR_OF.get("RB")
+            panel = FX._sector_panel().get("idx") or {}
+            idx = panel.get(f"sector_{sec}")
+            if idx is not None and len(idx):
+                day = FX._day(m)
+                days = pd.DatetimeIndex(sorted(set(day)))
+                probe = days[-1]
+                hit = pd.DatetimeIndex(idx.index).normalize() == probe
+                if hit.any():
+                    bump = idx.copy()
+                    bump.iloc[int(np.where(hit)[0][0])] = 9.99
+                    base = FX._map_index(m, idx)
+                    after = FX._map_index(m, bump)
+                    same = ((base - after).abs() < 1e-15).to_numpy()[day == probe]
+                    if not bool(same.all()):
+                        bad.append("5m：当天板块指数变了，当天 bar 的值也跟着变了"
+                                   " ⇒ 盘中用了当天收盘（未来函数）")
+                    per_day = pd.Series(base.to_numpy(), index=m.index).groupby(
+                        day.to_numpy()).nunique(dropna=True)
+                    if int(per_day.max()) > 1:
+                        bad.append("5m：同一交易日内 bar 之间取值不一致")
+                # ---- 日线反向对照 ----
+                day_d = FX._day(d)
+                last_day = pd.DatetimeIndex(sorted(set(day_d)))[-1]
+                hd = pd.DatetimeIndex(idx.index).normalize() == last_day
+                if hd.any():
+                    bump2 = idx.copy()
+                    bump2.iloc[int(np.where(hd)[0][0])] = 9.99
+                    a2, b2 = FX._map_index(d, idx), FX._map_index(d, bump2)
+                    dif = ((a2 - b2).abs() > 1e-15).to_numpy()
+                    if not bool(dif[day_d.to_numpy() == last_day].any()):
+                        bad.append("日线：当天收盘没参与当天那根（口径变了？）")
+                    if bool(dif[day_d.to_numpy() < last_day].any()):
+                        bad.append("日线：改当天值影响了更早的 bar ⇒ 把未来喂给了过去")
+
+        if bad:
+            raise RuntimeError("板块类因子吃了未来数据：" + "；".join(bad))
+        return ("板块 6 个因子（含板块动量 10）逐点满足截断不变性；5m 整体后移一个"
+                "交易日（哨兵实测当天值改 999% 不影响当天 bar）；日线用当天收盘但"
+                "不影响更早的 bar；回测 `roll(sig,1)` 下一根开盘成交")
+
+    check("板块类因子不吃未来数据（含板块动量 10）", _sector_no_lookahead)
+
     def _ctp_exit_no_release():
         """关窗那条路**不许** `Release()` —— 那是 6 次 0xc0000005 的现场。
 
