@@ -7559,23 +7559,24 @@ class MainWindow(QMainWindow):
         self.lbl_live_msg.setText("正在连接…")
 
     def _on_feed_source_changed(self, key: str) -> None:
-        """行情源切了：K 线会话按新源重连（全系统只有一个行情源）。
+        """行情源切了：只改「K 线读哪条 hub」，**一根连接都不动**。
 
-        账户那条线**不动** —— 登录状态、持仓、委托都在账户连接上，换源跟它们
-        无关。但订阅是按源建的，没有「就地换源」：整条会话重起一遍最省事，也
-        不会出现「一半 bar 来自 A、一半来自 B」。
+        🔴 原来这里 `self.live.stop()` + 重新 `_on_trade_connect()` 整条会话重起 ——
+        那会把天勤账户会话的引用放掉（refs 归零就 close），用户看到的就是
+        「切到融航，快期模拟被登出」（2026-12-04 现场）。行情切换不该影响账户，
+        所以改成**就地换 feed**：`HubSet.feed` 指向新源那条 hub 即可，订阅不动。
+
+        新源没有已登录的 hub 时（比如没登过 CTP 账户）**保持原样**，并在实时提示
+        里说清楚 —— 宁可图暂时还用老源，也不去踢账户。
         """
-        specs = list(getattr(self, "_live_specs", []) or [])
-        if not specs:
-            return
         try:
-            running = any(self.live.is_running(s.name) for s in specs)
+            ok = bool(self.live.set_feed(key))
         except Exception:                        # noqa: BLE001
-            running = False
-        if not running:
-            return                  # 没在跑：下次「连接」自然就用新源
-        self.live.stop(wait=False)
-        self._on_trade_connect((specs, key))
+            ok = False
+        if not ok:
+            self.lbl_live_msg.setText(
+                f"行情源已切到 {key}，但该源还没有已登录的账户："
+                "K 线继续用现有连接（账户登录状态未受影响）")
 
     def _on_live_stop(self) -> None:
         self.live.stop(wait=False)

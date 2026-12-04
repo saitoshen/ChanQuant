@@ -164,6 +164,22 @@ class HubSet:
             self.underlying = getattr(feed, "underlying", "")
         return bad
 
+    def set_feed(self, key: str) -> bool:
+        """就地换「K 线读哪条 hub」，**不登录、不断开任何连接**。
+
+        用户 2026-12-04：切换行情源只影响行情，不能影响账户登录。原来 app 那边
+        是「停掉整条会话再重连」，一停就把天勤账户会话的引用放掉了（refs 归零
+        ⇒ close），现场表现就是「切到融航，快期模拟被登出」。
+
+        新源没有已登录的 hub 时返回 False，**保持原样**（图继续用老源），
+        宁可显示不完美，也不去踢账户。
+        """
+        k = str(key or "")
+        if k and k in self.hubs:
+            self.feed = k
+            return True
+        return False
+
     def bars(self):
         hub = self.hubs.get(self.feed)
         if hub is None:
@@ -896,6 +912,27 @@ class LiveController(QObject):
 
         sess.worker.submit(job)
         return True
+
+    def set_feed(self, key: str) -> bool:
+        """把「K 线读哪条 hub」推给每个已连会话（后台线程执行）。
+
+        返回是否有**至少一条**会话真的换过去了。全都没换（新源没有已登录账户）
+        就返回 False，界面据此提示，而不是假装切成功。
+        """
+        k = str(key or "")
+        if not k:
+            return False
+        try:
+            sessions = list(self._sessions.values())
+            # 「有没有该源的会话」由后端直接判，不必等后台线程回报（不阻塞界面）
+            hit = any(str(getattr(s, "backend", "")) == k for s in sessions)
+            self.feed = k
+            if hit:
+                for s in sessions:
+                    s.submit(lambda hs, kk=k: hs.set_feed(kk))
+            return bool(hit)
+        except Exception:                        # noqa: BLE001
+            return False
 
     def watch(self, symbols) -> bool:
         """让「报价」框盯一批合约（`SHFE.rb2601` 这种天勤写法）。

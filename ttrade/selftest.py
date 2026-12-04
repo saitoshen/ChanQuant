@@ -17209,6 +17209,20 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("柜台行情没 retain 引用 ⇒ 账户一登出，行情跟着断")
         if not hasattr(hubreg, "retain"):
             raise RuntimeError("`hubreg.retain` 没了")
+        # 切源**不许**重启会话（一 stop 就把天勤账户的引用放掉 ⇒ 被登出）
+        chg = inspect.getsource(GA.MainWindow._on_feed_source_changed)
+        # 只看代码体：文档字符串里会解释「原来这里 live.stop()」这些话
+        chg_body = chg.split('"""')[-1] if '"""' in chg else chg
+        if "live.stop" in chg_body or "_on_trade_connect" in chg_body:
+            raise RuntimeError("切行情源还在重启会话 ⇒ 会把账户登出"
+                               "（2026-12-04 现场：切融航，快期模拟掉了）")
+        if "live.set_feed" not in chg:
+            raise RuntimeError("切行情源没有就地换 feed")
+        from gui import live as GL
+
+        if not hasattr(GL.HubSet, "set_feed") or not hasattr(GL.LiveController,
+                                                             "set_feed"):
+            raise RuntimeError("缺 `set_feed`：切源无法只改「读哪条 hub」")
         conn = inspect.getsource(GA.MainWindow._on_trade_connect)
         if ".peek()" not in conn:
             raise RuntimeError("登录账户没按 `peek()` 读行情源（可能又用 get() 连了行情）")
