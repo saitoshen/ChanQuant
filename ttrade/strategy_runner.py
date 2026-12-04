@@ -1155,7 +1155,7 @@ def _fill_trading_day(df: pd.DataFrame) -> pd.DataFrame:
 
     🔴 为什么需要（2026-12-02 碳酸锂 sbbox）：`trading_day` 有三个来源 —— 本地库
     那一列、`merge_live()` 给新增段算的、`tqdata.merge_bars()` 合成时取的。只要
-    有一条路径漏了这一列（实时段 / 补数段 / 天勤影子段），这些行就是 NaN，而
+    有一条路径漏了这一列（实时段 / 补数段 / 天勤补数段），这些行就是 NaN，而
     「按交易日取当日开盘 / 昨日振幅」的策略（`sbbox` 这一族）拿到 NaN 之后
     `up` 也是 NaN ⇒ **当天一根都不入场**，界面上就是「早上明明开了仓，下午信号
     没了」。`strategies._trading_days()` 那边也加了一道兜底，这里是让整帧自洽
@@ -1295,8 +1295,8 @@ class PortfolioRunner:
         self._top_try: dict[tuple[str, str, str], float] = {}
         # 每轮 tick 允许多少次补库 IO，见 `TOPUP_PER_TICK`
         self._topup_left = TOPUP_PER_TICK
-        #: 当前行情源是不是天勤。柜台源（CTP / 融航）要额外挂天勤影子补历史，
-        #: 这个标记在 `_subscribe()` 里维护，`_shadow_segment()` 靠它分流。
+        #: 当前行情源是不是天勤。柜台源（CTP / 融航）要额外挂基础行情（天勤）补历史，
+        #: 这个标记在 `_subscribe()` 里维护，`_base_segment()` 靠它分流。
         self._feed_is_tq = True
         # (品种_交易所@周期) -> 上次真去订阅/维护的时刻。日线截面腿按
         # `DAILY_CROSS_POLL_SEC` 节流，中间 tick 只读活引用，不重复 IO
@@ -2255,7 +2255,7 @@ class PortfolioRunner:
                 # 🔴 2026-12-01 起停机策略也**不再**顺手补库：`topup.save()` 会和
                 # tick 抢 DuckDB 写锁，几十条策略轮着来的时候写锁冲突不断，日志
                 # 里那条「库被别的连接锁着」一整天在重试。库的保鲜交给数据管理
-                # 页的盘后定时补数；盘中要「补到 T」由 `_shadow_segment()` 在内存
+                # 页的盘后定时补数；盘中要「补到 T」由 `_base_segment()` 在内存
                 # 里做（不写库）。换月那种必须重刷全历史因子的，走
                 # `_maybe_switch_topup()`，一天一次。
                 continue
@@ -2451,14 +2451,14 @@ class PortfolioRunner:
         # 2026-11-23 棕榈油就是这样拿到别人订的 1h 序列、日线策略按小时线算信号。
         self.feed.request_kline(tq, dur, length)
         self.feed.request_quote(tq)
-        # 🔴 柜台源额外订一条**天勤影子**序列（2026-12-01 用户）：CTP / 融航只能
+        # 🔴 柜台源额外订一条**基础行情（天勤）**序列（2026-12-01 用户）：CTP / 融航只能
         # 订 tick，bar 是 `_BarBuilder` 从订阅那一刻才开始攒的，所以 T 那根缺了
         # 启动之前那一段 —— 5m 缺几分钟，日线直接缺掉整段夜盘、`open` 变成
         # 启动价。天勤能订 5m / 1h / 1d 且末根是服务端从 bar 起点攒的，用它播种。
         # 纯行情通道、只要 `TqAuth`，不占资金账户，也不写库。
         self._feed_is_tq = (str(getattr(self.feed, "source", "tq") or "tq") == "tq")
         if not self._feed_is_tq:
-            self.feed.request_shadow_kline(tq, dur, length)
+            self.feed.request_base_kline(tq, dur, length)
         kl = self.feed.peek_kline(tq, dur)
         if kl is not None:
             # 只缓存拿得到的：没回填时 `_klines` 不写空值，否则上面那句
@@ -2469,7 +2469,7 @@ class PortfolioRunner:
         if q is not None:
             self._quotes[key] = q
         # 🔴 `_top_up()` 2026-12-01 起**不再每轮调**（用户定）：补历史交给
-        # ① 内存：`_shadow_segment()` 用天勤影子把库尾补到 T，不写库；
+        # ① 内存：`_base_segment()` 用基础行情（天勤）把库尾补到 T，不写库；
         # ② 保鲜库：数据管理页那个盘后定时补数；
         # ③ 换月：`_maybe_switch_topup()` 当天一次，写库 + 重读。
         # `topup.save()` 会和 tick 抢 DuckDB 写锁，写锁冲突时那条
@@ -2477,15 +2477,15 @@ class PortfolioRunner:
         self._ensure_live_data(st)
 
     def _seed_live_tail(self, st: SlotState, tq: str, dur: int, kl) -> None:
-        """柜台源：用天勤影子末根给当前这根 bar 播种（同一根 bar 只播一次）。
+        """柜台源：用基础行情（天勤）末根给当前这根 bar 播种（同一根 bar 只播一次）。
 
         🔴 只在柜台源做。天勤源的 `get_kline_serial` 末根本来就是服务端从 bar
         起点攒的，再覆盖一遍纯属多余，还会把天勤那份更高的精度打掉。
 
         节流两层：
         - **成功**：按「序列末根的纳秒」记，同一根 bar 只播一次（`seed_bar`
-          自己也有 `_seeded` 兜底，这里少取一次 `shadow_tail`）；
-        - **失败**：30 秒再试。影子通道要后台登录（3~4 秒），刚切源那几轮
+          自己也有 `_seeded` 兜底，这里少取一次 `base_tail`）；
+        - **失败**：30 秒再试。基础行情通道要后台登录（3~4 秒），刚切源那几轮
           必然拿不到，不能每个 tick 都白问一遍。
         """
         if getattr(self, "_feed_is_tq", True):
@@ -2505,7 +2505,7 @@ class PortfolioRunner:
         if done_ns == cur_ns:
             return                               # 这根 bar 已经播过
         if done_ns == 0 and now - done_at < 30.0:
-            return                               # 上次没播成，等影子就绪
+            return                               # 上次没播成，等基础行情就绪
         try:
             ok = bool(self.feed.seed_live_tail(tq, dur))
         except Exception as exc:                 # noqa: BLE001
@@ -2517,9 +2517,9 @@ class PortfolioRunner:
             notes = self._tail_note = {}
         if ok:
             if notes.pop(key, None):
-                self._log(f"{st.title()}：天勤影子恢复，T 半根已补齐")
+                self._log(f"{st.title()}：基础行情（天勤）恢复，T 半根已补齐")
             return
-        msg = (f"行情源是{self._feed_label()}且天勤影子行情未就绪 —— "
+        msg = (f"行情源是{self._feed_label()}且基础行情（天勤）行情未就绪 —— "
                f"T 那根 {st.cfg.period} bar 只有订阅之后的 tick"
                "（日线会缺掉整段夜盘）。天勤通道恢复后自动补齐")
         if notes.get(key) != msg:
@@ -2594,7 +2594,7 @@ class PortfolioRunner:
         🔴 **生产代码里没有任何调用点**（2026-12-03 用户问「实盘加载怎么还有
         写的动作」，就是看见了它）。2026-12-01 起就不每轮调，之后彻底没人用；
         现在只有自检 `补历史只认天勤` 拿它当口径判据。留着是**反面教材**：
-        告诉后来的人「别再加回来」。真要补库走三条：内存影子段（不写库）、
+        告诉后来的人「别再加回来」。真要补库走三条：内存补数段（不写库）、
         数据管理页盘后补数、换月当天一次（`_maybe_switch_topup`）。
 
         落的是**源周期**（5m / 1h）：15m / 30m / 2h / 4h 在库里本来就是由它们
@@ -3629,15 +3629,15 @@ class PortfolioRunner:
             self._qfq_base.clear()
             self._log("本地行情库有更新，已重读前复权历史（不用重启程序）")
 
-    #: 影子补数段与库尾的价格容差（相对差）。超了就当「口径对不上」，不补。
+    #: 基础行情补数段与库尾的价格容差（相对差）。超了就当「口径对不上」，不补。
     SHADOW_PX_TOL = 0.02
 
-    def _shadow_note(self, st: SlotState, msg: str) -> None:
+    def _base_note(self, st: SlotState, msg: str) -> None:
         """同一个原因只说一次（换成别的原因才再说）。"""
         key = self._skey(st.cfg)
-        rec = getattr(self, "_shadow_notes", None)
+        rec = getattr(self, "_base_notes", None)
         if rec is None:
-            rec = self._shadow_notes = {}
+            rec = self._base_notes = {}
         if rec.get(key, "") == msg:
             return
         rec[key] = msg
@@ -3688,8 +3688,8 @@ class PortfolioRunner:
                   "复权因子（这一轮走写库 + 重读，之后恢复内存补数）")
         return True
 
-    def _shadow_segment(self, st: SlotState, base: pd.DataFrame) -> pd.DataFrame:
-        """柜台源：天勤影子里「库尾及之后」那一段，给 `merge_live` 当历史基底。
+    def _base_segment(self, st: SlotState, base: pd.DataFrame) -> pd.DataFrame:
+        """柜台源：基础行情（天勤）里「库尾及之后」那一段，给 `merge_live` 当历史基底。
 
         🔴 为什么要它（2026-12-01 用户）：柜台只能订 tick，`BrokerApi._seed()`
         灌进序列的历史是**启动那一刻**从库里读的。库要是没到 T−1（前一天盘后
@@ -3697,15 +3697,15 @@ class PortfolioRunner:
         再整份重读来补 —— 那要抢 DuckDB 写锁，写锁冲突时 `_top_err` 会一整天
         反复重试「库被别的连接锁着」。
 
-        而天勤影子序列本来就连着「到 T−1 的历史 + T 半根」，从内存里切一段
+        而基础行情（天勤）序列本来就连着「到 T−1 的历史 + T 半根」，从内存里切一段
         接上就行：**不写库、不重读、不碰锁**。
 
         **三条守卫**（任一不过就返回空表，退回老行为并写一行日志）：
 
-        ① 影子没连上 / 没订上这个合约 ⇒ 空；
+        ① 基础行情没连上 / 没订上这个合约 ⇒ 空；
         ② 库尾之后发生过**换月** ⇒ 空。换月要把整段历史的 `adj_factor` 按切换表
            重算，只在内存补一段会在接缝处造一次假跳空，这种躲不掉，只能写库；
-        ③ 影子段和库尾的重叠处价格对不上（相对差 > `SHADOW_PX_TOL`）⇒ 空。这一条
+        ③ 补数段和库尾的重叠处价格对不上（相对差 > `SHADOW_PX_TOL`）⇒ 空。这一条
            兜「切换表还没刷到新换月」：表里没记，但价已经跳了。
 
         返回**原始价**（没有 `adj_factor` 列）：下游 `merge_live` 会把重叠段乘上
@@ -3719,22 +3719,22 @@ class PortfolioRunner:
         if feed is None:
             return pd.DataFrame()
         try:
-            ready = feed.shadow_ready()
+            ready = feed.base_ready()
         except Exception:                        # noqa: BLE001
             return pd.DataFrame()
         if not ready:
-            self._shadow_note(st, "行情源是柜台且天勤影子未就绪 —— 历史只能用到"
-                                  "本地库为止（补到 T−1 要等影子连上）")
+            self._base_note(st, "行情源是柜台且基础行情（天勤）未就绪 —— 历史只能用到"
+                                  "本地库为止（补到 T−1 要等基础行情连上）")
             return pd.DataFrame()
         tq = trade_symbol(st.cfg.symbol, st.cfg.exchange)
         src, _n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))
         dur = RT_SEC[src]
         try:
-            ser = feed.peek_shadow_kline(tq, dur)
+            ser = feed.peek_base_kline(tq, dur)
         except Exception:                        # noqa: BLE001
             ser = None
         if ser is None or not len(ser):
-            self._shadow_note(st, "天勤影子还没回填这个合约的 K 线 —— 本根只用本地库")
+            self._base_note(st, "基础行情（天勤）还没回填这个合约的 K 线 —— 本根只用本地库")
             return pd.DataFrame()
         seg = bars_from_serial(ser, st.cfg.period)
         if seg.empty:
@@ -3745,7 +3745,7 @@ class PortfolioRunner:
         # 柜台源的 5m 是从**订阅那一刻**开始攒的，先合成再切「库尾之后」，
         # 段首就落在半根 30m 的中间 ⇒ 整段错位（09:00-09:30 那根变成 10:05-10:30），
         # 和库里那份的边界一根都对不上，于是最后几根被当成「新 bar」重复追加、
-        # 或者干脆缺失。统一由 `_signal_frame()` 在「影子段 + 柜台 tick 段」
+        # 或者干脆缺失。统一由 `_signal_frame()` 在「补数段 + 柜台 tick 段」
         # 合完之后**合成一次**。
         #
         # 同理，切点也不能是「库尾那根」—— 要从**库尾所属交易日的第一根**开始，
@@ -3762,11 +3762,11 @@ class PortfolioRunner:
         else:
             seg = seg[seg.index >= base.index[-1]]
         if seg.empty:
-            self._shadow_note(st, "天勤影子比本地库还旧，补不上")
+            self._base_note(st, "基础行情（天勤）比本地库还旧，补不上")
             return pd.DataFrame()
 
         # ③ 重叠处价格校验：切换表可能还没刷到这次换月，但价已经跳了。
-        #    拿影子在「库尾那一刻」的价和库尾比 —— 同一时刻才可比（目标周期下
+        #    拿基础行情在「库尾那一刻」的价和库尾比 —— 同一时刻才可比（目标周期下
         #    库尾那根 = 该组最后一根源周期 bar，close 天然相等）。
         try:
             ref_ts = base.index[-1]
@@ -3774,15 +3774,15 @@ class PortfolioRunner:
                 ref = float(base["close"].iloc[-1])
                 got = float(seg.loc[ref_ts, "close"])
                 if ref > 0 and abs(got - ref) / ref > self.SHADOW_PX_TOL:
-                    self._shadow_note(
-                        st, f"影子和库尾价差 {got - ref:+.2f}（{ref:.2f} → "
+                    self._base_note(
+                        st, f"基础行情与库尾价差 {got - ref:+.2f}（{ref:.2f} → "
                             f"{got:.2f}），口径对不上 —— 本根只用本地库，"
                             "等切换表刷新")
                     self._maybe_switch_topup(st)
                     return pd.DataFrame()
         except Exception:                        # noqa: BLE001
             pass
-        self._shadow_note(st, "")
+        self._base_note(st, "")
         return seg
 
     def _switch_guard(self, st: SlotState, base: pd.DataFrame,
@@ -3829,20 +3829,20 @@ class PortfolioRunner:
                 cache[ck] = (now, crossed)
         if not crossed:
             return True
-        self._shadow_note(st, "库尾之后有换月 —— 复权因子要按新切换表重刷整段历史，"
+        self._base_note(st, "库尾之后有换月 —— 复权因子要按新切换表重刷整段历史，"
                               "本根不算信号（已叫天勤补库，补完自动恢复）")
         self._maybe_switch_topup(st)
         return False
 
-    def _attach_shadow(self, st: SlotState, base: pd.DataFrame,
+    def _attach_base(self, st: SlotState, base: pd.DataFrame,
                        live: pd.DataFrame) -> pd.DataFrame:
-        """把影子补数段接在柜台 tick 段**前面**（tick 覆盖重叠那几根）。"""
-        seg = self._shadow_segment(st, base)
+        """把基础行情补数段接在柜台 tick 段**前面**（tick 覆盖重叠那几根）。"""
+        seg = self._base_segment(st, base)
         if seg is None or seg.empty:
             return live
         if live is None or live.empty:
             return seg
-        # 🔴 柜台序列的历史段带 `live_is_adjusted`（`_seed` 灌的是 qfq），影子是
+        # 🔴 柜台序列的历史段带 `live_is_adjusted`（`_seed` 灌的是 qfq），基础行情是
         # 原始价 —— 合并出来的表必须**不带**这个标记，否则下一次 `merge_live(base,
         # ...)` 就不会乘 base 的复权因子，换月跳空会被当真实跌幅算进因子。
         out = merge_live(seg, live)
@@ -3867,11 +3867,11 @@ class PortfolioRunner:
         """
         self._refresh_db_stamp()
         live = bars_from_serial(kl, st.cfg.period)
-        # 目标周期倍数。🔴 **合成放到 `_attach_shadow()` 之后**（2026-12-01 用户
+        # 目标周期倍数。🔴 **合成放到 `_attach_base()` 之后**（2026-12-01 用户
         # 现场：融航源 NR 30m 比天勤源少最后两根 K 线、理论仓对不上）：
         # 15m/30m/2h/4h 走 `merge_bars()`，按「交易日内 `cumcount() // n`」切，
         # 切点必须落在交易日第一根。柜台源的源周期序列是从**订阅那一刻**开始攒
-        # 的，先合成再补影子 ⇒ 整段错位、和库里那份边界一根都对不上。
+        # 的，先合成再补数 ⇒ 整段错位、和库里那份边界一根都对不上。
         n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[1]
         if live.empty:
             return live
@@ -3923,14 +3923,14 @@ class PortfolioRunner:
             # 记成 11-13 建仓的）。空表只当「这次没读到」，下一次 tick 再读。
         if base is None or base.empty:
             return _degrade(f"没有本地历史，用实时原始价 {len(live)} 根")
-        # 🔴 柜台源：先用**天勤影子**把「库尾 → T」补上，全程在内存里做。
+        # 🔴 柜台源：先用**基础行情（天勤）**把「库尾 → T」补上，全程在内存里做。
         # 不走「topup.save() 写库 + _qfq_base 整份重读」那一套 —— 那样要抢
         # DuckDB 写锁（冲突了 `_top_err` 会一直重试「库被别的连接锁着」），
         # 而且 17 万根表每次重读都是秒级。2026-12-01 用户定的解耦方案。
-        live = self._attach_shadow(st, base, live)
+        live = self._attach_base(st, base, live)
         if live is None or live.empty:
-            return _degrade("天勤影子补数后实时段仍为空")
-        # 源周期层面合完影子段之后，才合成到目标周期（见上面 `n` 那段注释）
+            return _degrade("基础行情（天勤）补数后实时段仍为空")
+        # 源周期层面合完补数段之后，才合成到目标周期（见上面 `n` 那段注释）
         keep_adj = bool(getattr(live, "attrs", {}).get("live_is_adjusted", False))
         if n > 1:
             live = tqdata.resample(live, n)
@@ -4007,11 +4007,11 @@ class PortfolioRunner:
         merged = replay.window_of(merged, st.cfg, live=True)
         if merged is None or len(merged) < 2:
             return _degrade(f"本地历史切片后不足 2 根，用实时原始价 {len(live)} 根")
-        # 帧尾（实时 / 补数 / 影子）可能缺 `trading_day`：补上再交出去，
+        # 帧尾（实时 / 补数）可能缺 `trading_day`：补上再交出去，
         # 否则「按交易日算当日开盘」的策略当天会整段不触发（见 `_fill_trading_day`）
         merged = _fill_trading_day(merged)
         st.frame_ok = True
-        # 柜台源下 `live` 里已经掺了天勤影子补的那一段（见 `_attach_shadow`），
+        # 柜台源下 `live` 里已经掺了基础行情（天勤）补的那一段（见 `_attach_base`），
         # 所以这里不再写「实时 N 根」，写成「实时/补数」才和实际对得上
         st.frame_note = (f"前复权本地 {len(base)} 根 + 实时/补数 {len(live)} 根"
                          f"（合并后 {len(merged)} 根，起点 "
@@ -7542,3 +7542,10 @@ class PortfolioRunner:
             "aligning": len(self._align_slot.pending),
             "align_action": self._align_slot.last_action,
         }
+
+
+# ---- 旧名兼容（2026-12-04 改名）----
+# 「影子」是天勤基础行情的旧称：它给所有源提供「本地历史 + 近 N 天到 T」。
+PortfolioRunner._attach_shadow = PortfolioRunner._attach_base
+PortfolioRunner._shadow_segment = PortfolioRunner._base_segment
+PortfolioRunner._shadow_note = PortfolioRunner._base_note

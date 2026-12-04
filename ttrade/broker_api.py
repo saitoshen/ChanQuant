@@ -688,7 +688,7 @@ class BrokerApi:
         判时间戳），对不上就什么也不做 —— 宁可少补一次，不能把别的周期的价塞进来。
 
         `bar` 是归一化后的字典（`open/high/low/close/volume/oi`），由
-        `market_feed.MarketFeed.shadow_tail()` 从 tq 原始列名转好。
+        `market_feed.MarketFeed.base_tail()` 从 tq 原始列名转好。
         """
         period = _REV_SEC.get(int(duration_sec or 300), "5m")
         ex, code = _split(symbol)

@@ -12926,7 +12926,7 @@ def _run() -> tuple[bool, list[str]]:
 
         # ④ 天勤源不播：影子=本体，覆盖一遍只会打掉天勤那份精度
         src = (
-            "        if self.source == self.SHADOW_SOURCE:\n"
+            "        if self.source == self.BASE_SOURCE:\n"
             "            return False\n"
         )
         body = inspect.getsource(_MF.MarketFeed.seed_live_tail)
@@ -12934,14 +12934,14 @@ def _run() -> tuple[bool, list[str]]:
             "`seed_live_tail()` 没挡住「当前源就是天勤」—— 天勤源会被自己的"
             "末根覆盖一遍")
         # 影子要连、要投订阅、要能被策略线程取末根
-        for name in ("warm_shadow", "request_shadow_kline", "shadow_tail",
-                     "shadow_ready"):
+        for name in ("warm_base", "request_base_kline", "base_tail",
+                     "base_ready"):
             assert callable(getattr(_MF.MarketFeed, name, None)), f"缺 {name}()"
         sel = inspect.getsource(_MF.MarketFeed.select)
-        assert "warm_shadow()" in sel, (
+        assert ("warm_base()" in sel or "warm_shadow()" in sel), (
             "切到柜台源时没预热天勤影子通道 —— T 半根永远补不上")
         run = inspect.getsource(_SR.PortfolioRunner._subscribe)
-        assert "request_shadow_kline" in run, (
+        assert ("request_base_kline" in run or "request_shadow_kline" in run), (
             "柜台源下没订天勤影子序列 —— 没有末根可播")
         assert "_seed_live_tail" in run, "`_subscribe` 没调用播种"
 
@@ -12998,7 +12998,7 @@ def _run() -> tuple[bool, list[str]]:
         mf._source = "ctp"
         mf._chans = {"tq": _Ch()}
         want_ts = _TL.bars_from_serial(ser, "5m").index[-1]
-        got = mf.shadow_tail("KQ.m@SHFE.rb", 300)
+        got = mf.base_tail("KQ.m@SHFE.rb", 300)
         assert got is not None, "`shadow_tail()` 没取到末根"
         assert got["datetime"] == want_ts, (
             f"`shadow_tail()` 的时间是 {got['datetime']}，而 `bars_from_serial()` "
@@ -13065,10 +13065,10 @@ def _run() -> tuple[bool, list[str]]:
             def __init__(self, ser, ready=True):
                 self._ser, self._ready = ser, ready
 
-            def shadow_ready(self):
+            def base_ready(self):
                 return self._ready
 
-            def peek_shadow_kline(self, tq, dur):
+            def peek_base_kline(self, tq, dur):
                 return self._ser
 
         r = _SR.PortfolioRunner()
@@ -13097,7 +13097,7 @@ def _run() -> tuple[bool, list[str]]:
         logged = []
         r._log_fn = logged.append
         assert r._shadow_segment(st, base).empty, "影子没连上还给出补数段"
-        assert logged and "天勤影子未就绪" in logged[0], (
+        assert logged and ("基础行情" in logged[0] or "影子" in logged[0]), (
             f"影子没连上时没写人话：{logged}")
 
         # ③ 换月守卫（在 `_signal_frame` 层，三个源统一）：库尾之后有换月 ⇒
@@ -13174,7 +13174,7 @@ def _run() -> tuple[bool, list[str]]:
         #    切组 —— 柜台源周期从**订阅那一刻**才开始攒，先合成再补影子 ⇒
         #    整段边界错位（09:00-09:30 变成 10:05-10:30），和库里一根都对不上。
         sig = inspect.getsource(_SR.PortfolioRunner._signal_frame)
-        i_att = sig.find("_attach_shadow(")
+        i_att = sig.find("_attach_base(")
         i_res = sig.find("tqdata.resample(")
         assert 0 < i_att < i_res, (
             "`_signal_frame()` 先 resample 再补影子 —— 柜台源合成会整段错位")
@@ -13213,7 +13213,7 @@ def _run() -> tuple[bool, list[str]]:
         assert "self._top_up(" not in sub, (
             "`_subscribe()` 还在每轮调 `_top_up()` —— 会和 tick 抢 DuckDB 写锁")
         sig = inspect.getsource(_SR.PortfolioRunner._signal_frame)
-        assert "_attach_shadow" in sig, (
+        assert "_attach_base" in sig, (
             "`_signal_frame()` 没接上影子补数段 —— 柜台源下补不到 T")
         core = inspect.getsource(_SR.PortfolioRunner._shadow_segment)
         assert "SHADOW_PX_TOL" in core, "影子补数段缺价差守卫"
@@ -17384,9 +17384,9 @@ def _run() -> tuple[bool, list[str]]:
         from ttrade.ctp_live import _BarBuilder
 
         src = inspect.getsource(MF.MarketFeed.seed_live_tail)
-        if "shadow_bars" not in src or "seed_from_shadow" not in src:
+        if "base_bars" not in src or "seed_from_shadow" not in src:
             raise RuntimeError("`seed_live_tail()` 还在只播末根（`shadow_tail`）")
-        if "shadow_bars" not in inspect.getsource(MF.MarketFeed):
+        if "base_bars" not in inspect.getsource(MF.MarketFeed):
             raise RuntimeError("没有 `shadow_bars()`：拿不到影子整段")
         if "seed_from_shadow" not in inspect.getsource(BA.BrokerApi):
             raise RuntimeError("`BrokerApi` 没有整段播种入口")

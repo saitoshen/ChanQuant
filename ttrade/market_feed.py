@@ -422,7 +422,7 @@ class _Chan:
 
     @property
     def api(self):
-        """底层 `TqApi` / `BrokerApi`（只给「影子行情」这类旁路读，别拿去下单）。"""
+        """底层 `TqApi` / `BrokerApi`（只给行情这类旁路读，别拿去下单）。"""
         with self._cond:
             return self._api
 
@@ -630,7 +630,7 @@ class MarketFeed:
         """切换行情源并连上它。
 
         🔴 **切源只换「看哪条」，不关别的行情通道**（2026-12-04 用户三条要求）：
-        - 天勤那条要**一直连着**：CTP / 融航的影子补数（补 T 半根、补历史）都
+        - 天勤那条要**一直连着**：CTP / 融航的补数（补 T 半根、补历史）都
           挂在它上面，关掉就得重登 3~4 秒，盘中那几秒等于瞎；
         - 切回一个源要**秒切**，不该重走登录；
         - 关通道还会顺着 `hubreg.release()` 把**账户**会话一起关掉 —— 行情源
@@ -656,9 +656,9 @@ class MarketFeed:
             cfg["accounts"] = dict(self._accounts)
             save_settings(cfg)
         ok = self.chan(source).start()
-        # 柜台源：顺带把**天勤影子**通道连上（后台，不阻塞切换）。
+        # 柜台源：顺带把**基础行情（天勤）**通道连上（后台，不阻塞切换）。
         # 只为了补 T 那根没走完的 bar，见 `seed_live_tail` 那段注释。
-        self.warm_shadow()
+        self.warm_base()
         return ok
 
     def set_account(self, source: str, name: str) -> bool:
@@ -705,7 +705,7 @@ class MarketFeed:
         for ch in chans:
             ch.close()
 
-    # ---- 天勤影子行情（柜台源下补 T 那根没走完的 bar） ----
+    # ---- 基础行情（天勤）：本地历史 + 近 N 天到 T，所有源共用 ----
     #
     # 🔴 为什么需要（2026-12-01 用户）：天勤是 websocket 订阅，能订 tick / 5m /
     # 1h / 1d，`get_kline_serial` 的末根是**服务端从 bar 起点**攒出来的；
@@ -716,37 +716,40 @@ class MarketFeed:
     # 所以柜台源要额外挂一条**天勤纯行情**序列（只要 `TqAuth`，不占资金账户），
     # 只取它的末根给柜台 builder 播种。历史段一律不用它（口径会混）。
 
-    SHADOW_SOURCE = "tq"
+    #: 基础行情通道（天勤）。它给**所有**源提供「本地历史 + 近 N 天到 T」，
+    #: 不再是柜台源的附属品 —— 旧名 `SHADOW_SOURCE` 保留成别名。
+    BASE_SOURCE = "tq"
+    SHADOW_SOURCE = BASE_SOURCE
 
-    def shadow_ready(self) -> bool:
-        """天勤影子通道连上没有。"""
-        if self.source == self.SHADOW_SOURCE:
-            return True                     # 当前源就是天勤，影子=本体
-        ch = self._chans.get(self.SHADOW_SOURCE)
+    def base_ready(self) -> bool:
+        """基础行情（天勤）通道连上没有。"""
+        if self.source == self.BASE_SOURCE:
+            return True                     # 当前源就是天勤，基础行情=它自己
+        ch = self._chans.get(self.BASE_SOURCE)
         return ch is not None and ch.ready
 
-    def warm_shadow(self) -> None:
+    def warm_base(self) -> None:
         """后台把天勤纯行情通道连上（柜台源下才需要）。
 
         🔴 必须后台：`TqApi` 登录要 3~4 秒，放主线程会把「切行情源」卡成假死。
-        失败不抛 —— 影子连不上只是退化回「T 半根不全」，不该影响交易。
+        失败不抛 —— 基础行情连不上只是退化回「T 半根不全」，不该影响交易。
         """
-        if self.source == self.SHADOW_SOURCE or self.shadow_ready():
+        if self.source == self.BASE_SOURCE or self.base_ready():
             return
 
         def _run() -> None:
             try:
-                self.chan(self.SHADOW_SOURCE).start()
+                self.chan(self.BASE_SOURCE).start()
             except Exception:                    # noqa: BLE001
                 pass
 
         threading.Thread(target=_run, daemon=True,
-                         name="feed-shadow-warm").start()
+                         name="feed-base-warm").start()
 
-    def request_shadow_kline(self, tq: str, duration_sec: int,
+    def request_base_kline(self, tq: str, duration_sec: int,
                              length: int = 300) -> None:
-        """投递一条天勤订阅请求（非阻塞）。影子没连上就什么也不做。"""
-        ch = self._chans.get(self.SHADOW_SOURCE)
+        """投递一条基础行情订阅请求（非阻塞）。没连上就什么也不做。"""
+        ch = self._chans.get(self.BASE_SOURCE)
         if ch is None or not ch.ready:
             return
         try:
@@ -754,15 +757,15 @@ class MarketFeed:
         except Exception:                        # noqa: BLE001
             pass
 
-    def shadow_tail(self, tq: str, duration_sec: int):
-        """天勤影子序列的**末根**（正在走的 T），归一化成内部口径；拿不到 → None。
+    def base_tail(self, tq: str, duration_sec: int):
+        """基础行情（天勤）序列的**末根**（正在走的 T），归一化成内部口径；拿不到 → None。
 
         列名按 tq 原始序列取（`open/high/low/close/volume/close_oi`），
         时间从 `datetime` 纳秒列转 —— 天勤的序列是 RangeIndex，没有时间索引。
         """
-        if self.source == self.SHADOW_SOURCE:
-            return None                  # 天勤源自带完整 T，无需影子
-        ch = self._chans.get(self.SHADOW_SOURCE)
+        if self.source == self.BASE_SOURCE:
+            return None                  # 天勤源自己就是本体
+        ch = self._chans.get(self.BASE_SOURCE)
         if ch is None or not ch.ready:
             return None
         try:
@@ -798,8 +801,8 @@ class MarketFeed:
         except Exception:                        # noqa: BLE001
             return None
 
-    def shadow_bars(self, tq: str, duration_sec: int) -> list[dict]:
-        """天勤影子**整条**序列 → 归一化 dict 列表（供 `_BarBuilder` 逐根播种）。
+    def base_bars(self, tq: str, duration_sec: int) -> list[dict]:
+        """基础行情（天勤）**整条**序列 → 归一化 dict 列表（供 `_BarBuilder` 逐根播种）。
 
         为什么要整条而不是末根（2026-12-04 用户）：柜台源的历史是启动那一刻从
         **本地库**灌的，bar 是 `_BarBuilder` 从**订阅那一刻**才开始攒的。库里要是
@@ -807,11 +810,11 @@ class MarketFeed:
         —— 只播末根等于只补了最后一根，前面几根照样缺，序列里会**直接跳过它们**，
         因子和信号按一条残缺的 bar 链算。
 
-        这里把影子整段交出去，由 `_BarBuilder.seed_bar()` 逐根去重（`_seeded` +
+        这里把整段交出去，由 `_BarBuilder.seed_bar()` 逐根去重（`_seeded` +
         「桶里已有就不覆盖」）；序列端 `_append()` 只接严格晚于末根的，所以播进去
         的旧桶不会把库里的历史重复追加。
         """
-        ser = self.peek_shadow_kline(tq, duration_sec)
+        ser = self.peek_base_kline(tq, duration_sec)
         if ser is None or not len(ser):
             return []
         from ttrade.tqfetch import local_time
@@ -836,15 +839,15 @@ class MarketFeed:
                         "oi": float(oi[i])})
         return out
 
-    def peek_shadow_kline(self, tq: str, duration_sec: int):
-        """取天勤影子的**整条**活序列（没订上 / 没连 → None）。不阻塞。
+    def peek_base_kline(self, tq: str, duration_sec: int):
+        """取基础行情（天勤）的**整条**活序列（没订上 / 没连 → None）。不阻塞。
 
-        和 `shadow_tail()` 的区别：那个只要末根（补 T 半根），这个要**全段**
-        （柜台源下当历史基底用，见 `strategy_runner._shadow_segment`）。
+        和 `base_tail()` 的区别：那个只要末根（补 T 半根），这个要**全段**
+        （柜台源下当历史基底用，见 `strategy_runner._base_segment`）。
         """
-        if self.source == self.SHADOW_SOURCE:
+        if self.source == self.BASE_SOURCE:
             return None                  # 天勤源自己就是本体，别绕一圈
-        ch = self._chans.get(self.SHADOW_SOURCE)
+        ch = self._chans.get(self.BASE_SOURCE)
         if ch is None or not ch.ready:
             return None
         try:
@@ -853,18 +856,18 @@ class MarketFeed:
             return None
 
     def seed_live_tail(self, tq: str, duration_sec: int) -> bool:
-        """柜台源：用天勤影子末根给当前这根 bar 播种。返回有没有真播。
+        """柜台源：用基础行情（天勤）末根给当前这根 bar 播种。返回有没有真播。
 
-        天勤源直接返回 False（它自己的末根就是全的，不要去覆盖）；影子没连上
+        天勤源直接返回 False（它自己的末根就是全的，不要去覆盖）；基础行情没连上
         也返回 False —— 调用方据此在日志里写「T 半根不完整」。
         """
-        if self.source == self.SHADOW_SOURCE:
+        if self.source == self.BASE_SOURCE:
             return False
         ch = self._chans.get(self.source)
         if ch is None or not ch.ready:
             return False
         batch = getattr(ch.api, "seed_from_shadow", None)
-        bars = self.shadow_bars(tq, duration_sec)
+        bars = self.base_bars(tq, duration_sec)
         if not bars:
             return False
         if batch is not None:
@@ -1093,3 +1096,14 @@ def _accounts_of(source: str) -> list:
     from ttrade.tqlive import load_accounts
 
     return [s for s in load_accounts() if getattr(s, "backend", "tq") == source]
+
+
+# ---- 旧名兼容（2026-12-04 改名）----
+# 「影子」已经名不副实：这条通道是天勤的**基础行情**，给所有源提供「本地历史 +
+# 近 N 天到 T」，不是柜台源的附属。旧名留一版，调用方可以慢慢改。
+MarketFeed.shadow_ready = MarketFeed.base_ready
+MarketFeed.warm_shadow = MarketFeed.warm_base
+MarketFeed.shadow_tail = MarketFeed.base_tail
+MarketFeed.shadow_bars = MarketFeed.base_bars
+MarketFeed.peek_shadow_kline = MarketFeed.peek_base_kline
+MarketFeed.request_shadow_kline = MarketFeed.request_base_kline
