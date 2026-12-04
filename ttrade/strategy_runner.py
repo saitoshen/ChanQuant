@@ -756,6 +756,18 @@ class SlotState:
     frame_ok: bool = True
     error: str = ""
     last_action: str = ""
+    #: 「这次重算是**改参数**引出来的」标记（2026-12-04）。
+    #:
+    #: 改资金 / 止损百分比之后，回测立刻按新参数算出新手数，界面「理论」却不跟：
+    #: `_update_one` 只清了锁存的 `theo_lots`，没让 `_refresh_signal` 重跑（同一根
+    #: bar 会直接早退），日线策略就等于要等到第二天收盘 —— 用户看到「回测 1 手、
+    #: 理论还是 2 手」。
+    #:
+    #: 让它重算很简单（清 `last_bar`），难的是**不许因此发单**：target 一变，
+    #: `_rebalance` 下一轮就按 `target − based_target` 报单，等于「改个参数把仓
+    #: 平掉一手」。所以重算完必须把 `based_target` 一起摆成新 target（delta 0），
+    #: 这正是冷启动和 K 线内那族 `_seed_theo` 的做法。
+    reseed_cfg: bool = False
     pending: list = field(default_factory=list)
     retired: list = field(default_factory=list)   # 换月后要清仓的老合约
     rejects: int = 0           # 连续被交易所打回的次数
@@ -1974,10 +1986,19 @@ class PortfolioRunner:
                 # 用户把止损比例改回 1.6%、理论却还是 5% 那套手数（13/4/54），
                 # 就是因为 `theo_lots` 被清零了却没人去重算（2026-12-02）。
                 # 只对 K 线内那族清：它们的 `_seed_theo()` 会把 target 和
-                # `based_target` 一起摆平（delta 0、**不发单**）；普通策略也清的话，
-                # `_refresh_signal` 会立刻改 target 而 `based_target` 没动 ⇒ 当场发单，
-                # 「刷新配置绝不碰仓」就破了。
+                # `based_target` 一起摆平（delta 0、**不发单**）。普通策略走
+                # 下面那个 `else`，靠 `reseed_cfg` 在 `_refresh_signal` 里摆平基线。
                 st.last_bar = None
+            else:
+                # 🔴 普通策略也要跟着更新（2026-12-04）：只清 `theo_lots` 而没人重算
+                # 时，`_theo_lots_qty()` 会退回**旧的** `st.lots`，界面「理论」冻在
+                # 老手数上 —— 用户改完资金参数，回测交易记录已经是 1 手，理论还是
+                # 2 手，要等下一根 bar（日线策略 = 第二天收盘）才变。
+                # 所以也清 `last_bar` 让它立刻重算一次，但打上 `reseed_cfg`：
+                # `_refresh_signal` 算完会把 `based_target` 一起摆成新 target，
+                # delta 0 ⇒ **账面对上、一单不发**（要不要真的调仓由「一键对齐」决定）。
+                st.last_bar = None
+                st.reseed_cfg = True
         # 🔴 P1 去台账：**刷新配置一律不重算 target、不推进状态**。
         # 旧代码这里 `st.target = self._theo_lots_qty(st)` —— 用户改个名字 / 改个
         # 资金参数就当场重算目标，`_rebalance` 下一轮 `target − held` 立刻发单。
@@ -3261,6 +3282,17 @@ class PortfolioRunner:
         st.target = self._theo_lots_qty(st)
         # 走到这里 ⇒ 这一轮信号确实由数据算出，`target` 是策略的真实口径
         st.sig_ok = True
+        if getattr(st, "reseed_cfg", False):
+            # 这一轮是**改参数**引出来的重算（见 `SlotState.reseed_cfg`）：新手数
+            # 已经按新配置算进 `target` 了，但 `based_target` 还停在旧值上 ——
+            # 不摆平就等于「改个资金参数，程序自己把仓平掉一手」。摆平后 delta 0，
+            # 一单不发；账户里的实际仓要不要跟过去，由用户点「一键对齐」决定。
+            st.reseed_cfg = False
+            st.based_target = int(st.target or 0)
+            self._log(
+                f"{st.title()}：手数参数改了，理论仓按新参数重算为 "
+                f"{int(st.target):+d} 手（基线一起摆平，**这一笔不发单**；"
+                f"账户实际仓要跟过去请点「一键对齐」）")
         self._sync_theo_entry(st, self._mark_price(st, df))
         if int(st.target) != prev:
             # 目标一变就**落一次盘**（不只是写进界面那份内存日志）。

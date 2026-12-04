@@ -1846,6 +1846,104 @@ def _run() -> tuple[bool, list[str]]:
 
     check("K 线内策略的理论持仓（sbbox 显示 0 那个）", _ib_theo)
 
+    def _cfg_reseed():
+        """改手数参数后，「理论」要立刻按新参数变，而且**一单都不许发**。
+
+        用户 2026-12-04：白银基本面分位组合new 改完资金分配参数，回测交易记录
+        已经是 1 手，界面「理论」还是 2 手。
+
+        根因：`_update_one` 只清了锁存的 `theo_lots`，没让 `_refresh_signal` 重跑
+        （同一根 bar 直接早退）⇒ `_theo_lots_qty()` 退回**旧的** `st.lots`。
+        K 线内那一族当时修过（清 `last_bar` + `_seed_theo` 摆平基线），普通策略
+        漏了。日线策略就等于要等到第二天收盘才更新。
+
+        现在普通策略也清 `last_bar`，但打 `reseed_cfg`：重算完把 `based_target`
+        一起摆成新 target ⇒ delta 0、不发单（改参数绝不碰仓，这只手一直不能松）。
+        """
+        import inspect
+
+        from ttrade import strategy_runner as SR
+        from ttrade import strategy_store as SStore
+
+        class _Fake:
+            _ib_on = staticmethod(SR.PortfolioRunner._ib_on)
+            _theo_lots_qty = SR.PortfolioRunner._theo_lots_qty
+            _update_one = SR.PortfolioRunner._update_one
+
+            def __init__(self):
+                self._slots = {}
+                self.logs = []
+
+            def _log(self, msg):
+                self.logs.append(msg)
+
+        def mk(sid, sizing, **kw):
+            return SStore.StrategyConfig(
+                sid=sid, name=sid, symbol="AG", exchange="SHFE", period="1d_tq",
+                family="factor", factor_keys=["f1"], sizing=sizing, **kw)
+
+        f = _Fake()
+        # 已经持着一笔：旧参数下 2 手
+        st = SR.SlotState(cfg=mk("t1", "capital", capital_pct=100.0,
+                                 principal=40000.0))
+        st.running, st.signal, st.lots, st.target = True, -1, 2, -2
+        st.theo_lots, st.theo_lots_sig = 2, -1
+        st.last_bar = "2026-12-03"
+        st.based_target = -2
+        f._slots = {"t1": st}
+
+        # 用户把资金参数改小 ⇒ `_size_key` 变了
+        f._update_one(mk("t1", "capital", capital_pct=50.0, principal=40000.0))
+        if int(st.theo_lots) != 0:
+            raise RuntimeError(f"改资金参数后没清锁存手数（theo_lots={st.theo_lots}）")
+        if st.last_bar is not None:
+            raise RuntimeError(
+                "没清 `last_bar` ⇒ `_refresh_signal` 同一根 bar 直接早退，"
+                "理论仓要等到下一根（日线策略 = 第二天收盘）才更新")
+        if not getattr(st, "reseed_cfg", False):
+            raise RuntimeError("没打 `reseed_cfg` ⇒ 重算后 `based_target` 不摆平，会真发单")
+        if int(st.based_target) != -2 or int(st.target) != -2:
+            raise RuntimeError("刷新配置这一刻就动了 target / 基线 —— 会触发交易")
+
+        # 只改名字 / 快线参数不算「定手数的输入」，不许清
+        st2 = SR.SlotState(cfg=mk("t2", "capital", capital_pct=100.0,
+                                  principal=40000.0))
+        st2.last_bar, st2.based_target, st2.target = "2026-12-03", -2, -2
+        st2.theo_lots = 2
+        f._slots = {"t2": st2}
+        f._update_one(mk("t2", "capital", capital_pct=100.0, principal=40000.0))
+        if st2.last_bar != "2026-12-03" or getattr(st2, "reseed_cfg", False):
+            raise RuntimeError("改个无关参数也把 `last_bar` / `reseed_cfg` 动了")
+
+        # 固定手数那条路不许被这套影响（它当场改 lots + 锁存，不该重算）
+        st3 = SR.SlotState(cfg=mk("t3", "fixed", volume=1))
+        st3.running, st3.signal, st3.lots, st3.target = True, 1, 1, 1
+        st3.last_bar, st3.based_target = "2026-12-03", 1
+        f._slots = {"t3": st3}
+        f._update_one(mk("t3", "fixed", volume=3))
+        if int(st3.lots) != 3 or getattr(st3, "reseed_cfg", False):
+            raise RuntimeError(
+                f"固定手数：lots={st3.lots}、reseed={getattr(st3, 'reseed_cfg', None)}"
+                "（应立刻变 3 手且不重算）")
+
+        # 重算那一步必须真的把基线摆平，且守卫在 `reseed_cfg` 上
+        src = inspect.getsource(SR.PortfolioRunner._refresh_signal)
+        if "st.based_target = int(st.target or 0)" not in src:
+            raise RuntimeError("`_refresh_signal` 没把 `based_target` 摆成新 target ⇒ 会发单")
+        if "reseed_cfg" not in src:
+            raise RuntimeError("`_refresh_signal` 里没判 `reseed_cfg` ⇒ 每根 bar 都摆平基线")
+        # 顺序：先算 target，再摆基线
+        i_t = src.find("st.target = self._theo_lots_qty(st)")
+        i_b = src.find("st.based_target = int(st.target or 0)")
+        if not (0 <= i_t < i_b):
+            raise RuntimeError("摆基线的位置在算 target 之前 —— 摆平的是旧值")
+
+        return ("改资金/止损参数：清锁存 + 清 last_bar + 打 reseed_cfg；"
+                "重算后 based_target 跟着摆平（delta 0、一单不发）；"
+                "无关参数与固定手数不受影响")
+
+    check("改手数参数后理论仓立刻跟着变（不发单）", _cfg_reseed)
+
     def _ib_theo_follows_live():
         """盘中真触发之后，理论仓跟**这一笔实际仓**走，不再跟 signal 闪。
 
