@@ -726,13 +726,30 @@ class BrokerApi:
         ins = self._main_of(code, _ex)
         if not ins or not bars:
             return 0
+        key = (str(symbol), period)
         n = 0
         with self._bar_lock:
             b = self._builders.get((ins, period))
             if b is None:
                 return 0
+            # 🔴 **只播「库尾之后」的几根**（用户 2026-12-04 的原话；也是性能要求）：
+            # 影子序列动辄几千根，全塞进 builder 会让每轮 `frame()` 都渲染一遍，
+            # pump 每个 tick 都在付这笔钱。库里已有的那部分本来就是同一份天勤历史，
+            # 播进去除了让 `_append` 判「不晚于末根」而丢掉之外没有任何作用。
+            df = self._serials.get(key)
+            last_ns = 0
+            if df is not None and len(df):
+                try:
+                    last_ns = int(df["datetime"].iloc[-1])
+                except Exception:                # noqa: BLE001
+                    last_ns = 0
             for bar in bars:
                 ts = bar.get("datetime") if isinstance(bar, dict) else None
+                try:
+                    if last_ns and int(pd.Timestamp(ts).value) <= last_ns:
+                        continue             # 库里已经有了
+                except Exception:                # noqa: BLE001
+                    pass
                 try:
                     if b.seed_bar(ts, bar):
                         n += 1
