@@ -5038,12 +5038,19 @@ class PortfolioRunner:
                 st.target = n
             diag = getattr(self, "_diagw", None)
             if diag is not None:
-                # 一行把「播种怎么算的」钉在日志里：这类「理论恒 0」光看界面没法定责
-                diag("SEED", f"{st.title()}：target={int(st.target or 0)} "
+                # 一行把「播种怎么算的」钉在日志里：这类「理论恒 0」光看界面没法定责。
+                #
+                # 🔴 必须带**品种**（2026-12-04）：原来只打策略名，多品种策略的
+                # 35 行完全一样，用户报「重新加载后理论仓会变」时根本没法逐品种
+                # 比对 —— 只能看到条数在变。`tail` 是**喂进去那帧的最后一根**，
+                # 它是「差一根」类变化的直接证据（帧尾不同 ⇒ 状态机末态不同）。
+                diag("SEED", f"{st.title()}[{st.cfg.key()}]："
+                             f"target={int(st.target or 0)} "
                              f"signal={int(getattr(st, 'signal', 0) or 0)} "
                              f"theo_lots={int(getattr(st, 'theo_lots', 0) or 0)} "
                              f"theo_sig={int(getattr(st, 'theo_sig', 0) or 0)} "
                              f"lots={int(st.lots or 0)} "
+                             f"tail={getattr(st, 'last_bar', None)} "
                              f"frame_ok={bool(getattr(st, 'frame_ok', True))}")
         st.based_target = int(st.target or 0)
         st.based = True
