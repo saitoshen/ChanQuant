@@ -1211,6 +1211,25 @@ def _is_multi_cfg(cfg) -> bool:
         return False
 
 
+def _lots_label(lots: int, theo: int) -> str:
+    """仓位格里「→ N 手」那截。**分清是哪一种手数**（用户 2026-12-04）。
+
+    - 有理论仓（`theo != 0`）⇒ 给**开仓那一根锁下来**的手数，和回测交易记录里
+      那一笔逐位相等，整笔持有期间不变；
+    - 空仓 ⇒ 才是「按当前这根 ATR 现算」，必须标「现算」。
+
+    以前一律写引擎的 `lots`（每根 bar 按**当根**止损距离重算），所以每次加载、
+    每根 K 线它都会轻微变一下。用户拿它跟回测对账，自然会问「是不是没用开仓前
+    的数据分配手数」—— 对，那个数字确实是现算的；但下单和「理论」列从来用的是
+    锁存值，两个数不该长得一模一样。
+    """
+    locked = abs(int(theo or 0))
+    if locked:
+        return f" → {locked} 手"
+    n = int(lots or 0)
+    return f" → 现算 {n} 手" if n > 0 else ""
+
+
 def _child_size_text(cfg) -> str:
     """展开出来的子行「仓位」列：**这个品种**分到多少钱。
 
@@ -4351,8 +4370,9 @@ class PortfolioPage(QWidget):
             slot = next(iter(by.values()), {}) if by else {}
         lots = _int(slot.get("lots"))
         is_cross = str(getattr(cfg, "family", "") or "") == "cross"
+        theo = _int(slot.get("theo", slot.get("target")))
         size = (_cross_child_size_text(cfg, slot) if is_cross
-                else _child_size_text(cfg)) + (f" → {lots} 手" if lots > 0 else "")
+                else _child_size_text(cfg)) + _lots_label(lots, theo)
         self._set_cell(t, i, 3, size, C_TEXT)
         it3 = t.item(i, 3)
         if it3 is not None:
@@ -4393,7 +4413,7 @@ class PortfolioPage(QWidget):
         # 自己擅自计算」。所以 `theo_lots` 是**开仓那一根**算出来就锁死的，
         # 与回测交易记录里那一笔的「手数」逐位相等 —— 提示语必须这么说，不能再
         # 写「通常不会相等，那是另一根 K 线算的」（那是在替 bug 圆场）。
-        theo = _int(slot.get("theo", slot.get("target")))
+        # 上面已经算过一次，复用（同一个表达式，别再取一遍）
         if slot.get("running"):
             self._set_cell(t, i, 5, f"{theo:+d}", C_TEXT)
             it5 = t.item(i, 5)
@@ -4713,10 +4733,9 @@ class PortfolioPage(QWidget):
             # signal × lots，见 `_render_child` 上的注释）
             theo = _int(slot.get("theo", slot.get("target")))
             multi = _int(slot.get("multi"))
-            # 仓位列写「口径 → 实际算出来的手数」。手数依赖价格和每手保证金，
-            # 存盘时算不出来，只有引擎跑起来才知道 —— 所以两段拼在一起显示。
+            # 仓位列写「口径 → 手数」，手数的两种口径见 `_lots_label`
             lots = _int(slot.get("lots"))
-            size = cfg.size_text() + (f" → {lots} 手" if lots > 0 else "")
+            size = cfg.size_text() + _lots_label(lots, theo)
             self._set_cell(t, i, 3, size, C_TEXT)
             it3 = t.item(i, 3)
             if it3 is not None:

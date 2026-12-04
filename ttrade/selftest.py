@@ -7149,6 +7149,14 @@ def _run() -> tuple[bool, list[str]]:
         meta = OS.load_meta(varieties=["IO"])
         if meta is not None and not meta.empty:
             futm = meta[pd.to_datetime(meta["expiry"]) > pd.Timestamp(_date2.today())]
+            # 🔴 还要过 `snapshot` 里那道 `MIN_DTE`（15 天）：拿「最近那个到期月」
+            # 当样本的话，近月一进 15 天窗口就会被整套过滤掉 —— `rows` 空、
+            # `snapshot` 回 `{}`，这里就报「IV 现算用错标的价」，看着像功能坏了。
+            # 2026-12-04 就是这么红的：IO 近月 12-18，前一天 dte=15 刚好过，
+            # 当天 dte=14 全被跳过。挑「满足 MIN_DTE 的最近月份」而不是「最近月份」。
+            _dte_all = (pd.to_datetime(futm["expiry"])
+                        - pd.Timestamp(_date2.today())).dt.days
+            futm = futm[_dte_all >= int(OP.MIN_DTE)]
             if not futm.empty:
                 exp = futm["expiry"].min()
                 chain = futm[futm["expiry"] == exp]
