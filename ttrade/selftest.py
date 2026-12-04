@@ -17306,6 +17306,69 @@ def _run() -> tuple[bool, list[str]]:
 
     check("切源后补订阅是幂等的（不重置柜台构造器）", _feed_resub_idempotent)
 
+    def _feed_bars_from_marketfeed():
+        """K 线的 bar 从 `MarketFeed` 取（用户 2026-12-04 方案 2）。
+
+        目的只有一个：图上那根 bar 和策略算信号用的是**同一份序列**。以前各订
+        一份（会话自己的 hub + 策略的 MarketFeed），柜台源与天勤源的 OHLC 本来
+        就不逐根相同，图与理论仓对不上账时说不清谁错。
+
+        `MarketFeed` 没回填时退回 hub 自己那份 —— 图不能突然空白。
+        """
+        import inspect
+
+        import pandas as pd
+
+        from gui import live as GL
+        from ttrade import market_feed as MF
+
+        src = inspect.getsource(MF.MarketFeed.bars)
+        if "rt_sec" not in src or "resample" not in src:
+            raise RuntimeError("`MarketFeed.bars()` 没有按源周期取 + 合成目标周期")
+        if "in_session" not in src:
+            raise RuntimeError("`MarketFeed.bars()` 收盘后没砍尾（模拟账户会继续长 bar）")
+        hsrc = inspect.getsource(GL.HubSet.bars)
+        if "MarketFeed" not in hsrc:
+            raise RuntimeError("`HubSet.bars()` 没优先走 MarketFeed")
+
+        idx = pd.DatetimeIndex([pd.Timestamp("2026-12-03 14:00")])
+        mf_df = pd.DataFrame({"close": [1.0]}, index=idx)
+        hub_df = pd.DataFrame({"close": [2.0]}, index=idx)
+
+        class _MF:
+            def __init__(self, df):
+                self.df = df
+
+            def bars(self, *a):
+                return self.df
+
+            def request(self, *a):
+                return None
+
+        class _Hub:
+            def bars(self):
+                return hub_df
+
+        old = MF.MarketFeed.peek
+        try:
+            MF.MarketFeed.peek = classmethod(lambda cls: _MF(mf_df))
+            hs = GL.HubSet({"tq": _Hub()}, feed="tq")
+            hs._cur = ("RB", "SHFE", "1h")
+            got = hs.bars()
+            if float(got["close"].iloc[-1]) != 1.0:
+                raise RuntimeError("有 MarketFeed 的 bar 却没用它（还在读 hub 那份）")
+            # 没回填 ⇒ 退回 hub
+            MF.MarketFeed.peek = classmethod(lambda cls: _MF(pd.DataFrame()))
+            got2 = hs.bars()
+            if float(got2["close"].iloc[-1]) != 2.0:
+                raise RuntimeError("MarketFeed 空的时候没退回 hub ⇒ 图会空白")
+        finally:
+            MF.MarketFeed.peek = old
+        return ("K 线优先取 MarketFeed.bars（源周期 serial + 合成 + 收盘砍尾），"
+                "没回填时退回 hub")
+
+    check("K 线 bar 从 MarketFeed 取（图与策略同一份）", _feed_bars_from_marketfeed)
+
 
     def _cross_switch_no_stall():
         """截面里一条腿换月，**不许整篮停**（用户 2026-12-04）。

@@ -157,6 +157,20 @@ class HubSet:
         正在攒的那根 bar 丢掉。所以「切源后补订阅」必须幂等 —— 参数没变就跳过。
         """
         self._cur = (symbol, exchange, period)
+        # 同时让 MarketFeed 订一份（幂等）。图上的 bar 从它取，所以必须真的订上；
+        # 只读 `peek()` 的话没连上时图会一直空着。
+        try:
+            from ttrade.barclock import rt_sec
+            from ttrade.market_feed import MarketFeed
+            from ttrade.tqdata import PERIODS
+            from ttrade.tqsdk_symbols import trade_symbol
+
+            mf = MarketFeed.peek()
+            if mf is not None:
+                src, _n = PERIODS.get(period, (period, 1))
+                mf.request(trade_symbol(symbol, exchange), int(rt_sec(src)), 3000)
+        except Exception:                        # noqa: BLE001 - 订不上就退回 hub
+            pass
         seen = getattr(self, "_subbed", None)
         if seen is None:
             seen = self._subbed = {}
@@ -205,6 +219,26 @@ class HubSet:
         return False
 
     def bars(self):
+        """K 线：**优先从 `MarketFeed` 取**（全系统唯一行情源）。
+
+        用户 2026-12-04：「K 线的 bar 也从 MarketFeed 取」。这样图上那根 bar 和
+        策略算信号用的是同一份序列 —— 以前各订一份，柜台源和天勤源的 OHLC 本来
+        就不逐根相同，图与理论仓对不上账时根本说不清是谁错。
+
+        `MarketFeed` 还没回填（或没连上）时退回 hub 自己那份，图不会突然空白。
+        """
+        cur = getattr(self, "_cur", None)
+        if cur:
+            try:
+                from ttrade.market_feed import MarketFeed
+
+                mf = MarketFeed.peek()
+                if mf is not None:
+                    df = mf.bars(cur[0], cur[1], cur[2])
+                    if df is not None and len(df):
+                        return df
+            except Exception:                    # noqa: BLE001 - 退回 hub
+                pass
         hub = self.hubs.get(self.feed)
         if hub is None:
             import pandas as pd

@@ -876,6 +876,82 @@ class MarketFeed:
         except Exception:                              # noqa: BLE001
             return {t: False for t in want}
 
+    def bars(self, symbol: str, exchange: str, period: str = "1h"):
+        """按**界面要的周期**取当前源的 K 线（给 K 线会话直接用）。
+
+        🔴 2026-12-04 用户：「K 线的 bar 也从 MarketFeed 取」。这样行情源只有**一个
+        真源**：策略、组合页、研究页、交易页的图读的是同一份序列；账户会话
+        （`LiveHub` / `CtpHub`）只负责账户，不必再各自订阅一份 K 线，也就不会出现
+        「图上是一个价、理论仓按另一个价算」。
+
+        口径与 `LiveHub.bars()` 一致：源周期 serial → `bars_from_serial` →
+        `resample(n)`；**收盘之后不采信尾部**（天勤模拟账户非交易时段还在长 bar，
+        不砍的话图上像还在交易）。
+
+        返回空表表示「还没订上 / 还没回填」，调用方可以退回 hub 那条。
+        """
+        from ttrade import symbols_info
+        from ttrade.barclock import rt_sec
+        from ttrade.tqdata import PERIODS
+        from ttrade.tqlive import bars_from_serial, resample
+        from ttrade.tqsdk_symbols import trade_symbol
+
+        try:
+            src, n = PERIODS.get(period, (period, 1))
+            tq = trade_symbol(symbol, exchange)
+            dur = int(rt_sec(src))
+        except Exception:                        # noqa: BLE001
+            return pd.DataFrame()
+        ser = self.peek(tq, dur)
+        if ser is None:
+            self.request(tq, dur, 3000)          # 幂等：没订上就投一次
+            return pd.DataFrame()
+        try:
+            df = resample(bars_from_serial(ser, period), n)
+        except Exception:                        # noqa: BLE001
+            return pd.DataFrame()
+        if df is None or df.empty:
+            return pd.DataFrame() if df is None else df
+        try:
+            if not symbols_info.in_session(symbol, exchange):
+                j = len(df) - 1
+                while j >= 0 and not symbols_info.in_session(
+                        symbol, exchange, df.index[j]):
+                    j -= 1
+                df = df.iloc[: j + 1]
+        except Exception:                        # noqa: BLE001
+            pass
+        return df
+
+    def kline(self, tq: str, duration_sec: int, length: int = 3000):
+        return self._ask(tq, int(duration_sec), int(length), "k")
+
+    def quote(self, tq: str):
+        return self._ask(tq, 0, 0, "q")
+
+    # ---- 非阻塞版：投递请求，本轮不等回填 ----
+
+    def request(self, tq: str, duration_sec: int, length: int, kind: str = "k") -> None:
+        """**只投递订阅请求，不等结果**。
+
+        为什么要这个：天勤首次订阅一个品种要把 3000~4500 根历史下回来，实测
+        **0.5~2.3 秒/个**。串行等 27 个「品种@周期」就是 30~60 秒 —— 那段时间
+        引擎卡在第一次 tick 里，界面不刷新，用户看到的就是「启动卡死」
+        （2026-11-20）。改成投递后立刻返回，回填由 `_loop` 自己完成，下一 tick
+        再取；期间策略显示「行情未就绪」，不影响界面。
+        """
+        if kind == "k" and self._kk(tq, duration_sec) in self._serials:
+            return
+        if kind == "q" and tq in self._quotes:
+            return
+        d = int(duration_sec or 0) if kind == "k" else 0
+        with self._cond:
+            if self._api is None:
+                return                            # 没连上，投也没用
+            if (tq, d, kind) in self._pending:
+                return
+            self._pending[(tq, d, kind)] = (tq, d, int(length), kind)
+
     def kline(self, tq: str, duration_sec: int, length: int = 3000):
         return self.chan().kline(tq, duration_sec, length)
 
