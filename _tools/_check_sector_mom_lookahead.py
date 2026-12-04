@@ -68,6 +68,7 @@ def truncation_test(df, key, cuts, label):
 
 def main() -> int:
     from ttrade import tqdata
+    from ttrade import factors as F2
 
     print("== 日线 RB（2651 根）==")
     d = tqdata.load_main("RB", "SHFE", "1d")
@@ -140,6 +141,51 @@ def main() -> int:
            f"日线：{last_day.date()} 当天收盘确实参与当天那根（收盘后算、下一根才下单）")
         ok(not bool(diff.to_numpy()[day_d.to_numpy() < last_day].any()),
            "日线：改当天值不影响**早于当天**的任何一根（没有把未来喂给过去）")
+
+    # ---- 合成周期：30m（5m×6）/ 2h（1h×2）----
+    # 合成之后「一天几根 bar」变了（30m 12 根、2h 4 根），映射与滚动窗口都得重验：
+    # `_map_index` 的「后移一天」只在「一天多根」时触发，滚动窗口仍是按 bar 数。
+    print("== 合成周期 30m / 2h ==")
+    for label, src, n in (("30m", "5m", 6), ("2h", "1h", 2)):
+        base = tqdata.load_main("RB", "SHFE", src)
+        df = tqdata.merge_bars(base, n)
+        df.attrs.update(base.attrs)          # merge 之后 symbol 得跟上，否则全是 NaN
+        df = df.iloc[-3000:]
+        for k in ("sector_mom_10", "commodity_mom_10"):
+            truncation_test(df, k, [500, 1500, len(df) - 100, len(df) - 1], label)
+        # 哨兵：当天指数改 999%，当天所有 bar 必须不变
+        sec2 = FX2._SECTOR_OF["RB"]
+        idx2 = FX2._sector_panel()["idx"][f"sector_{sec2}"].copy()
+        day2 = FX2._day(df)
+        probe2 = pd.DatetimeIndex(sorted(set(day2)))[-1]
+        h2 = pd.DatetimeIndex(idx2.index).normalize() == probe2
+        if h2.any():
+            b2 = idx2.copy()
+            b2.iloc[np.where(h2)[0][0]] = 9.99
+            same2 = ((FX2._map_index(df, idx2) - FX2._map_index(df, b2)).abs()
+                     < 1e-15).to_numpy()[day2 == probe2]
+            ok(bool(same2.all()),
+               f"{label}：{probe2.date()} 当天指数改 999%，当天 bar 不变（后移一天）")
+
+    # ---- 语义检查：滚动窗口是按 bar 数还是按交易日？----
+    # `sector_mom_10` 叫「10 日动量」，但 `rolling(10)` 数的是 bar。日内周期上
+    # 一天有 12 根（30m）时，10 根 = 12 小时 ⇒ 窗口大部分落在同一天里，
+    # 值会退化成「当天板块收益 × 根数」。这里把它量出来（不是前视，是口径问题）。
+    print("== 窗口口径：bar 数 vs 交易日 ==")
+    dly = FX2._sector_ret(d).rolling(10, min_periods=8).sum()
+    for label, src, n in (("5m", "5m", 1), ("30m", "5m", 6), ("2h", "1h", 2)):
+        base = tqdata.load_main("RB", "SHFE", src)
+        df = tqdata.merge_bars(base, n) if n > 1 else base
+        df.attrs.update(base.attrs)
+        f = F2.FACTORS["sector_mom_10"].func(df)
+        day = FX2._day(df)
+        # 取某一天收盘那根，和「日线口径的 10 日动量」比
+        last_day = pd.DatetimeIndex(sorted(set(day)))[-1]
+        v = float(f[(day == last_day).to_numpy()].iloc[-1])
+        dly_v = float(dly.reindex([pd.Timestamp(last_day)]).iloc[0]) if pd.Timestamp(last_day) in dly.index else float("nan")
+        print(f"  {label:4s} 末日 {last_day.date()}  合成周期值={v:+.6f}  日线口径={dly_v:+.6f}"
+              f"  比值={v / dly_v:.2f}x" if dly_v == dly_v and dly_v != 0 else f"  {label} 取不到对照")
+    ok(True, "（上面这行只是把「bar 数 vs 交易日」的偏差量出来，供人判断口径是否合用）")
 
     print()
     if BAD:

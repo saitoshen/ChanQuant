@@ -21880,6 +21880,33 @@ def _run() -> tuple[bool, list[str]]:
                     if bool(dif[day_d.to_numpy() < last_day].any()):
                         bad.append("日线：改当天值影响了更早的 bar ⇒ 把未来喂给了过去")
 
+        # ---- 合成周期（30m = 5m×6）：一天 12 根，映射必须照样后移一天 ----
+        # 用户 2026-12-04 追问「30m / 2h 这些合成周期上呢」。合成之后 `trading_day`
+        # 是按时间戳重算的（2026-12-03 那条老坑），映射一旦还按「一根 = 一天」想，
+        # 盘中就又会拿到当天收盘。
+        try:
+            m30 = FX and __import__("ttrade.tqdata", fromlist=["x"]).merge_bars(
+                tqdata.load_main("RB", "SHFE", "5m"), 6)
+        except Exception:                            # noqa: BLE001
+            m30 = None
+        if m30 is not None and len(m30) > 200:
+            m30.attrs["symbol"] = "RB"               # merge 之后 attrs 丢了，不补全是 NaN
+            m30 = m30.iloc[-2000:]
+            sec30 = FX._SECTOR_OF.get("RB")
+            idx30 = (FX._sector_panel().get("idx") or {}).get(f"sector_{sec30}")
+            if idx30 is not None and len(idx30):
+                day30 = FX._day(m30)
+                probe30 = pd.DatetimeIndex(sorted(set(day30)))[-1]
+                h30 = pd.DatetimeIndex(idx30.index).normalize() == probe30
+                if h30.any():
+                    b30 = idx30.copy()
+                    b30.iloc[int(np.where(h30)[0][0])] = 9.99
+                    same30 = ((FX._map_index(m30, idx30) - FX._map_index(m30, b30))
+                              .abs() < 1e-15).to_numpy()[day30 == probe30]
+                    if not bool(same30.all()):
+                        bad.append("30m：合成周期上当天板块指数影响了当天 bar"
+                                   " ⇒ 合成之后映射没后移（未来函数）")
+
         if bad:
             raise RuntimeError("板块类因子吃了未来数据：" + "；".join(bad))
         return ("板块 6 个因子（含板块动量 10）逐点满足截断不变性；5m 整体后移一个"
