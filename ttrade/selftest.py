@@ -1310,6 +1310,7 @@ def _run() -> tuple[bool, list[str]]:
 
         tmp = tempfile.mkdtemp(prefix="cq_csv_")
         target = os.path.join(tmp, "trades.csv")
+        _keep_alive = []            # 见下面那段注释：控件留到进程结束
         old = (_QMB.information, _QMB.warning, _QFD.getSaveFileName)
         _QMB.information = staticmethod(lambda *a, **k: None)   # 别弹框卡住自检
         _QMB.warning = staticmethod(lambda *a, **k: None)
@@ -1343,7 +1344,12 @@ def _run() -> tuple[bool, list[str]]:
                     raise RuntimeError(f"开仓价的千分位没去掉：{rows[1][3]!r}")
                 if rows[1][7] != "3200":
                     raise RuntimeError(f"收益列没写成数字：{rows[1][7]!r}")
-                page.deleteLater()
+                # 🔴 不 deleteLater：`ResultView` 自己在 `__init__` 里挂了一个
+                # `QTimer(self)`，把控件删掉而 view 还活着，后面「构建主窗口」让事件
+                # 循环真跑起来时定时器可能踩到已销毁的对象 —— macOS arm64 正是死在
+                # `QTimerInfoList::activateTimers`（v4.0.16 那轮 exit 139）。
+                # 自检进程里多留两个控件不占什么，宁可留着。
+                _keep_alive.append(page)
         finally:
             _QMB.information, _QMB.warning, _QFD.getSaveFileName = old
         return ("单策略 / 组合报告都有「导出 CSV」；导当前那一条腿；"
