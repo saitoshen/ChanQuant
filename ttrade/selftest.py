@@ -17190,6 +17190,62 @@ def _run() -> tuple[bool, list[str]]:
 
     check("每个源各一条行情会话、切源不影响账户登录", _feed_one_chan_each)
 
+    def _feed_decoupled():
+        """行情连接与账户登录**彻底分开**（用户 2026-12-04）。
+
+        三条：
+        ① 程序打开就连默认源（`MarketFeed.warm_up` → `get()` → `start()`）；
+        ② 登录账户**不许**顺手把行情连起来（`_on_trade_connect` 只能用 `peek()`）；
+        ③ 账户登出不许把行情断掉 —— 行情对柜台会话要**自己持一份引用**
+           （`hubreg.retain`），否则账户侧 `release()` 把 refs 减到 0 就 close 了。
+        """
+        import inspect
+
+        from ttrade import hubreg
+        from ttrade import market_feed as MF
+        from gui import app as GA
+
+        if "hubreg.retain" not in inspect.getsource(MF.MarketFeed.chan):
+            raise RuntimeError("柜台行情没 retain 引用 ⇒ 账户一登出，行情跟着断")
+        if not hasattr(hubreg, "retain"):
+            raise RuntimeError("`hubreg.retain` 没了")
+        conn = inspect.getsource(GA.MainWindow._on_trade_connect)
+        if ".peek()" not in conn:
+            raise RuntimeError("登录账户没按 `peek()` 读行情源（可能又用 get() 连了行情）")
+        if "_MF.get()" in conn:
+            raise RuntimeError("登录账户还在调 `MarketFeed.get()`（会顺手连行情）")
+        # 预热在 `_build_ui()` 里（`__init__` 后半段调它），查整个窗口类
+        if "warm_up()" not in inspect.getsource(GA.MainWindow):
+            raise RuntimeError("启动时没有预热行情源（账户登录前就该连上）")
+
+        # 行为：retain 之后，账户那一侧 release 不许把会话关掉
+        class _H:
+            def reusable(self):
+                return True
+
+            def close(self):
+                self.closed = True
+
+        class _SP:
+            name = "sim"
+            user = "u1"
+            td_front = ""
+            kind = ""
+
+        sp = _SP()
+        hub = hubreg.acquire("ctp", [sp], _H)
+        hubreg.retain(hub)                       # 行情那份
+        first = hubreg.release(hub)              # 账户登出
+        if first:
+            raise RuntimeError("账户一登出就把会话关掉了（行情会跟着断）")
+        second = hubreg.release(hub)             # 行情放手
+        if not second:
+            raise RuntimeError("两边都放手了，引用数却没归零")
+        return ("启动即连默认行情源；登录账户不再触发行情连接；"
+                "行情对柜台会话自持引用，账户登出不断行情")
+
+    check("行情连接与账户登录解耦（启动即连 / 登出不牵连）", _feed_decoupled)
+
 
     def _cross_switch_no_stall():
         """截面里一条腿换月，**不许整篮停**（用户 2026-12-04）。

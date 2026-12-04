@@ -7521,7 +7521,12 @@ class MainWindow(QMainWindow):
         try:
             from ttrade.market_feed import MarketFeed as _MF
 
-            feed = _MF.get().source or feed
+            # 🔴 用 `peek()` 不用 `get()`（2026-12-04 用户）：登录账户**不许**顺手
+            # 把行情连起来。`get()` 在首次调用时会连默认源，等于「行情连接挂到
+            # 账户登录上」，正是要解耦掉的那件事。启动时 `MarketFeed.warm_up()`
+            # 已经在后台连了，这里只读当前选中的源。
+            mf = _MF.peek()
+            feed = (mf.source if mf is not None else "") or feed
         except Exception:                        # noqa: BLE001 - 取不到就沿用传值
             pass
         # 记下这一批账户：切行情源时要按同一批重连（K 线跟着换源）

@@ -610,6 +610,12 @@ class MarketFeed:
                         from ttrade import hubreg
 
                         hub = hubreg.peek_kind(key)
+                        # 🔴 行情要**自己持一份引用**（2026-12-04 用户：行情与账户
+                        # 解耦）。只借不持的话，账户一侧 `release()` 会把 refs 减到
+                        # 0 直接 `close()` —— 用户一登出账户，行情就没了；反过来
+                        # 行情这边放手也会把账户甩掉。
+                        if hub is not None:
+                            hubreg.retain(hub)
                     except Exception:            # noqa: BLE001
                         hub = None
                 ch = cls(key, spec, hub=hub)

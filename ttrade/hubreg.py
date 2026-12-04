@@ -142,6 +142,27 @@ def peek_kind(kind: str):
     return None
 
 
+def retain(hub) -> int:
+    """给**已经借出去**的会话再加一份引用（行情侧自己持有一份）。
+
+    场景（2026-12-04 用户）：行情与账户必须解耦 —— 账户登出不该把行情断掉。
+    `MarketFeed` 的柜台行情挂在账户那条会话上（柜台只给一条），如果它只是
+    「借用」不持引用，账户一侧 `release()` 就把 refs 减到 0、`close()` 掉，
+    行情跟着消失。让行情 retain 一份，两边谁先放手都不影响对方。
+
+    返回加完之后的引用数；会话不在表里（自己造的那种）返回 0，调用方无需释放。
+    """
+    if hub is None:
+        return 0
+    with _LOCK:
+        for key, slot in list(_REG.items()):
+            if slot["hub"] is not hub:
+                continue
+            slot["refs"] += 1
+            return int(slot["refs"])
+    return 0
+
+
 def release(hub) -> bool:
     """放手。返回 True = 该 `close()` 了。
 

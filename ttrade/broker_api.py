@@ -191,9 +191,10 @@ class BrokerApi:
         self.feed = str(feed or getattr(spec, "backend", "ctp") or "ctp")
         self._log = log or (lambda _msg: None)
         self.hub = hub
-        #: `hub` 是外面（行情侧 `MarketFeed`）从注册表里**直接拿来用**的那条会话，
-        #: 没走过 `hubreg.acquire()` —— 所以放手时**不许** `release()`：那会把引用
-        #: 数减到 0，把账户正连着的会话关掉（2026-12-04 切行情源把账户踢下线）。
+        #: `hub` 是外面（行情侧 `MarketFeed`）传进来的那条会话。呼叫方负责
+        #: `hubreg.retain()` 加过一份引用（见 `market_feed.chan`），所以这里放手时
+        #: 照常 `release()` —— 减掉的是行情自己那一份，账户那份不受影响
+        #: （2026-12-04 用户：行情与账户解耦，谁放手都不牵连对方）。
         self._borrowed = hub is not None
         self._history = history or self._local_history
 
@@ -276,9 +277,8 @@ class BrokerApi:
         if hub is None:
             return
         if self._borrowed:
-            # 只借不还引用：这条会话的所有权在账户那边（交易页 / 组合页）
+            # 行情那一份引用：`market_feed.chan()` 调过 `retain()`，这里配平
             self._borrowed = False
-            return
         try:
             # 🔴 交易页可能还握着同一条会话：只有最后一个使用者才真的关。
             # 这里无脑关掉，交易页的账户表会突然全部变成「未登录」，而按钮
