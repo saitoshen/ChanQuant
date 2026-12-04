@@ -17369,6 +17369,55 @@ def _run() -> tuple[bool, list[str]]:
 
     check("K 线 bar 从 MarketFeed 取（图与策略同一份）", _feed_bars_from_marketfeed)
 
+    def _shadow_seed_whole_segment():
+        """柜台源的顺序：库历史 → **影子整段** 播进 builder → tick 续（12-04 用户）。
+
+        以前只播末根：库里停在 T−1 时，中间那几根谁都没有，序列直接跳过它们，
+        因子与信号按残缺的 bar 链算。现在播「库尾 → 现在」整段。
+        """
+        import inspect
+
+        import pandas as pd
+
+        from ttrade import broker_api as BA
+        from ttrade import market_feed as MF
+        from ttrade.ctp_live import _BarBuilder
+
+        src = inspect.getsource(MF.MarketFeed.seed_live_tail)
+        if "shadow_bars" not in src or "seed_from_shadow" not in src:
+            raise RuntimeError("`seed_live_tail()` 还在只播末根（`shadow_tail`）")
+        if "shadow_bars" not in inspect.getsource(MF.MarketFeed):
+            raise RuntimeError("没有 `shadow_bars()`：拿不到影子整段")
+        if "seed_from_shadow" not in inspect.getsource(BA.BrokerApi):
+            raise RuntimeError("`BrokerApi` 没有整段播种入口")
+
+        # 行为：连续三根都播得进去（中间缺的桶会被建出来），重复播是幂等的
+        b = _BarBuilder(period="1h", symbol="RB", exchange="SHFE")
+        rows = [
+            {"datetime": pd.Timestamp("2026-12-03 09:00"), "open": 1.0,
+             "high": 1.2, "low": 0.9, "close": 1.1, "volume": 10, "oi": 5},
+            {"datetime": pd.Timestamp("2026-12-03 10:00"), "open": 1.1,
+             "high": 1.3, "low": 1.0, "close": 1.2, "volume": 11, "oi": 6},
+            {"datetime": pd.Timestamp("2026-12-03 11:00"), "open": 1.2,
+             "high": 1.4, "low": 1.1, "close": 1.3, "volume": 12, "oi": 7},
+        ]
+        for r in rows:
+            b.seed_bar(r["datetime"], r)
+        frame = b.frame(limit=1000)
+        if frame is None or len(frame) != 3:
+            raise RuntimeError(f"整段播种只落进 {0 if frame is None else len(frame)} 根"
+                               "（应为 3 根，中间缺的桶要建出来）")
+        again = sum(1 for r in rows if b.seed_bar(r["datetime"], r))
+        if again:
+            raise RuntimeError("重复播种又改了一遍 —— 会和柜台 tick 打架")
+        if float(getattr(b, "_last_vol", 0.0)) != -1.0:
+            raise RuntimeError("播完 `_last_vol` 不是 -1 ⇒ 首笔 tick 会把当日累计量"
+                               "整段重复加进成交量")
+        return ("影子整段（库尾→现在）逐根播进 builder，中间缺的桶会建出来；"
+                "重复播幂等；首笔 tick 的量为 0")
+
+    check("柜台源：影子整段播种（库尾→现在），不是只播末根", _shadow_seed_whole_segment)
+
 
     def _cross_switch_no_stall():
         """截面里一条腿换月，**不许整篮停**（用户 2026-12-04）。

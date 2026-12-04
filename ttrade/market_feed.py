@@ -798,6 +798,44 @@ class MarketFeed:
         except Exception:                        # noqa: BLE001
             return None
 
+    def shadow_bars(self, tq: str, duration_sec: int) -> list[dict]:
+        """天勤影子**整条**序列 → 归一化 dict 列表（供 `_BarBuilder` 逐根播种）。
+
+        为什么要整条而不是末根（2026-12-04 用户）：柜台源的历史是启动那一刻从
+        **本地库**灌的，bar 是 `_BarBuilder` 从**订阅那一刻**才开始攒的。库里要是
+        只到 T−1（盘后补数没跑 / 写锁被占），那中间「库尾 → 现在」这一整段谁都没有
+        —— 只播末根等于只补了最后一根，前面几根照样缺，序列里会**直接跳过它们**，
+        因子和信号按一条残缺的 bar 链算。
+
+        这里把影子整段交出去，由 `_BarBuilder.seed_bar()` 逐根去重（`_seeded` +
+        「桶里已有就不覆盖」）；序列端 `_append()` 只接严格晚于末根的，所以播进去
+        的旧桶不会把库里的历史重复追加。
+        """
+        ser = self.peek_shadow_kline(tq, duration_sec)
+        if ser is None or not len(ser):
+            return []
+        from ttrade.tqfetch import local_time
+
+        out: list[dict] = []
+        ns = [int(v or 0) for v in ser["datetime"].tolist()]
+        ts_all = local_time(ns)
+        o = ser["open"].to_numpy(float)
+        h = ser["high"].to_numpy(float)
+        lo = ser["low"].to_numpy(float)
+        c = ser["close"].to_numpy(float)
+        v = (ser["volume"].to_numpy(float) if "volume" in ser.columns
+             else [0.0] * len(o))
+        oi = (ser["close_oi"].to_numpy(float) if "close_oi" in ser.columns
+              else [0.0] * len(o))
+        for i in range(len(o)):
+            if not (c[i] > 0 and o[i] > 0):
+                continue
+            out.append({"datetime": ts_all[i], "open": float(o[i]),
+                        "high": float(h[i]), "low": float(lo[i]),
+                        "close": float(c[i]), "volume": float(v[i]),
+                        "oi": float(oi[i])})
+        return out
+
     def peek_shadow_kline(self, tq: str, duration_sec: int):
         """取天勤影子的**整条**活序列（没订上 / 没连 → None）。不阻塞。
 
@@ -825,14 +863,22 @@ class MarketFeed:
         ch = self._chans.get(self.source)
         if ch is None or not ch.ready:
             return False
+        batch = getattr(ch.api, "seed_from_shadow", None)
+        bars = self.shadow_bars(tq, duration_sec)
+        if not bars:
+            return False
+        if batch is not None:
+            # 🔴 播**整段**（库尾 → 现在），不是只播末根：中间那几根要是缺，
+            # 序列里会直接跳过它们（2026-12-04 用户指出的顺序问题）。
+            try:
+                return int(batch(tq, duration_sec, bars)) > 0
+            except Exception:                    # noqa: BLE001
+                pass
         seed = getattr(ch.api, "seed_live_tail", None)
         if seed is None:
             return False
-        bar = self.shadow_tail(tq, duration_sec)
-        if bar is None:
-            return False
         try:
-            return bool(seed(tq, duration_sec, bar))
+            return bool(seed(tq, duration_sec, bars[-1]))
         except Exception:                        # noqa: BLE001
             return False
 

@@ -706,6 +706,42 @@ class BrokerApi:
                 self._extend()
             return ok
 
+    def seed_from_shadow(self, symbol: str, duration_sec: int,
+                         bars: list) -> int:
+        """把天勤影子的**一整段** bar 播进 `_BarBuilder`，返回真播进去几根。
+
+        用户 2026-12-04 指出的顺序问题：柜台源的正确顺序是
+        ① 从本地库灌历史（原始价）→ ② 影子把「库尾 → 最新」那几根都播进 builder
+        → ③ 之后才由 tick + 天勤的 T 半根合成新 bar。
+
+        以前只播**末根**（`seed_live_tail`），库里要是停在 T−1，中间那几根谁都没有
+        —— 序列直接跳过它们，因子与信号按残缺的 bar 链算。
+
+        `_BarBuilder.seed_bar()` 自己是幂等的（`_seeded` 记时间戳，桶里已有就不新建），
+        所以重复调用不会打架；`_append()` 只接严格晚于序列末根的，旧桶不会把库里的
+        历史重复追加。
+        """
+        period = _REV_SEC.get(int(duration_sec or 300), "5m")
+        _ex, code = _split(symbol)
+        ins = self._main_of(code, _ex)
+        if not ins or not bars:
+            return 0
+        n = 0
+        with self._bar_lock:
+            b = self._builders.get((ins, period))
+            if b is None:
+                return 0
+            for bar in bars:
+                ts = bar.get("datetime") if isinstance(bar, dict) else None
+                try:
+                    if b.seed_bar(ts, bar):
+                        n += 1
+                except Exception:                # noqa: BLE001 - 单根坏了不拖累整段
+                    continue
+            if n:
+                self._extend()
+        return n
+
     def _seed(self, code: str, ex: str, period: str, n: int) -> pd.DataFrame:
         """本地天勤历史 → 序列。读不到就返回空表（引擎会判「没数据」不动仓）。"""
         cols = ["datetime", "open", "high", "low", "close", "volume",
