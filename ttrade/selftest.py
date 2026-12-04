@@ -13404,6 +13404,8 @@ def _run() -> tuple[bool, list[str]]:
             COL_USE,
             COL_W,
             FAMILY_RULE,
+            PAGE_DATA,
+            PAGE_VERIFY,
             STYLE_SHEET,
             MainWindow,
             brief_failed,
@@ -13795,11 +13797,12 @@ def _run() -> tuple[bool, list[str]]:
 
         has_upd = (
             dp is not None
-            and win.pages.count() == 6
-            and len(win._page_btns) == 6
-            and win.pages.widget(5) is dp
+            # 页数/位置**用常量判**，别写死数字：加一页（因子面板）时写死的
+            # 那个 6 会让这条端到端自检红，而界面其实好好的
+            and win.pages.count() == len(win._page_btns)
+            and win.pages.widget(PAGE_DATA) is dp
             # 策略验证页排在数据页之前，序号要和按钮条对得上
-            and win.pages.widget(4) is getattr(win, "verify_page", None)
+            and win.pages.widget(PAGE_VERIFY) is getattr(win, "verify_page", None)
             and dp.market == win.market
             and not dp.busy()
             and dp.cb_upd_range.count() == len(_upd.RANGES)
@@ -17451,6 +17454,44 @@ def _run() -> tuple[bool, list[str]]:
                 "不会被 busy() 拦下")
 
     check("「更新宏观 + 基本面」按钮与定时任务同一条链", _macro_button_with_edb)
+
+    def _factor_panel():
+        """「因子面板」页：和数据管理同级，单品种逐因子看效用（用户 2026-12-04）。
+
+        页面本身是 QT 控件（布局只能实拍），这里钉住三件容易静默坏掉的事：
+        ① 页面注册进主窗口、和数据管理同级；
+        ② 绩效页的标题是「绩效对比」（single 视图），取错会静默变成一块白板；
+        ③ 后台 worker 的口径：IC 表来自 `factor_metrics.factor_report`，单因子
+           走 `fstrat.run_factor_strategy` —— 和策略研究页同一套，不许另开。
+        """
+        import inspect
+
+        from gui import factor_panel as FP
+
+        if not hasattr(FP, "FactorPanel"):
+            raise RuntimeError("没有 `FactorPanel`")
+        for name in ("analyze", "set_market", "reload"):
+            if not hasattr(FP.FactorPanel, name):
+                raise RuntimeError(f"`FactorPanel` 缺 {name}()")
+        wsrc = inspect.getsource(FP._Worker.run)
+        for token in ("factor_report", "run_factor_strategy", "buy_and_hold",
+                      "run_backtest"):
+            if token not in wsrc:
+                raise RuntimeError(f"后台分析没走 {token}（口径会和研究页分叉）")
+        src = inspect.getsource(FP.FactorPanel.__init__)
+        if "绩效对比" not in src:
+            raise RuntimeError("取绩效页没按 single 视图的标题「绩效对比」")
+        if "_fill_symbols()" not in src:
+            raise RuntimeError("构造后没填下拉 ⇒ 用户点分析只会得到「先选品种和因子」")
+
+        from gui import app as GA
+
+        if not hasattr(GA, "PAGE_FACTOR"):
+            raise RuntimeError("主窗口没有 PAGE_FACTOR")
+        if "因子面板" not in inspect.getsource(GA.MainWindow):
+            raise RuntimeError("导航里没有「因子面板」按钮")
+        return ("页面已注册；IC 表 / 单因子回测与研究页同口径；绩效页按「绩效对比」取")
+
 
 
     def _cross_switch_no_stall():

@@ -718,6 +718,8 @@ PAGE_PORT = 2
 PAGE_AGENT = 3
 PAGE_VERIFY = 4
 PAGE_DATA = 5
+#: 因子面板：单品种、逐个因子看效用（和数据管理同级）
+PAGE_FACTOR = 6
 
 # 启动落在哪一页。这套系统的主题是 Agent 量化：先跟它说清楚要什么，
 # 研究页是它调出来的工具页，不是入口
@@ -1676,6 +1678,12 @@ class MainWindow(QMainWindow):
         self.data_page.set_live_provider(
             lambda: getattr(self.trade_page, "latest_state", lambda: None)())
         self.pages.addWidget(self.data_page)
+        # 因子面板和数据管理同级（用户 2026-12-04）。`stores` 是各市场的
+        # `DataStore`，行情口径和回测/研究页同一份
+        from .factor_panel import FactorPanel
+
+        self.factor_page = FactorPanel(self.stores, self)
+        self.pages.addWidget(self.factor_page)
         # 首屏是 ChanAgent（见 `DEFAULT_PAGE` 的说明）。直接设索引而不是走
         # `_switch_page`：那一版会在启动时顺手 reload 一遍 Agent 页的三个清单，
         # 而 `AgentPage.__init__` 已经填过了，等于开窗多读一次盘
@@ -1740,9 +1748,15 @@ class MainWindow(QMainWindow):
             "把当前 bar 之后的数据改掉重算：信号变了就说明因子偷看了未来"
         )
         self.btn_page_data = QPushButton("数据管理")
+        self.btn_page_factor = QPushButton("因子面板")
+        self.btn_page_factor.setToolTip(
+            "单品种、单周期上逐个因子看效用\n"
+            "点「分析」把因子库里所有因子算一遍排进表；换单因子看它的 IC 走势、"
+            "衰减、分位收益和单独当策略的绩效对比")
         self._page_btns = (
             self.btn_page_study, self.btn_page_trade, self.btn_page_port,
             self.btn_page_agent, self.btn_page_verify, self.btn_page_data,
+            self.btn_page_factor,
         )
         for i, b in enumerate(self._page_btns):
             b.setObjectName("PageTab")
@@ -1776,6 +1790,8 @@ class MainWindow(QMainWindow):
             self.agent_page.reload()
         elif idx == PAGE_DATA:
             self._sync_data_page()
+        elif idx == PAGE_FACTOR:
+            self.factor_page.set_market(self.market)
 
     def _sync_data_page(self) -> None:
         """把当前市场告诉数据页：Tushare 按市场走，天勤只有期货。
