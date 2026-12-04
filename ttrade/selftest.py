@@ -17418,6 +17418,40 @@ def _run() -> tuple[bool, list[str]]:
 
     check("柜台源：影子整段播种（库尾→现在），不是只播末根", _shadow_seed_whole_segment)
 
+    def _macro_button_with_edb():
+        """「更新宏观 + 基本面」按钮要和定时那条做同一件事（用户 2026-12-04）。
+
+        定时是「宏观 → 基本面（EDB）」两段串行，手动按钮以前只跑宏观，用户得再点
+        一次别的入口。现在按钮跑完宏观接着跑基本面。
+
+        🔴 关键在**时机**：`busy()` 看的是 `_macro_thread is not None`，线程在
+        `_on_macro_done` 之后才 quit/清空。所以第二步必须放在 `_on_thread_done`
+        里起 —— 放在 `_on_macro_done` 会被 `busy()` 拦下，界面只留一句「还有任务
+        在跑」，基本面根本没跑。
+        """
+        import inspect
+
+        from gui import data_page as DP
+
+        src = inspect.getsource(DP.DataPage._start_macro)
+        if "with_edb" not in src:
+            raise RuntimeError("`_start_macro()` 没有 `with_edb` 参数")
+        btn = inspect.getsource(DP.DataPage)
+        if "更新宏观 + 基本面" not in btn:
+            raise RuntimeError("按钮文案还没改成「更新宏观 + 基本面」")
+        if "_start_macro(with_edb=True)" not in btn:
+            raise RuntimeError("按钮点下去没带 `with_edb=True`（只跑宏观）")
+        done = inspect.getsource(DP.DataPage._on_macro_done)
+        if "_start_edb" in done:
+            raise RuntimeError("在 `_on_macro_done` 里起基本面会被 `busy()` 拦下")
+        tdone = inspect.getsource(DP.DataPage._on_thread_done)
+        if "_macro_with_edb" not in tdone or "_start_edb()" not in tdone:
+            raise RuntimeError("线程收尾后没接着起基本面 ⇒ 手动链断在第一步")
+        return ("按钮 = 宏观 → 基本面（与定时同一条链）；第二步在线程收尾后起，"
+                "不会被 busy() 拦下")
+
+    check("「更新宏观 + 基本面」按钮与定时任务同一条链", _macro_button_with_edb)
+
 
     def _cross_switch_no_stall():
         """截面里一条腿换月，**不许整篮停**（用户 2026-12-04）。

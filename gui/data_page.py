@@ -1278,13 +1278,14 @@ class DataPage(QWidget):
         )
         lay.addWidget(self.lbl_macro_stats, 1)
 
-        self.btn_macro = QPushButton("更新宏观因子")
+        self.btn_macro = QPushButton("更新宏观 + 基本面")
         self.btn_macro.setToolTip(
-            "抓全部 25 条序列（增量）。全量约 10 万行、4 MB，第一次十几秒。\n"
-            "已经是增量：只补库里最后一天之后的部分，并回看 400 天覆盖修订。"
+            "和下面那条定时任务做同一件事：先抓宏观 25 条序列（Tushare + 东方财富），\n"
+            "跑完接着抓基本面（EDB）。都是增量 —— 只补库里最后一天之后的部分，\n"
+            "宏观会回看 400 天覆盖 GDP 初值/终值这类修订。第一次全量约十几秒 + 几秒。"
         )
         # 显式包一层：`clicked` 会带一个 `checked` 布尔，直接连会被当成 `auto`
-        self.btn_macro.clicked.connect(lambda: self._start_macro())
+        self.btn_macro.clicked.connect(lambda: self._start_macro(with_edb=True))
         lay.addWidget(self.btn_macro)
         outer.addLayout(lay)
 
@@ -1352,7 +1353,7 @@ class DataPage(QWidget):
             st = MAC.stats()
             if not st.get("exists") or not st.get("codes"):
                 self.lbl_macro_stats.setText(
-                    "本地还没有宏观数据 —— 点右边「更新宏观因子」补一遍（十几秒）")
+                    "本地还没有宏观数据 —— 点右边「更新宏观 + 基本面」补一遍（十几秒）")
                 return
             last_up = MAC.last_update_text() if hasattr(MAC, "last_update_text") else ""
             self.lbl_macro_stats.setText(
@@ -1363,8 +1364,12 @@ class DataPage(QWidget):
         except Exception as exc:  # noqa: BLE001
             self.lbl_macro_stats.setText(f"读取失败：{type(exc).__name__}: {exc}")
 
-    def _start_macro(self, auto: bool = False) -> None:
+    def _start_macro(self, auto: bool = False, with_edb: bool = False) -> None:
         """起宏观增量更新。
+
+        `with_edb=True` 是**手动**点按钮那条：跑完宏观接着跑基本面（EDB），
+        和定时那条「宏观 + 基本面」完全一致（2026-12-04 用户）。定时那边不用它
+        —— 它自己会在 `_auto_chain` 里排 `edb` 第二步。
 
         `auto=True` 是定时任务叫起来的：置上 `_auto_run` 让失败不弹模态框
         （08:00 多半没人守着屏幕，模态框会一直挂着），并让 `_on_thread_done`
@@ -1378,6 +1383,7 @@ class DataPage(QWidget):
             self._auto_run = True
             self._auto_key = "macro"
             self._auto_queue = []
+        self._macro_with_edb = bool(with_edb)
         self._macro_worker = MacroWorker()
         self._macro_thread = QThread(self)
         self._macro_worker.moveToThread(self._macro_thread)
@@ -1392,7 +1398,7 @@ class DataPage(QWidget):
         self.prog_update.setRange(0, 0)
         self.prog_update.setVisible(True)
         self.lbl_upd.setVisible(True)
-        self.lbl_upd.setText("准备更新宏观因子…")
+        self.lbl_upd.setText("准备更新宏观 + 基本面…")
         self.btn_macro.setEnabled(False)
         # 主按钮切成「取消」：`_cancel()` 现在也会置宏观的取消位，不把按钮
         # 摆出来的话，用户看着「开始补充」其实是在取消，等于没有出口
@@ -1404,7 +1410,8 @@ class DataPage(QWidget):
             _n = len(_MAC.SERIES)
         except Exception:  # noqa: BLE001
             _n = 0
-        self._log(f"—— 更新宏观因子（{_n or '全部'} 条序列，Tushare + 东方财富）")
+        self._log(f"—— 更新宏观 + 基本面：先宏观（{_n or '全部'} 条序列，Tushare + 东方财富），"
+                  "再基本面（EDB）")
         self._macro_thread.start()
 
     def _on_macro_done(self, st: dict) -> None:
@@ -1430,6 +1437,7 @@ class DataPage(QWidget):
         self.lbl_upd.setText(text)
         self._log(text)
         self._refresh_macro_stats()
+
 
     def _start_edb(self, auto: bool = False, keep_key: bool = False) -> None:
         """起基本面（EDB）更新。
@@ -3109,6 +3117,13 @@ class DataPage(QWidget):
         # 按钮和进度条保持「忙」的样子，别让用户以为跑完了又点一次
         if self._auto_run and self._auto_queue:
             self._start_auto_next()
+            return
+        # 手动链的第二步：宏观跑完接着基本面（和定时那条一致）。必须等线程真的
+        # 收尾（上面把 `_macro_thread` 置 None、`busy()` 转 False）再起 —— 在
+        # `_on_macro_done` 里起会被 `busy()` 拦下，界面只留一句「还有任务在跑」。
+        if getattr(self, "_macro_with_edb", False):
+            self._macro_with_edb = False
+            self._start_edb()
             return
         self.btn_update.setText("开始补充")
         self.btn_update.setEnabled(True)
