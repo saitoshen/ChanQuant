@@ -178,9 +178,13 @@ class _Chan:
 
     label = ""
 
-    def __init__(self, source: str, spec) -> None:
+    def __init__(self, source: str, spec, hub=None) -> None:
         self.source = source
         self.spec = spec
+        #: 柜台源：**已存在的**那条账户会话（`hubreg.peek_kind`）。行情挂在它上面，
+        #: 不再按「账户表里第一个该后端的账户」新建第二条 —— 柜台一个账户只允许
+        #: 一条会话，后登的会把先登的踢下线（现场：切行情源把账户登录踢了）。
+        self._hub = hub
         self._api = None
         self._cond = threading.Condition(threading.RLock())
         # 🔴 K 线缓存按 **(合约, 周期秒数)** 建键。只按合约建键时，同一个品种被
@@ -492,7 +496,9 @@ class BrokerChan(_Chan):
             raise ValueError(
                 f"没有可用的{SOURCE_LABELS.get(self.source, self.source)}账户"
                 "（柜台账户要有前置地址，见「账户透视和交易」页）")
-        api = BrokerApi(self.spec, feed=self.source, log=self._log)
+        # `hub=` 传了就直接用那条会话（`hubreg.peek_kind`）；`BrokerApi.start()`
+        # 拿到的 `hub` 不为空时不会再走 `acquire()` 另开一条。
+        api = BrokerApi(self.spec, feed=self.source, log=self._log, hub=self._hub)
         api.start()
         if getattr(api, "last_error", ""):
             raise RuntimeError(api.last_error)
@@ -597,7 +603,16 @@ class MarketFeed:
             if ch is None:
                 spec = pick_account(key, self._accounts.get(key, ""))
                 cls = TqChan if key == "tq" else BrokerChan
-                ch = cls(key, spec)
+                # 柜台源优先挂**账户已经登着的那条会话**（2026-12-04）
+                hub = None
+                if key != "tq":
+                    try:
+                        from ttrade import hubreg
+
+                        hub = hubreg.peek_kind(key)
+                    except Exception:            # noqa: BLE001
+                        hub = None
+                ch = cls(key, spec, hub=hub)
                 self._chans[key] = ch
             return ch
 
@@ -606,7 +621,17 @@ class MarketFeed:
         return self.select(self._want)
 
     def select(self, source: str) -> bool:
-        """切换行情源并连上它。先停掉别的源 —— 三条同时跑会互相抢柜台通道。
+        """切换行情源并连上它。
+
+        🔴 **切源只换「看哪条」，不关别的行情通道**（2026-12-04 用户三条要求）：
+        - 天勤那条要**一直连着**：CTP / 融航的影子补数（补 T 半根、补历史）都
+          挂在它上面，关掉就得重登 3~4 秒，盘中那几秒等于瞎；
+        - 切回一个源要**秒切**，不该重走登录；
+        - 关通道还会顺着 `hubreg.release()` 把**账户**会话一起关掉 —— 行情源
+          只管行情，绝不能影响交易接口的登录状态。
+
+        所以这里只改 `_source` / `_gen`（`_gen` 让各 runner 清缓存）并落盘，
+        `stale` 一律不动。真正关连接只发生在程序退出（`close()`）。
 
         🔴 `close()` **必须在锁外**：柜台通道关闭要等 DLL 回调（几秒），攥着
         `self._lock` 去关，界面线程的 `stats()` 会跟着堵在那儿 —— 表现就是
@@ -614,13 +639,9 @@ class MarketFeed:
         """
         if source not in SOURCE_KEYS:
             return False
-        stale: list[_Chan] = []
         with self._lock:
             if self._source == source:
                 return self.chan(source).ready or self.chan(source).start()
-            for key, ch in self._chans.items():
-                if key != source:
-                    stale.append(ch)
             self._source = source
             self._want = source
             self._gen += 1
@@ -628,8 +649,6 @@ class MarketFeed:
             cfg["source"] = source
             cfg["accounts"] = dict(self._accounts)
             save_settings(cfg)
-        for ch in stale:
-            ch.close()
         ok = self.chan(source).start()
         # 柜台源：顺带把**天勤影子**通道连上（后台，不阻塞切换）。
         # 只为了补 T 那根没走完的 bar，见 `seed_live_tail` 那段注释。

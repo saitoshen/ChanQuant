@@ -17140,6 +17140,57 @@ def _run() -> tuple[bool, list[str]]:
 
     check("行情源全系统只有一份（策略 / K 线 / 组合页同源）", _one_feed_source)
 
+    def _feed_one_chan_each():
+        """每个源**各一条行情会话、全系统共用**，切源不关、不影响账户（12-04）。
+
+        用户三条要求：
+        ① 天勤那条行情**一直连着**（CTP / 融航的影子补数要用它）；
+        ② 切行情源**不许登出账户** —— 行情只管行情；
+        ③ CTP / 融航各自共用**自己那一条**会话（不是按「账户表第一个」新建）。
+
+        现场问题就出在 `select()` 里那句 `for ch in stale: ch.close()`：切走就把
+        天勤关了；而柜台通道的 `close()` 会顺着 `hubreg.release()` 把账户会话
+        一起减到 0 关掉，用户看到「切个行情源，账户登录掉了」。
+        """
+        import inspect
+
+        from ttrade import broker_api as BA
+        from ttrade import hubreg
+        from ttrade import market_feed as MF
+
+        src = inspect.getsource(MF.MarketFeed.select)
+        # 只看**语句**，不看注释/文档字符串（那里会写到「stale」「ch.close()」这些词）
+        if "stale.append" in src or "for ch in stale" in src:
+            raise RuntimeError("`select()` 还在关别的行情通道 ⇒ 切源会把天勤关掉"
+                               "（还会连带关掉账户会话）")
+        if "self.chan(source).start()" not in src:
+            raise RuntimeError("`select()` 没有连上目标源")
+        # 柜台行情必须挂到**已存在**的那条会话上，不许自己再开一条
+        chan_src = inspect.getsource(MF.MarketFeed.chan)
+        if "peek_kind" not in chan_src:
+            raise RuntimeError("柜台行情没复用已存在的账户会话 ⇒ 同柜台两条会话，"
+                               "后登的把先登的踢下线")
+        if not hasattr(hubreg, "peek_kind"):
+            raise RuntimeError("`hubreg.peek_kind` 没了")
+        bs = inspect.getsource(BA.BrokerApi.__init__)
+        if "_borrowed" not in bs:
+            raise RuntimeError("`BrokerApi` 没有「只借不还引用」的标记 ⇒ 放手时会把"
+                               "别人的账户会话 release 掉")
+        csrc = inspect.getsource(BA.BrokerApi.close)
+        if "_borrowed" not in csrc:
+            raise RuntimeError("`BrokerApi.close()` 没判 `_borrowed`")
+        # 天勤不许手动断开
+        from gui import feed_bar as FB
+
+        fsrc = inspect.getsource(FB.FeedBar._on_click)
+        if "SHADOW_SOURCE" not in fsrc:
+            raise RuntimeError("「断开」还能把天勤行情断掉（影子补数要用它）")
+        return ("select 只换源不关通道；柜台行情挂已有会话且只借不还；"
+                "天勤行情不可手动断开")
+
+    check("每个源各一条行情会话、切源不影响账户登录", _feed_one_chan_each)
+
+
     def _cross_switch_no_stall():
         """截面里一条腿换月，**不许整篮停**（用户 2026-12-04）。
 

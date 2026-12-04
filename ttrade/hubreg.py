@@ -124,6 +124,24 @@ def acquire(kind: str, specs, factory):
         return hub
 
 
+def peek_kind(kind: str):
+    """注册表里这个后端**现有的**那条会话（不看引用数、也不判能不能复用）。
+
+    给「行情要挂在账户那条会话上」用（2026-12-04 用户：每个源各自共用自己的一条
+    行情会话）。行情侧按「账户表里第一个该后端的账户」去 `acquire()`，一旦用户
+    真正登录的是**另一个**账户，就会变成同柜台两条会话 —— 柜台只认一条，后登的
+    把先登的踢下线（现场：切到 CTP 行情，账户登录掉了）。所以先看有没有现成的。
+    """
+    k = str(kind or "")
+    with _LOCK:
+        for key, slot in list(_REG.items()):
+            if key and key[0] == k:
+                hub = slot.get("hub")
+                if hub is not None:
+                    return hub
+    return None
+
+
 def release(hub) -> bool:
     """放手。返回 True = 该 `close()` 了。
 

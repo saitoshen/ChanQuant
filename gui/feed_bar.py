@@ -151,6 +151,14 @@ class FeedBar(QWidget):
     def _on_click(self) -> None:
         feed = MarketFeed.peek()
         key = self.cb.currentData() or ""
+        # 🔴 天勤那条**常连**（2026-12-04 用户）：CTP / 融航的影子补数、补 T 半根
+        # 都挂在它上面。断了盘中就得重登 3~4 秒，等于瞎一会儿；而且切源本来也
+        # 不需要断它（`MarketFeed.select()` 只换「看哪条」）。所以这里不真断。
+        if (feed is not None and feed.source == key
+                and key == getattr(MarketFeed, "SHADOW_SOURCE", "tq")):
+            self.lbl.setText("天勤行情常连，不会断开（切到其它源即可）")
+            self.lbl.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
+            return
         if feed is not None and feed.ready and feed.source == key:
             feed.chan(key).close()               # 只断这一条，不影响别人
             self.refresh(force=True)
