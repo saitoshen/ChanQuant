@@ -596,6 +596,9 @@ class TradePage(QWidget):
     # 单柜台时是空串）。柜台可以混选 —— 天勤和 CTP 同时登录就是靠这个
     connect_requested = Signal(object)
     disconnect_requested = Signal()
+    #: 用户在工具栏切了行情源（平台级唯一真源 `MarketFeed`）。
+    #: 正在跑的 K 线会话要跟着换源 —— 否则图还按老柜台画，策略已经走新源。
+    source_changed = Signal(str)
     # 只断开一个账户（账户表每行的「登出」）。参数是账户名。
     disconnect_one = Signal(str)
     # 账户定时 → 组合页整批启停（2026-11-24）。主窗口把这两个信号接到
@@ -783,11 +786,17 @@ class TradePage(QWidget):
         self.cb_feed.setVisible(False)
 
     def _on_feed_changed(self, key: str) -> None:
-        """用户在工具栏切了行情源：同步给登录会话，别让它还按老柜台画 K 线。"""
+        """用户在工具栏切了行情源：**全系统一起换**。
+
+        K 线会话（`gui/live.py`）是按登录那一刻的源订阅的，不主动重订就会一直
+        按老柜台画；而策略引擎读的是 `MarketFeed`，已经切过去了。两边一分叉，
+        用户看到的就是「图上是一个价、理论仓按另一个价算」。
+        """
         if not key:
             return
         self._sync_feed_box()
         self.on_log(f"行情源：{BACKEND_LABELS.get(key, key)}（账户登录状态不受影响）")
+        self.source_changed.emit(str(key))
 
     def _wrap(self, title: str, table: QTableWidget, with_btn: str | None,
               hint: str = "") -> QWidget:

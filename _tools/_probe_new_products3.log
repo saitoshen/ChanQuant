@@ -1,0 +1,117 @@
+在使用天勤量化之前，默认您已经知晓并同意以下免责条款，如果不同意请立即停止使用：https://www.shinnytech.com/blog/disclaimer/
+2026-12-02 12:42:15 -     INFO - 通知 : 与 wss://api.shinnytech.com/t/nfmd/front/mobile 的网络连接已建立
+[SHFE] 累计品种 20 个
+[DCE] 累计品种 26 个
+[CZCE] 累计品种 28 个
+[CFFEX] 累计品种 8 个
+[INE] 累计品种 5 个
+[GFEX] 累计品种 6 个
+
+最早交割月  交易所  品种   合约总数  本地有
+2020-09     CFFEX   IC          79    有
+2020-09     CFFEX   IF          79    有
+2020-09     CFFEX   IH          79    有
+2020-09     DCE     eb          87    有
+2020-09     DCE     eg          87    有
+2020-09     DCE     jd          87    有
+2020-09     INE     nr          87    有
+2020-09     SHFE    ag          87    有
+2020-09     SHFE    al          87    有
+2020-09     SHFE    au          83    有
+2020-09     SHFE    bu          91    有
+2020-09     SHFE    cu          87    有
+2020-09     SHFE    hc          87    有
+2020-09     SHFE    ni          87    有
+2020-09     SHFE    pb          87    有
+2020-09     SHFE    rb          87    有
+2020-09     SHFE    ru          73    有
+2020-09     SHFE    sn          87    有
+2020-09     SHFE    sp          87    有
+2020-09     SHFE    ss          87    有
+2020-09     SHFE    wr          87    有
+2020-09     SHFE    zn          87    有
+2020-10     CZCE    AP          50    有
+2020-10     CZCE    CY          86    有
+2020-10     CZCE    FG          86    有
+2020-10     CZCE    MA          86    有
+2020-10     CZCE    SA          86    有
+2020-10     CZCE    SF          86    有
+2020-10     CZCE    SM          86    有
+2020-10     CZCE    TA          86    有
+2020-10     CZCE    UR          86    有
+2020-10     CZCE    ZC          86    有
+2020-10     DCE     b           86    有
+2020-10     DCE     bb          69    有
+2020-10     DCE     fb          86    有
+2020-10     DCE     i           86    有
+2020-10     DCE     j           86    有
+2020-10     DCE     jm          86    有
+2020-10     DCE     l           86    有
+2020-10     DCE     p           86    有
+2020-10     DCE     pp          86    有
+2020-10     DCE     rr          86    有
+2020-10     DCE     v           86    有
+2020-10     INE     sc          95    有
+2020-10     SHFE    fu          87    有
+2020-11     CZCE    CF          43    有
+2020-11     CZCE    JR          43    有
+2020-11     CZCE    LR          32    有
+2020-11     CZCE    OI          43    有
+2020-11     CZCE    PM          43    有
+2020-11     CZCE    RI          43    有
+2020-11     CZCE    RM          50    有
+2020-11     CZCE    RS          31    有
+2020-11     CZCE    SR          43    有
+2020-11     CZCE    WH          43    有
+2020-11     DCE     a           43    有
+2020-11     DCE     c           43    有
+2020-11     DCE     cs          43    有
+2020-11     DCE     m           57    有
+2020-11     DCE     pg          85    有
+2020-11     DCE     y           57    有
+2020-12     CFFEX   T           27    有
+2020-12     CFFEX   TF          27    有
+2020-12     CFFEX   TS          27    有
+2020-12     CZCE    CJ          42    有
+2021-01     INE     lu          84    有
+2021-03     INE     bc          81    有
+2021-05     CZCE    PF          79    有
+2021-09     DCE     lh          38    有
+2021-10     CZCE    PK          41    有
+2022-08     CFFEX   IM          56    有
+2023-06     CFFEX   TL          17    有
+2023-08     GFEX    si          52    有
+2023-11     SHFE    ao          49    有
+2024-01     GFEX    lc          47    有
+2024-01     SHFE    br          47    有
+2024-04     INE     ec          27    有
+2024-05     CZCE    PX          43    有
+2024-05     CZCE    SH          43    有
+2025-03     CZCE    PR          33    有
+2025-06     GFEX    ps          30    有
+2025-07     DCE     lg          15    有
+2025-11     SHFE    ad          25    有
+2026-01     CZCE    PL          23    有
+2026-01     SHFE    op          23    有
+2026-02     DCE     lF          17    **无**
+2026-02     DCE     ppF         17    **无**
+2026-02     DCE     vF          17    **无**
+2026-03     DCE     bz          21    有
+2026-06     GFEX    pd           9    有
+2026-06     GFEX    pt           9    有
+2027-05     CZCE    SO           4    **无**
+2027-06     GFEX    li           6    **无**
+
+cutoff = 2026-06-05（最早交割月 >= 2026-06 视为新上市）
+近 6 个月新上市（按最早交割月）：
+   2026-06  GFEX    pd      已有
+   2026-06  GFEX    pt      已有
+   2027-05  CZCE    SO      缺
+   2027-06  GFEX    li      缺
+
+本地没有的品种：
+   2026-02  DCE     lF      合约 17
+   2026-02  DCE     ppF     合约 17
+   2026-02  DCE     vF      合约 17
+   2027-05  CZCE    SO      合约 4
+   2027-06  GFEX    li      合约 6

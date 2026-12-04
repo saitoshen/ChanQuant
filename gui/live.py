@@ -118,8 +118,19 @@ class HubSet:
         # 收尾的话，被摘掉那条的引用永远不还（`hubreg` 里 refs 卡在 2），
         # 组合页那条会话再也关不掉。
         self._opened = list(self.hubs.values())
-        self.feed = feed if feed in self.hubs else (
-            next(iter(self.hubs), ""))
+        # 🔴 行情源只有一份（2026-12-04 用户「整个系统应该只有一个统一的行情源」）：
+        # 传进来的键优先，但**不能**在缺省时退回「第一个 hub」—— 那等于按登录
+        # 顺序随机挑一家柜台（现场：只登了融航 ⇒ 图用融航，而策略引擎走
+        # `MarketFeed` 的天勤，两边对不上）。缺省时跟 `MarketFeed` 走。
+        self.feed = feed if feed in self.hubs else ""
+        if not self.feed:
+            try:
+                from ttrade.market_feed import MarketFeed
+
+                glob = MarketFeed.get().source
+            except Exception:                    # noqa: BLE001
+                glob = ""
+            self.feed = glob if glob in self.hubs else next(iter(self.hubs), "")
         self.period = ""
         self.key = ""
         self.underlying = ""

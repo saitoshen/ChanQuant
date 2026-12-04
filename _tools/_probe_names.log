@@ -1,0 +1,15 @@
+在使用天勤量化之前，默认您已经知晓并同意以下免责条款，如果不同意请立即停止使用：https://www.shinnytech.com/blog/disclaimer/
+2026-12-02 12:50:19 -     INFO - 通知 : 与 wss://api.shinnytech.com/t/nfmd/front/mobile 的网络连接已建立
+[SHFE] 20 个
+[DCE] 26 个
+[CZCE] 27 个
+[CFFEX] 8 个
+[INE] 5 个
+[GFEX] 6 个
+
+本地没有的品种：
+   CZCE   SO     葵花籽油2705     乘数=20.0 tick=1.0 合约4
+   DCE    lF     月均聚乙烯2701    乘数=5.0 tick=1.0 合约6
+   DCE    ppF    月均PP2701     乘数=5.0 tick=1.0 合约6
+   DCE    vF     月均PVC2701    乘数=5.0 tick=1.0 合约6
+   GFEX   li     氢氧化锂2706     乘数=1.0 tick=20.0 合约6

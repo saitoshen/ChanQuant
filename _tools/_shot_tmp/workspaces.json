@@ -1,0 +1,338 @@
+{
+ "active": "a044f0f6a0ff",
+ "items": [
+  {
+   "id": "da43b54c9c36",
+   "name": "ChanQuant策略组合",
+   "total": 1373656.03,
+   "mode": "risk",
+   "basis": "usage",
+   "knob": "principal",
+   "manual": {
+    "35112652f7d6": 203846.1479289942,
+    "3466b62ce950": 203846.1479289942,
+    "65939d28f682": 203846.1479289942,
+    "1a1a08418d93": 203846.1479289942,
+    "355f5b2ce558": 203846.1479289942,
+    "a0d6f5a28b9c": 203846.1479289942,
+    "506fba42d4fd": 203846.1479289942,
+    "7cdf39ab18fb": 203846.1479289942,
+    "0366a3d98d7b": 203846.1479289942,
+    "dc0327939932": 203846.1479289942,
+    "72ef53d5e83f": 203846.1479289942,
+    "75d1c6dc37a5": 203846.1479289942,
+    "6533edfa1db3": 203846.1479289942,
+    "42034d69e676": 203846.1479289942,
+    "003da3ed4892": 203846.1479289942,
+    "3e373c99dbd8": 203846.1479289942,
+    "fa2490a91aa4": 203846.1479289942,
+    "176b98a482a1": 203846.1479289942,
+    "623da89703c2": 203846.1479289942,
+    "95b77aacfb1c": 203846.1479289942,
+    "045a50eade07": 203846.1479289942,
+    "abc22d5e21e8": 203846.1479289942,
+    "c4d7a44df0e7": 203846.1479289942,
+    "733faf75892b": 203846.1479289942,
+    "e154fa32622c": 203846.1479289942,
+    "a2b1d8d094aa": 203846.1479289942
+   },
+   "members": [
+    {
+     "sid": "35112652f7d6",
+     "principal": 29285.0,
+     "enabled": true
+    },
+    {
+     "sid": "65939d28f682",
+     "principal": 10551.0,
+     "enabled": true
+    },
+    {
+     "sid": "1a1a08418d93",
+     "principal": 13580.0,
+     "enabled": true
+    },
+    {
+     "sid": "355f5b2ce558",
+     "principal": 10910.0,
+     "enabled": true
+    },
+    {
+     "sid": "a0d6f5a28b9c",
+     "principal": 10019.0,
+     "enabled": true
+    },
+    {
+     "sid": "506fba42d4fd",
+     "principal": 10748.0,
+     "enabled": true
+    },
+    {
+     "sid": "7cdf39ab18fb",
+     "principal": 29285.0,
+     "enabled": true
+    },
+    {
+     "sid": "0366a3d98d7b",
+     "principal": 101173.0,
+     "enabled": true
+    },
+    {
+     "sid": "dc0327939932",
+     "principal": 47791.0,
+     "enabled": true
+    },
+    {
+     "sid": "72ef53d5e83f",
+     "principal": 21704.0,
+     "enabled": true
+    },
+    {
+     "sid": "75d1c6dc37a5",
+     "principal": 42345.0,
+     "enabled": true
+    },
+    {
+     "sid": "6533edfa1db3",
+     "principal": 19828.0,
+     "enabled": true
+    },
+    {
+     "sid": "003da3ed4892",
+     "principal": 27960.0,
+     "enabled": true
+    },
+    {
+     "sid": "3e373c99dbd8",
+     "principal": 34612.0,
+     "enabled": true
+    },
+    {
+     "sid": "fa2490a91aa4",
+     "principal": 55688.0,
+     "enabled": true
+    },
+    {
+     "sid": "176b98a482a1",
+     "principal": 53654.0,
+     "enabled": true
+    },
+    {
+     "sid": "623da89703c2",
+     "principal": 26933.0,
+     "enabled": true
+    },
+    {
+     "sid": "abc22d5e21e8",
+     "principal": 131836.0,
+     "enabled": true
+    },
+    {
+     "sid": "c4d7a44df0e7",
+     "principal": 39405.0,
+     "enabled": true
+    },
+    {
+     "sid": "e154fa32622c",
+     "principal": 40818.0,
+     "enabled": true
+    },
+    {
+     "sid": "a2b1d8d094aa",
+     "principal": 45038.0,
+     "enabled": true
+    },
+    {
+     "sid": "ab06da292627",
+     "principal": 13333.0,
+     "enabled": true
+    },
+    {
+     "sid": "7a6f853b4490",
+     "principal": 64200.0,
+     "enabled": true
+    },
+    {
+     "sid": "ad52ed96fd9f",
+     "principal": 20000.0,
+     "enabled": true
+    },
+    {
+     "sid": "f71b7f68fd51",
+     "principal": 20000.0,
+     "enabled": true
+    },
+    {
+     "sid": "2ba75325e9cf",
+     "principal": 15000.0,
+     "enabled": true
+    },
+    {
+     "sid": "a66264bd8869",
+     "principal": 20000.0,
+     "enabled": true
+    },
+    {
+     "sid": "9357853753e7",
+     "principal": 10000.0,
+     "enabled": true
+    },
+    {
+     "sid": "1304aac6f573",
+     "principal": 10000.0,
+     "enabled": true
+    }
+   ],
+   "account": "",
+   "note": "由原组合迁移",
+   "created": "2026-11-12 19:46"
+  },
+  {
+   "id": "02963da75b7a",
+   "name": "短线策略",
+   "total": 23500000.0,
+   "mode": "equal",
+   "basis": "principal",
+   "knob": "split",
+   "manual": {},
+   "members": [
+    {
+     "sid": "fe2a6acacd33",
+     "principal": 150000.0,
+     "enabled": true
+    },
+    {
+     "sid": "74c1a39fed1d",
+     "principal": 100000.0,
+     "enabled": true
+    },
+    {
+     "sid": "55d2cf1000de",
+     "principal": 100000.0,
+     "enabled": true
+    },
+    {
+     "sid": "9772be0a6375",
+     "principal": 150000.0,
+     "enabled": true
+    },
+    {
+     "sid": "67c189ab5471",
+     "principal": 50000.0,
+     "enabled": true
+    },
+    {
+     "sid": "fbc003beacbc",
+     "principal": 150000.0,
+     "enabled": true
+    },
+    {
+     "sid": "3c2af765d7a8",
+     "principal": 150000.0,
+     "enabled": true
+    },
+    {
+     "sid": "f68754bbd9e8",
+     "principal": 150000.0,
+     "enabled": true
+    },
+    {
+     "sid": "2a49a5b07997",
+     "principal": 150000.0,
+     "enabled": true
+    },
+    {
+     "sid": "a014bafcc993",
+     "principal": 80000.0,
+     "enabled": true
+    },
+    {
+     "sid": "1f4eae56a419",
+     "principal": 200000.0,
+     "enabled": true
+    }
+   ],
+   "account": "",
+   "note": "",
+   "created": "2026-11-17 09:28"
+  },
+  {
+   "id": "a044f0f6a0ff",
+   "name": "波段策略",
+   "total": 23500000.0,
+   "mode": "equal",
+   "basis": "principal",
+   "knob": "split",
+   "manual": {},
+   "members": [
+    {
+     "sid": "8eb0d1b2603e",
+     "principal": 10000000.0,
+     "enabled": true
+    },
+    {
+     "sid": "1a797dc69879",
+     "principal": 1000000.0,
+     "enabled": true
+    }
+   ],
+   "account": "",
+   "note": "",
+   "created": "2026-11-23 12:50"
+  },
+  {
+   "id": "125ed696df0f",
+   "name": "截面对冲策略",
+   "total": 31000000.0,
+   "mode": "equal",
+   "basis": "principal",
+   "knob": "split",
+   "manual": {},
+   "members": [
+    {
+     "sid": "8598651f80d6",
+     "principal": 4000000.0,
+     "enabled": true
+    },
+    {
+     "sid": "19c454365bc7",
+     "principal": 2000000.0,
+     "enabled": true
+    },
+    {
+     "sid": "66e841d9d265",
+     "principal": 4000000.0,
+     "enabled": true
+    },
+    {
+     "sid": "38386a8ef9c6",
+     "principal": 2000000.0,
+     "enabled": true
+    },
+    {
+     "sid": "e1c6d54fed94",
+     "principal": 2000000.0,
+     "enabled": true
+    },
+    {
+     "sid": "8ab354363cdc",
+     "principal": 4000000.0,
+     "enabled": true
+    },
+    {
+     "sid": "2c3b773d065b",
+     "principal": 4000000.0,
+     "enabled": true
+    },
+    {
+     "sid": "4e51d39bb3ce",
+     "principal": 2000000.0,
+     "enabled": true
+    }
+   ],
+   "account": "",
+   "note": "",
+   "created": "2026-11-24 14:13"
+  }
+ ]
+}

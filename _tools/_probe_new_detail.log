@@ -1,0 +1,26 @@
+在使用天勤量化之前，默认您已经知晓并同意以下免责条款，如果不同意请立即停止使用：https://www.shinnytech.com/blog/disclaimer/
+2026-12-02 12:42:53 -     INFO - 通知 : 与 wss://api.shinnytech.com/t/nfmd/front/mobile 的网络连接已建立
+
+===== CZCE.SO  现存合约 4 个
+   ['CZCE.SO705', 'CZCE.SO707', 'CZCE.SO709', 'CZCE.SO711']
+Traceback (most recent call last):
+  File "D:\ChanQuant-Dev\_tools\_probe_new_detail.py", line 52, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "D:\ChanQuant-Dev\_tools\_probe_new_detail.py", line 28, in main
+    row = info.loc[ins[0]]
+          ~~~~~~~~^^^^^^^^
+  File "C:\ProgramData\anaconda3\Lib\site-packages\pandas\core\indexing.py", line 1207, in __getitem__
+    return self._getitem_axis(maybe_callable, axis=axis)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\ProgramData\anaconda3\Lib\site-packages\pandas\core\indexing.py", line 1449, in _getitem_axis
+    return self._get_label(key, axis=axis)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "C:\ProgramData\anaconda3\Lib\site-packages\pandas\core\indexing.py", line 1399, in _get_label
+    return self.obj.xs(label, axis=axis)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "C:\ProgramData\anaconda3\Lib\site-packages\pandas\core\generic.py", line 4253, in xs
+    loc = index.get_loc(key)
+  File "C:\ProgramData\anaconda3\Lib\site-packages\pandas\core\indexes\range.py", line 525, in get_loc
+    raise KeyError(key)
+KeyError: 'CZCE.SO705'

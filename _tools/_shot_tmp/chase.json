@@ -1,0 +1,7 @@
+{
+ "enabled": true,
+ "wait_sec": 2,
+ "retries": 5,
+ "ticks": 2,
+ "use_market": true
+}

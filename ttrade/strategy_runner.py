@@ -4717,7 +4717,12 @@ class PortfolioRunner:
                 # （自检里的精简桩没有 `_diagw`，所以 getattr 兜一下）
                 diag = getattr(self, "_diagw", None)
                 if diag is not None:
-                    diag("LOTS", f"{st.title()}：开仓手数 {prev_lots} → {int(got)}"
+                    # 🔴 带品种键（2026-12-04）：多品种策略 35 行长得一样，用户报
+                    # 「重新加载后手数 6→7」时没法逐品种比「开仓根」是哪一根。
+                    # 手数公式只用开仓前数据（见自检 size 那三条），所以手数变
+                    # **只可能**是开仓根换了 —— 这行把那一根钉住。
+                    diag("LOTS", f"{st.title()}[{st.cfg.key()}]："
+                                 f"开仓手数 {prev_lots} → {int(got)}"
                                  f"（回测口径，开仓根 {df.index[j]:%m-%d %H:%M}）")
         elif prev_src != THEO_IB and sig:
             # 状态机说现在空仓：才退回「信号下一根」估一个（总比 0 手强）。

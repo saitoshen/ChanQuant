@@ -1701,6 +1701,8 @@ class MainWindow(QMainWindow):
 
         self.trade_page.connect_requested.connect(self._on_trade_connect)
         self.trade_page.disconnect_requested.connect(self._on_live_stop)
+        # 行情源切了：正在跑的 K 线会话要跟着换源（全系统只有一个源）
+        self.trade_page.source_changed.connect(self._on_feed_source_changed)
         # 账户表每行的「登出」：只断开这一个账户，别的会话照跑
         self.trade_page.disconnect_one.connect(self._on_live_stop_one)
         # 账户定时 → 整批启停策略（2026-11-24）。从交易页直接发信号给组合页，
@@ -7511,6 +7513,20 @@ class MainWindow(QMainWindow):
             specs, feed = payload
         else:                       # 兼容老调用（直接传 specs 列表）
             specs, feed = payload, ""
+        # 🔴 **行情源全系统只有一份**（2026-12-04 用户）：真源是「账户透视和交易」
+        # 页工具栏那个「行情源」（`MarketFeed`），策略引擎、K 线、组合页都跟它走。
+        # 这里**不再用页面传上来的键**：那个键来自「勾选账户所属柜台」的隐藏下拉框，
+        # 单柜台登录时退化成那家柜台（现场：组合页「行情源 融航」、交易页「天勤」），
+        # 于是图用融航、策略用天勤，理论仓与账户实际永远对不上账。
+        try:
+            from ttrade.market_feed import MarketFeed as _MF
+
+            feed = _MF.get().source or feed
+        except Exception:                        # noqa: BLE001 - 取不到就沿用传值
+            pass
+        # 记下这一批账户：切行情源时要按同一批重连（K 线跟着换源）
+        self._live_specs = list(specs)
+
         if self.market not in ("cn", "cn_stock"):
             self.trade_page.on_failed("交易只接了国内期货 / A 股")
             return
@@ -7536,6 +7552,25 @@ class MainWindow(QMainWindow):
         self.live.start(specs, pair[0], pair[1], period, need_history=False,
                         feed=feed or "")
         self.lbl_live_msg.setText("正在连接…")
+
+    def _on_feed_source_changed(self, key: str) -> None:
+        """行情源切了：K 线会话按新源重连（全系统只有一个行情源）。
+
+        账户那条线**不动** —— 登录状态、持仓、委托都在账户连接上，换源跟它们
+        无关。但订阅是按源建的，没有「就地换源」：整条会话重起一遍最省事，也
+        不会出现「一半 bar 来自 A、一半来自 B」。
+        """
+        specs = list(getattr(self, "_live_specs", []) or [])
+        if not specs:
+            return
+        try:
+            running = any(self.live.is_running(s.name) for s in specs)
+        except Exception:                        # noqa: BLE001
+            running = False
+        if not running:
+            return                  # 没在跑：下次「连接」自然就用新源
+        self.live.stop(wait=False)
+        self._on_trade_connect((specs, key))
 
     def _on_live_stop(self) -> None:
         self.live.stop(wait=False)

@@ -1,0 +1,13 @@
+在使用天勤量化之前，默认您已经知晓并同意以下免责条款，如果不同意请立即停止使用：https://www.shinnytech.com/blog/disclaimer/
+2026-12-02 12:45:45 -     INFO - 通知 : 与 wss://api.shinnytech.com/t/nfmd/front/mobile 的网络连接已建立
+
+===== CZCE.SO  现存合约 4 个
+   ['CZCE.SO705', 'CZCE.SO707', 'CZCE.SO709', 'CZCE.SO711']
+   instrument_id    CZCE.SO705
+   instrument_name  葵花籽油2705
+   price_tick       1.0
+   volume_multiple  20.0
+   exchange_id      CZCE
+   product_id       SO
+   delivery_year    2027.0
+   delivery_month   5.0

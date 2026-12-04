@@ -1,0 +1,30 @@
+[
+ {
+  "name": "快期模拟",
+  "kind": "kq",
+  "user": "demo",
+  "password": "",
+  "broker_id": "",
+  "account_id": "",
+  "account_password": "",
+  "ctp_preset": "simnow_7x24",
+  "md_front": "",
+  "td_front": "",
+  "app_id": "",
+  "auth_code": ""
+ },
+ {
+  "name": "SimNow",
+  "kind": "ctp",
+  "user": "",
+  "password": "",
+  "broker_id": "",
+  "account_id": "123456",
+  "account_password": "",
+  "ctp_preset": "simnow_7x24",
+  "md_front": "",
+  "td_front": "",
+  "app_id": "",
+  "auth_code": ""
+ }
+]

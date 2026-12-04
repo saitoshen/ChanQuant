@@ -17103,6 +17103,43 @@ def _run() -> tuple[bool, list[str]]:
     check("组合页工作区工具条：工作区一行、资金分配一行", _ws_bar_two_rows)
     check("组合页不重复摆登录/行情控件，账户名只显示纯账号", _portfolio_no_dup_login_feed)
 
+    def _one_feed_source():
+        """行情源全系统只有一份（用户 2026-12-04）。
+
+        现场：组合页角标「已连接：融航（1 户）；行情源 融航」，而「账户透视和
+        交易」页写「行情源 天勤（默认）」—— 图用一家、策略用另一家，理论仓和
+        账户实际永远对不上账。
+
+        真源只能是 `MarketFeed`（交易页工具栏那个下拉框）。这里钉三处：
+        ① 连接会话时**按 MarketFeed 的源**，不信页面传上来的键；
+        ② `HubSet` 缺省时也不许退回「第一个 hub」（那等于按登录顺序随机挑）；
+        ③ 切源后要通知正在跑的 K 线会话重连。
+        """
+        import inspect
+
+        from gui import app as GA
+        from gui import live as GL
+        from gui import trade_page as GT
+
+        src = inspect.getsource(GA.MainWindow._on_trade_connect)
+        if "MarketFeed" not in src:
+            raise RuntimeError("连接会话时没按 MarketFeed 的源 —— 图会按勾选账户的"
+                               "柜台自己挑，和策略引擎分叉")
+        hub_src = inspect.getsource(GL.HubSet.__init__)
+        if "MarketFeed" not in hub_src:
+            raise RuntimeError("`HubSet` 缺省时没跟 MarketFeed 走")
+        if "self.feed = feed if feed in self.hubs else (" in hub_src:
+            raise RuntimeError("`HubSet` 又退回「第一个 hub」了（按登录顺序挑源）")
+        if not hasattr(GT.TradePage, "source_changed") and \
+                "source_changed = Signal" not in inspect.getsource(GT):
+            raise RuntimeError("切行情源没有信号 ⇒ K 线会话不会跟着换源")
+        if "_on_feed_source_changed" not in inspect.getsource(GA.MainWindow):
+            raise RuntimeError("切源后没有重连 K 线会话的处理")
+        return ("连接会话按 MarketFeed 的源；HubSet 缺省不再退回第一个 hub；"
+                "切源会通知 K 线会话按新源重连")
+
+    check("行情源全系统只有一份（策略 / K 线 / 组合页同源）", _one_feed_source)
+
     def _strat_pnl_three_cols():
         """策略列表的「品种价格 / 当日盈亏 / 持仓盈亏」三列。
 

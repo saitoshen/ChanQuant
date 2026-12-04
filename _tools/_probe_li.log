@@ -1,0 +1,13 @@
+在使用天勤量化之前，默认您已经知晓并同意以下免责条款，如果不同意请立即停止使用：https://www.shinnytech.com/blog/disclaimer/
+2026-12-02 12:47:59 -     INFO - 通知 : 与 wss://api.shinnytech.com/t/nfmd/front/mobile 的网络连接已建立
+
+===== GFEX.li  现存合约 6 个
+   ['GFEX.li2706', 'GFEX.li2707', 'GFEX.li2708', 'GFEX.li2709', 'GFEX.li2710', 'GFEX.li2711']
+   instrument_id    GFEX.li2706
+   instrument_name  氢氧化锂2706
+   price_tick       20.0
+   volume_multiple  1.0
+   exchange_id      GFEX
+   product_id       li
+   delivery_year    2027.0
+   delivery_month   6.0
