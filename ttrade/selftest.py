@@ -17492,6 +17492,8 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("导航里没有「因子面板」按钮")
         return ("页面已注册；IC 表 / 单因子回测与研究页同口径；绩效页按「绩效对比」取")
 
+    check("因子面板：单品种逐因子看效用（与研究页同口径）", _factor_panel)
+
 
 
     def _cross_switch_no_stall():
