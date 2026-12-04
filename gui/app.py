@@ -7573,6 +7573,13 @@ class MainWindow(QMainWindow):
             ok = bool(self.live.set_feed(key))
         except Exception:                        # noqa: BLE001
             ok = False
+        if ok:
+            # 新源那条 hub 可能从没订过当前品种 —— 补一次订阅（不重连账户）。
+            # `HubSet.subscribe()` 是幂等的：参数没变就跳过，不会重置正在攒的 bar
+            try:
+                self.live.resubscribe()
+            except Exception:                    # noqa: BLE001
+                pass
         if not ok:
             self.lbl_live_msg.setText(
                 f"行情源已切到 {key}，但该源还没有已登录的账户："

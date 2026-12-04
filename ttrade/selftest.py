@@ -17260,6 +17260,52 @@ def _run() -> tuple[bool, list[str]]:
 
     check("行情连接与账户登录解耦（启动即连 / 登出不牵连）", _feed_decoupled)
 
+    def _feed_resub_idempotent():
+        """切源后「补订阅」必须幂等 —— 重复订会重置柜台构造器，丢正在攒的 bar。
+
+        用户 2026-12-04：切源后新源要能真的订上当前品种（图不能空），但**不许**
+        重连账户。`HubSet.subscribe()` 按 hub 记住上次的参数，没变就跳过；
+        `resubscribe()` 就是拿当前品种再走一遍这条幂等路径。
+        """
+        import inspect
+
+        from gui import app as GA
+        from gui import live as GL
+
+        class _Hub:
+            def __init__(self, name):
+                self.name = name
+                self.calls = []
+
+            def subscribe(self, sym, ex, per):
+                self.calls.append((sym, ex, per))
+
+        a, b = _Hub("tq"), _Hub("rohon")
+        hs = GL.HubSet({"tq": a, "rohon": b}, feed="tq")
+        hs.subscribe("RB", "SHFE", "1h")
+        if len(a.calls) != 1 or len(b.calls) != 1:
+            raise RuntimeError(f"首次订阅没覆盖两个柜台：{len(a.calls)}/{len(b.calls)}")
+        hs.subscribe("RB", "SHFE", "1h")          # 同一套参数再来一次
+        if len(a.calls) != 1 or len(b.calls) != 1:
+            raise RuntimeError("参数没变还重复调 `subscribe()` ⇒ 柜台构造器被重置、"
+                               "正在攒的 bar 会丢")
+        hs.resubscribe()
+        if len(a.calls) != 1:
+            raise RuntimeError("`resubscribe()` 没走幂等路径")
+        hs.subscribe("RB", "SHFE", "5m")          # 换周期：必须真的重订
+        if len(a.calls) != 2:
+            raise RuntimeError("换了周期却没重订")
+
+        # 切源成功后要顺手补订阅
+        src = inspect.getsource(GA.MainWindow._on_feed_source_changed)
+        body = src.split('"""')[-1] if '"""' in src else src
+        if "live.resubscribe()" not in body:
+            raise RuntimeError("切源没有补订阅 ⇒ 新源的图会是空的")
+        return ("订阅按 (品种, 交易所, 周期) 幂等，重复调用不重置构造器；"
+                "切源成功后自动补订阅")
+
+    check("切源后补订阅是幂等的（不重置柜台构造器）", _feed_resub_idempotent)
+
 
     def _cross_switch_no_stall():
         """截面里一条腿换月，**不许整篮停**（用户 2026-12-04）。

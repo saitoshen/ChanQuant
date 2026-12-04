@@ -150,11 +150,23 @@ class HubSet:
                         for n, h in self.hubs.items())
 
     def subscribe(self, symbol: str, exchange: str, period: str) -> list[str]:
-        """每个柜台各订一次。返回订阅失败的柜台名（界面拿去写日志）。"""
+        """每个柜台各订一次。返回订阅失败的柜台名（界面拿去写日志）。
+
+        🔴 **按 hub 记住订过什么**（2026-12-04）：柜台 hub 的 `subscribe()` 会
+        重置 `_builder`（见 `ctp_live.CtpHub.subscribe`），重复订同一个品种会把
+        正在攒的那根 bar 丢掉。所以「切源后补订阅」必须幂等 —— 参数没变就跳过。
+        """
+        self._cur = (symbol, exchange, period)
+        seen = getattr(self, "_subbed", None)
+        if seen is None:
+            seen = self._subbed = {}
         bad = []
         for name, hub in self.hubs.items():
+            if seen.get(name) == (symbol, exchange, period):
+                continue          # 已经按这套参数订过，别重置 builder
             try:
                 hub.subscribe(symbol, exchange, period)
+                seen[name] = (symbol, exchange, period)
             except Exception:  # noqa: BLE001 - 一个柜台订不到不该拖死整条会话
                 bad.append(name)
         feed = self.hubs.get(self.feed)
@@ -163,6 +175,18 @@ class HubSet:
             self.period = getattr(feed, "period", period)
             self.underlying = getattr(feed, "underlying", "")
         return bad
+
+    def resubscribe(self) -> list[str]:
+        """按**当前**品种 / 周期，给还没订过的 hub 补一次订阅（不重连账户）。
+
+        切源之后新源那条 hub 可能从没订过这个品种 —— 图会是空的。补订阅就够，
+        不需要重新登录（`CtpHub.subscribe` 只是加一条订阅 + 重置构造器）。
+        返回订阅失败的柜台名。
+        """
+        cur = getattr(self, "_cur", None)
+        if not cur:
+            return []
+        return self.subscribe(*cur)
 
     def set_feed(self, key: str) -> bool:
         """就地换「K 线读哪条 hub」，**不登录、不断开任何连接**。
@@ -912,6 +936,14 @@ class LiveController(QObject):
 
         sess.worker.submit(job)
         return True
+
+    def resubscribe(self) -> None:
+        """让每条会话给「还没订当前品种」的 hub 补一次订阅（不重连账户）。"""
+        for s in list(self._sessions.values()):
+            try:
+                s.submit(lambda hs: hs.resubscribe())
+            except Exception:                    # noqa: BLE001
+                pass
 
     def set_feed(self, key: str) -> bool:
         """把「K 线读哪条 hub」推给每个已连会话（后台线程执行）。
