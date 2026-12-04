@@ -2323,6 +2323,74 @@ def _run() -> tuple[bool, list[str]]:
 
     check("理论手数取开仓那一根（不按当前 K 线重算）", _theo_entry_lots)
 
+    def _ib_lots_tminus1():
+        """K 线内手数：止损距离取 **T−1**，成交价取**开仓那一刻**（用户 2026-12-04）。
+
+        用户三连问：手数是不是只用开仓前的数据？K 线内是不是该用 T−1（开仓那根
+        还没收盘）？price 用的哪一刻？
+
+        判据三条，都能逐位算：
+        ① `stop_dist[i] == stop_mult × ATR(bars ≤ i−1)` —— 等号成立就等于证明了
+           开仓那根的高/低/收不参与；
+        ② 成交价 == `max(开盘价, 触发价)`（多头）/ `min(...)`（空头）；
+        ③ 删掉开仓之后的所有行，手数不变。
+
+        ⚠ 别用「改开仓那根的 high/low 看手数变不变」当判据：改了会合法地影响
+        **它之后**的箱体与止损（对后面来说那根就是历史），末笔开仓换掉很正常。
+        """
+        from ttrade import strategies as S
+        from ttrade import strategy_runner as SR
+        from ttrade import tqdata
+        from ttrade.backtest import BacktestConfig
+
+        try:
+            d = tqdata.load_main("RB", "SHFE", "1h", adjust="qfq")
+        except Exception as exc:                     # noqa: BLE001
+            return f"跳过（取不到 1h：{type(exc).__name__}）"
+        if d is None or len(d) < 800:
+            return "跳过（本地 1h 太短）"
+
+        p = dict(S.STRATEGIES["sbbox_ib"].params)
+        atr_n, sm = int(p["atr_n"]), float(p["stop_mult"])
+        bt = BacktestConfig(initial_cash=40000.0, sizing="risk", risk_amount=1240.0,
+                            stop_mult=1.0, stop_atr_n=atr_n, multiplier=10.0,
+                            tick_size=1.0, fee_per_lot=0.0, slippage=0.0)
+
+        def lots_of(df):
+            rule = S.run_strategy(df, "sbbox_ib", {})
+            return SR.ib_open_trade(
+                df, bt, rule["entry_long"].to_numpy(float),
+                rule["entry_short"].to_numpy(float),
+                rule["exit_long"].to_numpy(float),
+                rule["exit_short"].to_numpy(float), rule["stop_dist"]), rule
+
+        got, rule = lots_of(d)
+        if got is None:
+            return "RB 当前空仓（跳过逐位对拍）"
+        i, px, lots = got
+        a_prev = float(S.atr(d.iloc[:i], atr_n).iloc[-1])
+        sd_i = float(rule["stop_dist"].iloc[i])
+        if abs(sd_i - sm * a_prev) > 1e-9:
+            raise RuntimeError(
+                f"stop_dist[{i}]={sd_i:.6f} ≠ {sm:g}×ATR[T−1]={sm * a_prev:.6f} "
+                "⇒ 用了开仓当根的数据")
+        o_i = float(d["open"].iloc[i])
+        want = (max(o_i, float(rule["entry_long"].iloc[i])) if lots > 0
+                else min(o_i, float(rule["entry_short"].iloc[i])))
+        if abs(px - want) > 1e-9:
+            raise RuntimeError(f"成交价 {px:.4f} 不是「开仓那一刻」的 "
+                               f"{'max' if lots > 0 else 'min'}(开盘, 触发) = {want:.4f}")
+        got2, _ = lots_of(d.iloc[: i + 1])
+        if got2 is None or int(got2[2]) != int(lots):
+            raise RuntimeError(
+                f"截到开仓那根后手数变成 {None if got2 is None else int(got2[2])}"
+                f"（原 {int(lots)}）⇒ 吃了开仓之后的数据")
+
+        return ("K 线内：止损距离 = stop_mult×ATR(≤T−1)（当根不参与）；"
+                "成交价 = max(开盘, 触发价)（开仓那一刻）；删掉后续行手数不变")
+
+    check("K 线内手数用 T−1 的止损距离（开仓那根还没收盘）", _ib_lots_tminus1)
+
     def _td_key():
         """交易日归日：sbbox 必须读 `trading_day` 列，不能自己写 `index + 6h`。
 
