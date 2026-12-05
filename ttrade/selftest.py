@@ -17606,6 +17606,49 @@ def _run() -> tuple[bool, list[str]]:
 
     check("行情源「配置」按钮（每源选一个账户）", _feed_accounts_dialog)
 
+    def _factor_panel_dblclick():
+        """双击因子表一行 ⇒ 切到那个因子（右上四格图 + 右下绩效一起换）。
+
+        用户 2026-12-05。要点是**精确定位**：表格里必须存因子键（`Qt.UserRole`），
+        靠显示文字反查会被「● 」前缀、重名标签、跨周期实例名坑到。
+        """
+        import inspect
+
+        import pandas as pd
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication, QTableWidgetItem
+
+        app = QApplication.instance() or QApplication([])  # noqa: F841
+        from gui import factor_panel as FP
+
+        if "UserRole" not in inspect.getsource(
+                __import__("gui.result_view", fromlist=["ResultView"]).ResultView):
+            raise RuntimeError("因子表没存因子键 ⇒ 双击只能靠文字猜")
+        dbl = inspect.getsource(FP.FactorPanel._on_factor_row)
+        if "UserRole" not in dbl:
+            raise RuntimeError("双击处理没读 `UserRole`")
+
+        p = FP.FactorPanel({})
+        p.cb_factor.clear()
+        for k in ("mom_20", "vol_20"):
+            p.cb_factor.addItem(k, k)
+        p.cb_factor.setCurrentIndex(0)
+        tbl = p.view.tbl_factor
+        tbl.setRowCount(0)
+        for i, k in enumerate(("vol_20",)):
+            tbl.insertRow(i)
+            it = QTableWidgetItem("vol_20")
+            it.setData(Qt.UserRole, k)
+            tbl.setItem(i, 0, it)
+        p._raw_all = pd.DataFrame()          # 只为让 `_run_cached` 有东西可判
+        p._run_cached = lambda: None         # 真回测在别的用例里，这里只验联动
+        p._on_factor_row(0, 0)
+        if p.cb_factor.currentData() != "vol_20":
+            raise RuntimeError(f"双击没切过去：现在是 {p.cb_factor.currentData()}")
+        return "双击因子表某行 → 单因子下拉跟着变（按 UserRole 精确定位）"
+
+    check("因子面板：双击因子切换分析", _factor_panel_dblclick)
+
 
 
     def _cross_switch_no_stall():

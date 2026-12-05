@@ -2928,6 +2928,9 @@ class ResultView(QObject):
             spec = factors.FACTORS.get(str(r.get("key") or ""))
             it_name.setToolTip(
                 f"{r['label']}" + (f"\n\n{spec.desc}" if spec is not None else ""))
+            # 存下因子键：双击那一行要能**精确定位**是哪个因子。
+            # 靠显示文字反查会被「● 」前缀、重名标签、跨周期实例名坑到。
+            it_name.setData(Qt.UserRole, str(r.get("key") or ""))
             self.tbl_factor.setItem(i, 0, it_name)
 
             ic = r.get("ic")

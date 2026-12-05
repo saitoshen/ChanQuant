@@ -31,7 +31,8 @@ import traceback
 import pandas as pd
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
-from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDoubleSpinBox,
+                               QFormLayout, QFrame,
                                QHBoxLayout, QLabel, QPushButton, QSpinBox,
                                QSplitter, QVBoxLayout, QWidget)
 
@@ -262,6 +263,15 @@ class FactorPanel(QWidget):
         split.addWidget(perf)
         split.setSizes([520, 420])
         root.addWidget(split, 1)
+        # 双击因子表某一行 ⇒ 切到那个因子（用户 2026-12-05）：右上四格图和右下
+        # 绩效换成它的，左边「单因子」下拉跟着变。
+        # 表格默认 `NoSelection`，这里放开成「整行单选」—— 双击要有落点，用户
+        # 也得看见自己点的是哪一行。
+        tbl = getattr(self.view, "tbl_factor", None)
+        if tbl is not None:
+            tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+            tbl.setSelectionMode(QAbstractItemView.SingleSelection)
+            tbl.cellDoubleClicked.connect(self._on_factor_row)
         # 构造完就把「市场 → 品种 → 因子」填上：不填的话下拉是空的，用户点
         # 「分析」只会得到一句「先选品种和因子」，看着像页面坏了
         self._fill_symbols()
@@ -486,6 +496,30 @@ class FactorPanel(QWidget):
             pass
         finally:
             self._restoring = False
+
+    def _on_factor_row(self, row: int, _col: int) -> None:
+        """双击因子表一行 → 把「单因子」下拉切过去（后续走同一套缓存重算）。"""
+        tbl = getattr(self.view, "tbl_factor", None)
+        if tbl is None:
+            return
+        it = tbl.item(int(row), 0)
+        key = str(it.data(Qt.UserRole) or "") if it is not None else ""
+        if not key:
+            return
+        idx = self.cb_factor.findData(key)
+        if idx < 0:
+            # 这一行是别的市场的因子（表里只列本市场的，理论上不会走到）；
+            # 真走到了就明说，别让用户以为双击没反应
+            self.lbl_state.setText(f"「{key}」不在当前品种的因子列表里")
+            return
+        tbl.selectRow(int(row))
+        if idx == self.cb_factor.currentIndex():
+            # 已经选中它了：`currentIndexChanged` 不会发，手动重画一次
+            self._save()
+            if getattr(self, "_raw_all", None) is not None:
+                self._run_cached()
+            return
+        self.cb_factor.setCurrentIndex(idx)      # 触发 `_on_factor` → 缓存重跑
 
     def _run_cached(self) -> None:
         """用首次「分析」缓存下来的行情，重跑当前因子（+ 当前区间）。"""

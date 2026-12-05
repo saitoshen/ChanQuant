@@ -12,6 +12,7 @@ from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 OUT = r"D:\ChanQuant-Dev\_tools\_shot_factor_panel.png"
+OUT_DBL = r"D:\ChanQuant-Dev\_tools\_shot_factor_panel_dbl.png"
 
 
 def main() -> int:
@@ -32,13 +33,25 @@ def main() -> int:
         p.view.pages()
         for _ in range(6):
             app.processEvents()
-        p.grab().save(OUT)
-        print("saved", OUT)
+        p.grab().save(OUT_DBL)
+        print("saved", OUT_DBL, "| 当前单因子:", p.cb_factor.currentData())
         app.quit()
 
-    # 点一次分析（后台线程），5 秒后抓图
+    # 点一次分析（后台线程）→ 双击表格里第 3 行 → 抓图（验证联动）
     p.analyze()
-    QTimer.singleShot(6000, _done)
+
+    def _dbl() -> None:
+        print("[shot] analyze done? rows =", p.view.tbl_factor.rowCount(), flush=True)
+        tbl = p.view.tbl_factor
+        if tbl.rowCount() > 2:
+            p._on_factor_row(2, 0)
+            for _ in range(8):
+                app.processEvents()
+        QTimer.singleShot(1200, _done)
+
+    QTimer.singleShot(20000, _dbl)
+    # 兜底：算不出来也别把脚本挂死（Bash 侧会 SIGTERM，看不出卡在哪）
+    QTimer.singleShot(90000, app.quit)
     app.exec()
     return 0
 
