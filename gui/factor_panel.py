@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import traceback
 
+import pandas as pd
+
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
                                QHBoxLayout, QLabel, QPushButton, QSpinBox,
@@ -36,6 +38,7 @@ from ttrade import factor_strategy as fstrat
 from ttrade import tqdata
 from ttrade.backtest import buy_and_hold, run_backtest
 
+from .range_picker import RangePicker
 from .result_view import ResultView, ViewCtx
 
 C_TEXT = "#0f172a"
@@ -50,6 +53,98 @@ PRINCIPAL = 1_000_000.0
 CAPITAL_PCT = 20.0
 
 
+def clip_range(df, rng, warm: int = 0):
+    """按 `RangePicker.value()` 裁一段，返回 `(这一段, 起点 Timestamp|None)`。
+
+    `warm` 是「起点前多留几根」：因子是滚动标准化的，直接从起点切会让前
+    `window` 根全是 NaN —— 图上白一大段、绩效也少一段。所以裁的时候往前多留
+    `warm` 根给因子预热，返回值里带着真正的起点，调用方据此把预热段从**净值/
+    交易**里去掉（预热只算因子，不进净值）。
+    """
+    if df is None or df.empty:
+        return df, None
+    years, start, end = rng or (0, "", "")
+    cut = None
+    if start:
+        try:
+            cut = pd.Timestamp(start)
+        except Exception:                    # noqa: BLE001
+            cut = None
+    elif years:
+        cut = df.index[-1] - pd.DateOffset(years=int(years))
+    if cut is not None:
+        pos = int(df.index.searchsorted(cut))
+        if pos >= len(df) - 2:
+            return df, None                   # 区间里没数据（起点比库尾还晚）
+        head = max(0, pos - max(0, int(warm)))
+        df = df.iloc[head:]
+    if end:
+        try:
+            df = df[df.index <= pd.Timestamp(end)]
+        except Exception:                    # noqa: BLE001
+            pass
+    return df, cut
+
+
+def bt_for(market: str, key: str):
+    """成本 / 乘数 / 保证金：按品种查，和回测页同一个入口。"""
+    sym, _, ex = key.rpartition("_")
+    # 🔴 **多空都做**（用户 2026-12-05）：这一页是「这个因子有没有效」的体检，
+    # 因子本来就按滚动 IC 定向（能翻空），只做多等于把一半信号砍掉，
+    # 出来的绩效既不是因子的真实贡献、也没法和做空侧对比。
+    bt = replay.make_bt(market, True)
+    bt.sizing = "capital"
+    bt.capital = PRINCIPAL * CAPITAL_PCT / 100.0
+    bt.initial_cash = PRINCIPAL
+    try:
+        bt.multiplier = specs.multiplier(sym)
+    except Exception:                            # noqa: BLE001
+        pass
+    try:
+        bt.margin_rate = specs.margin_rate(sym)
+    except Exception:                            # noqa: BLE001
+        pass
+    if market == "cn":
+        try:
+            from ttrade import costs
+
+            costs.apply(bt, sym, ex, None, market="cn")
+        except Exception:                        # noqa: BLE001
+            pass
+    return bt
+
+
+def run_single(raw_all, market: str, key: str, factor_key: str, window: int,
+               entry_z: float, exit_z: float, rng=(0, "", ""),
+               method: str = "z", orient: str = "auto") -> dict:
+    """跑一个因子：裁区间 → 算信号 → 回测 → 买入持有基准。
+
+    **后台「分析」和界面里换因子/换区间走的是同一个函数** —— 两处各写一遍，
+    换因子看到的曲线和首次分析出来的必然会有细微差别，而且没人会去比。
+    """
+    cfg = fstrat.FactorConfig(
+        window=int(window), method=str(method or "z"), entry_z=float(entry_z),
+        exit_z=float(exit_z), horizon=5, orient=str(orient or "auto"))
+    run_df, cut = clip_range(raw_all, rng, warm=int(window))
+    if run_df is None or len(run_df) < 60:
+        raise RuntimeError("回测区间里没有足够的数据（换一个区间或补一次行情）")
+    out = fstrat.run_factor_strategy(run_df, "single", [factor_key], cfg)
+    bt = bt_for(market, key)
+    # 🔴 预热段（区间起点之前那 `window` 根）**只用来算因子**，不许开仓：
+    # 不清零的话信号会从预热段就开始动，净值和交易笔数都比区间多一截，
+    # 用户按「近两年」看到的其实是「两年 + 一年预热」。
+    bt_df = out.df
+    if cut is not None and "signal" in getattr(bt_df, "columns", []):
+        bt_df = bt_df.copy()
+        bt_df.loc[bt_df.index < cut, "signal"] = 0
+    res = run_backtest(bt_df, bt, label=out.label or factor_key)
+    # 买入持有也是「区间起点买入」：拿预热段建仓会平白多出一段超额
+    hold_df = run_df.loc[run_df.index >= cut] if cut is not None else run_df
+    bh = buy_and_hold(hold_df if len(hold_df) > 2 else run_df, bt)
+    return {"df": out.df, "raw": run_df, "res": res, "bh": bh, "cfg": cfg,
+            "label": out.label, "cut": cut, "rng": rng}
+
+
 class _Worker(QObject):
     """后台算：全因子统计（第一次）+ 选中因子的单因子回测。"""
 
@@ -58,7 +153,8 @@ class _Worker(QObject):
 
     def __init__(self, store, key: str, period: str, market: str,
                  factor_key: str, window: int, entry_z: float,
-                 exit_z: float) -> None:
+                 exit_z: float, rng=(0, "", ""), method: str = "z",
+                 orient: str = "auto") -> None:
         super().__init__()
         self.store = store
         self.key = key
@@ -68,6 +164,10 @@ class _Worker(QObject):
         self.window = window
         self.entry_z = entry_z
         self.exit_z = exit_z
+        #: `RangePicker.value()` 的 `(years, start, end)`
+        self.rng = rng or (0, "", "")
+        self.method = method
+        self.orient = orient
 
     def run(self) -> None:
         try:
@@ -87,39 +187,18 @@ class _Worker(QObject):
             rep = factor_metrics.factor_report(
                 raw, keys, horizon=cfg.horizon, window=cfg.window,
                 method=cfg.method)
-            # ② 选中因子单独当策略跑一遍 → 绩效对比曲线
-            out = fstrat.run_factor_strategy(raw, "single", [self.factor_key], cfg)
-            bt = self._bt()
-            res = run_backtest(out.df, bt, label=out.label or self.factor_key)
-            bh = buy_and_hold(raw, bt)
-            self.done.emit({"df": out.df, "raw": raw, "res": res, "bh": bh,
-                            "cfg": cfg, "rep": rep, "label": out.label})
+            # ② 选中因子单独当策略跑一遍 → 绩效对比曲线（和界面里换因子同一段代码）
+            got = run_single(raw, self.market, self.key, self.factor_key,
+                             self.window, self.entry_z, self.exit_z, self.rng,
+                             method=self.method, orient=self.orient)
+            got["rep"] = rep
+            got["raw_all"] = raw
+            self.done.emit(got)
         except Exception:                        # noqa: BLE001
             self.failed.emit(traceback.format_exc(limit=3))
 
     def _bt(self):
-        """成本 / 乘数 / 保证金：按品种查，和回测页同一个入口。"""
-        sym, _, ex = self.key.rpartition("_")
-        bt = replay.make_bt(self.market, False)
-        bt.sizing = "capital"
-        bt.capital = PRINCIPAL * CAPITAL_PCT / 100.0
-        bt.initial_cash = PRINCIPAL
-        try:
-            bt.multiplier = specs.multiplier(sym)
-        except Exception:                        # noqa: BLE001
-            pass
-        try:
-            bt.margin_rate = specs.margin_rate(sym)
-        except Exception:                        # noqa: BLE001
-            pass
-        if self.market == "cn":
-            try:
-                from ttrade import costs
-
-                costs.apply(bt, sym, ex, None, market="cn")
-            except Exception:                    # noqa: BLE001
-                pass
-        return bt
+        return bt_for(self.market, self.key)
 
 
 class FactorPanel(QWidget):
@@ -217,6 +296,35 @@ class FactorPanel(QWidget):
         self.sp_exit.setValue(0.3)
         self.sp_exit.setToolTip("分数回落到它就平仓；负值表示「反向到足够强才平」")
         form.addRow("出场阈值", self.sp_exit)
+
+        # 因子参数：标准化口径 + 定向。和研究页那两组是同一批取值
+        # （`FactorConfig.method` / `FactorConfig.orient`）——
+        # 口径不同会让同一个因子「在这页有用、在策略里没用」，所以必须能显式选。
+        self.cb_method = QComboBox()
+        self.cb_method.addItem("z-score（±4 截断）", "z")
+        self.cb_method.addItem("分位（rank）", "rank")
+        self.cb_method.setToolTip(
+            "z-score：滚动标准化并截断到 ±4，保留幅度信息；\n"
+            "分位：滚动分位，阈值不敏感、对毛刺免疫，但丢幅度")
+        self.cb_method.currentIndexChanged.connect(self._on_param)
+        form.addRow("标准化", self.cb_method)
+
+        self.cb_orient = QComboBox()
+        self.cb_orient.addItem("自动（滚动 IC 定向）", "auto")
+        self.cb_orient.addItem("固定：因子高做多", "long_high")
+        self.cb_orient.addItem("固定：因子低做多", "long_low")
+        self.cb_orient.setToolTip(
+            "自动：按滚动 IC 的符号定多空方向（PIT，不看未来）；\n"
+            "固定：因子值高（或低）就做多，方向不随行情翻转")
+        self.cb_orient.currentIndexChanged.connect(self._on_param)
+        form.addRow("因子方向", self.cb_orient)
+
+        # 回测区间：和研究页同一个控件（`RangePicker`），默认「全部历史」。
+        # 🔴 它只影响**绩效对比那一段**和图上区间；IC/ICIR 那张表是全库全量算的，
+        # 换区间不会重算 —— 否则换一下就转几秒，用户只是想换段时间看曲线。
+        self.cb_range = RangePicker()
+        self.cb_range.changed.connect(self._on_range)
+        form.addRow("回测区间", self.cb_range)
         lay.addLayout(form)
 
         self.btn_analyze = QPushButton("分析")
@@ -244,11 +352,45 @@ class FactorPanel(QWidget):
         self._fill_symbols()
 
     def _on_factor(self) -> None:
-        """换单因子：只重跑这一个因子（不重算 IC 表），右边换成它的图。"""
+        """换单因子：**不重算**，直接拿缓存里的行情重跑这一个因子画图。
+
+        用户 2026-12-04：换单因子不该「重新算一遍」。IC/ICIR 那张表是全库一次算
+        好的，跟选中哪个因子无关；换因子只有「四格图 + 绩效曲线」要换，单因子
+        回测是几百毫秒的量级，同步跑完就行，不必再起线程转圈。
+        """
         if self._busy or not self.cb_factor.count():
             return
-        if getattr(self, "_rep_done", False):
-            self.analyze(report_reuse=True)
+        if getattr(self, "_raw_all", None) is not None:
+            self._run_cached()
+
+    def _on_param(self) -> None:
+        """换标准化口径 / 定向：同样只重跑当前因子。"""
+        if self._busy or getattr(self, "_raw_all", None) is None:
+            return
+        self._run_cached()
+
+    def _on_range(self) -> None:
+        """换回测区间：同样只重跑当前这一个因子。"""
+        if self._busy or getattr(self, "_raw_all", None) is None:
+            return
+        self._run_cached()
+
+    def _run_cached(self) -> None:
+        """用首次「分析」缓存下来的行情，重跑当前因子（+ 当前区间）。"""
+        fkey = self.cb_factor.currentData()
+        if not fkey:
+            return
+        try:
+            got = run_single(self._raw_all, self.market,
+                             self.cb_symbol.currentData() or "", fkey,
+                             self.sp_window.value(), self.sp_entry.value(),
+                             self.sp_exit.value(), self.cb_range.value(),
+                             method=self.cb_method.currentData(),
+                             orient=self.cb_orient.currentData())
+        except Exception as exc:                 # noqa: BLE001
+            self.lbl_state.setText(f"这个因子算不出来：{type(exc).__name__}: {exc}")
+            return
+        self._show(got)
 
     def _fill_symbols(self) -> None:
         self.market = self.cb_market.currentData() or "cn"
@@ -292,7 +434,10 @@ class FactorPanel(QWidget):
         self._thread = QThread(self)
         self._worker = _Worker(store, key, self.cb_period.currentData(),
                                self.market, fkey, self.sp_window.value(),
-                               self.sp_entry.value(), self.sp_exit.value())
+                               self.sp_entry.value(), self.sp_exit.value(),
+                               self.cb_range.value(),
+                               method=self.cb_method.currentData(),
+                               orient=self.cb_orient.currentData())
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.done.connect(self._on_done)
@@ -303,6 +448,12 @@ class FactorPanel(QWidget):
         self._thread.start()
 
     def _on_done(self, got: dict) -> None:
+        # 缓存下来给「换因子 / 换区间」复用：行情只读一次、IC 表只算一次
+        self._raw_all = got.pop("raw_all", None)
+        self._rep = got.get("rep")
+        self._show(got)
+
+    def _show(self, got: dict) -> None:
         cfg = got["cfg"]
         ctx = ViewCtx(
             symbol=self.cb_symbol.currentData() or "",
@@ -311,12 +462,15 @@ class FactorPanel(QWidget):
             period=self.cb_period.currentData(),
             market=self.market,
             label=got.get("label") or self.cb_factor.currentText(),
+            # 区间：`range_years` 决定标题写「近 N 年」，`bt_start` 决定图从哪天起
+            range_years=(got.get("rng") or (0, "", ""))[0] or None,
+            bt_start=str(got.get("cut").date()) if got.get("cut") is not None else "",
             factor_cfg=cfg,
             selected_keys=[self.cb_factor.currentData()],
         )
         self.view.show_result(got["df"], got["raw"], got["res"], got["bh"], ctx)
         self._rep_done = True
-        rep = got.get("rep")
+        rep = got.get("rep") if got.get("rep") is not None else getattr(self, "_rep", None)
         self.lbl_state.setText(self._summary(rep, self.cb_factor.currentData()))
 
     @staticmethod

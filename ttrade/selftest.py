@@ -12669,7 +12669,9 @@ def _run() -> tuple[bool, list[str]]:
                 self.cancelled.append(str(order_id))
 
         def _hist(code, ex, period):
-            end = pd.Timestamp.now().normalize() + pd.Timedelta(hours=9)
+            # 和下面的 tick 用**同一个固定交易日**：历史末日若取「今天」（周末=周六），
+            # 12-03 的 tick 比序列末根还早，`_append` 会判「不晚于末根」而不追加
+            end = pd.Timestamp("2026-12-03 09:00")
             idx = pd.DatetimeIndex([end - pd.Timedelta(minutes=5 * (300 - i))
                                     for i in range(300)])
             n = len(idx)
@@ -12692,7 +12694,10 @@ def _run() -> tuple[bool, list[str]]:
         q = api.get_quote("KQ.m@SHFE.rb")
         assert q.underlying_symbol == "SHFE.rb2701", q.underlying_symbol
 
-        base = pd.Timestamp.now().normalize() + pd.Timedelta(hours=9)
+        # 🔴 用**固定交易日**（2026-12-03 周四）而不是「今天」：`_BarBuilder.push`
+        # 有交易时段门禁，周末跑自检时 tick 全被丢掉，这条会红成「tick 没拼出新 bar」，
+        # 而代码其实好好的（2026-12-05 周六实测）。
+        base = pd.Timestamp("2026-12-03 09:00")
         for mins, px, vol in ((1, 3551.0, 110), (2, 3552.0, 120), (6, 3553.0, 140)):
             ts = base + pd.Timedelta(minutes=mins)
             hub.md.push("rb2701", f"{ts:%Y%m%d %H:%M:%S}", px, vol)
@@ -17474,9 +17479,11 @@ def _run() -> tuple[bool, list[str]]:
             if not hasattr(FP.FactorPanel, name):
                 raise RuntimeError(f"`FactorPanel` 缺 {name}()")
         wsrc = inspect.getsource(FP._Worker.run)
+        # 单因子回测挪进了 `run_single()`（换因子/换区间也用它），所以两处一起看
+        both = wsrc + inspect.getsource(FP.run_single)
         for token in ("factor_report", "run_factor_strategy", "buy_and_hold",
                       "run_backtest"):
-            if token not in wsrc:
+            if token not in both:
                 raise RuntimeError(f"后台分析没走 {token}（口径会和研究页分叉）")
         src = inspect.getsource(FP.FactorPanel.__init__)
         if "绩效对比" not in src:
@@ -17493,6 +17500,58 @@ def _run() -> tuple[bool, list[str]]:
         return ("页面已注册；IC 表 / 单因子回测与研究页同口径；绩效页按「绩效对比」取")
 
     check("因子面板：单品种逐因子看效用（与研究页同口径）", _factor_panel)
+
+    def _factor_panel_cached():
+        """换单因子 / 换回测区间：**不重算**全库 IC 表（用户 2026-12-04）。
+
+        首次「分析」把行情和 IC 表缓存下来；之后换因子、换区间只拿缓存重跑
+        **当前这一个因子**（实测 0.02~0.03 秒，同步即可，不用再起线程转圈）。
+
+        另外钉住区间口径：预热段（区间起点前的那 window 根）**只算因子、不开仓** ——
+        不清零的话「近两年」看到的是两年 + 一年预热，交易笔数和净值都多一截。
+        """
+        import inspect
+
+        import pandas as pd
+
+        from gui import factor_panel as FP
+
+        of = inspect.getsource(FP.FactorPanel._on_factor)
+        if "_run_cached" not in of or "analyze(" in of:
+            raise RuntimeError("换单因子还在走 analyze()（会重算全库）")
+        rf = inspect.getsource(FP.FactorPanel._on_range)
+        if "_run_cached" not in rf:
+            raise RuntimeError("换回测区间没走缓存")
+        side = inspect.getsource(FP.FactorPanel._build_sidebar)
+        if "RangePicker" not in side:
+            raise RuntimeError("左栏没有回测区间控件")
+        # 因子参数两组：标准化（z / 分位）与定向（自动 / 高做多 / 低做多）
+        for token in ("cb_method", "cb_orient", "long_high", "long_low"):
+            if token not in side:
+                raise RuntimeError(f"左栏没有因子参数控件：{token}")
+        if "orient=" not in inspect.getsource(FP.run_single):
+            raise RuntimeError("`run_single()` 没把定向传进 FactorConfig")
+        # 绩效对比要**多空都做**（因子按滚动 IC 定向，能翻空）
+        if "make_bt(market, True)" not in inspect.getsource(FP.bt_for):
+            raise RuntimeError("绩效对比还是只做多 ⇒ 一半信号被砍掉")
+        rs = inspect.getsource(FP.run_single)
+        if '"signal"] = 0' not in rs:
+            raise RuntimeError("预热段的 signal 没清零 ⇒ 区间之前就开仓了")
+
+        # 行为：裁区间返回「起点 + 预热」，cut 正确
+        idx = pd.date_range("2020-01-01", periods=1000, freq="B")
+        df = pd.DataFrame({"close": 1.0}, index=idx)
+        got, cut = FP.clip_range(df, (0, "", ""), warm=250)
+        if cut is not None or len(got) != len(df):
+            raise RuntimeError("「全部历史」不该裁")
+        got2, cut2 = FP.clip_range(df, (1, "", ""), warm=250)
+        if cut2 is None or cut2 <= df.index[0]:
+            raise RuntimeError("近 1 年的起点没算出来")
+        if not (len(got2) < len(df) and got2.index[0] < cut2):
+            raise RuntimeError("裁出来没留预热段（前 window 根会是 NaN）")
+        return ("换因子/换区间只重跑当前因子（0.02s 级）；区间预留预热且预热段不开仓")
+
+    check("因子面板：换单因子不重算 + 回测区间（预热不开仓）", _factor_panel_cached)
 
 
 
