@@ -666,11 +666,13 @@ class MarketFeed:
         with self._lock:
             self._accounts[source] = str(name or "")
             ch = self._chans.pop(source, None)
-            if ch is not None:
-                ch.close()
             cfg = load_settings()
             cfg["accounts"] = dict(self._accounts)
             save_settings(cfg)
+        # 🔴 `close()` 必须在锁外：柜台通道关闭要等 DLL 回调（几秒），攥着
+        # `self._lock` 会把策略线程的 `select()` / `stats()` 一起堵住。
+        if ch is not None:
+            ch.close()
         return self.select(source) if source == self.source else True
 
     def account_name(self, source: str = "") -> str:

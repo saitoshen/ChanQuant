@@ -70,6 +70,13 @@ class FeedBar(QWidget):
         self.btn.setCheckable(True)
         self.btn.clicked.connect(self._on_click)
         lay.addWidget(self.btn)
+        # 配置按钮：给三个源各选一个账户（用户 2026-12-05）。放在状态下标之前，
+        # 不抢「连接」按钮的位置 —— 那是常用操作，配置是偶尔改一次的
+        self.btn_cfg = QPushButton("配置")
+        self.btn_cfg.setToolTip("设置每个行情源用哪个账户（天勤 / CTP / 融航）\n"
+                                "只影响行情连接，不影响账户登录与下单")
+        self.btn_cfg.clicked.connect(self._on_config)
+        lay.addWidget(self.btn_cfg)
         self.dot = QLabel("●")
         self.dot.setStyleSheet(f"color: {C_IDLE}; font-size: 14px;")
         lay.addWidget(self.dot)
@@ -165,6 +172,51 @@ class FeedBar(QWidget):
             return
         self._connect(key)
 
+    def _on_config(self) -> None:
+        """弹框改「每个源用哪个账户」，改完在后台应用（重连可能要几秒）。"""
+        feed = MarketFeed.peek()
+        try:
+            rows = feed.sources() if feed is not None else self._rows_no_feed()
+        except Exception:                        # noqa: BLE001
+            rows = self._rows_no_feed()
+        from .feed_accounts_dialog import ask_feed_accounts
+
+        want = ask_feed_accounts(rows, self)
+        if want is None:
+            return                               # 取消
+        cur = {str(r.get("key") or ""): str(r.get("account") or "") for r in rows}
+        todo = {k: v for k, v in want.items() if (v or "") != (cur.get(k) or "")}
+        if not todo:
+            return
+        self._apply_accounts(todo)
+
+    def _apply_accounts(self, todo: dict) -> None:
+        """把「源 → 账户」写进去并重连**当前这一个源**。
+
+        🔴 必须后台：`MarketFeed.set_account()` 对当前源会 `select()` →
+        天勤登录 3~4 秒、CTP 要等两条通道（各 15/10 秒）。放界面线程就是整窗卡死。
+        """
+        if self._busy:
+            return
+        self._busy = True
+        self.btn.setEnabled(False)
+        self.btn_cfg.setEnabled(False)
+        self.lbl.setText("正在切换行情账户…")
+
+        def _work() -> None:
+            ok = True
+            try:
+                feed = MarketFeed.get()
+                for key, name in todo.items():
+                    feed.set_account(key, name)
+            except Exception as exc:             # noqa: BLE001
+                ok = False
+                self._err = f"{type(exc).__name__}: {exc}"
+            self._connected.emit(ok)
+
+        threading.Thread(target=_work, daemon=True,
+                         name="feed-accounts").start()
+
     def _connect(self, key: str) -> None:
         if self._busy:
             return                       # 已经在连了，别叠第二次登录
@@ -187,6 +239,9 @@ class FeedBar(QWidget):
     def _on_connected(self, ok: bool) -> None:
         self._busy = False
         self.btn.setEnabled(True)
+        if hasattr(self, "btn_cfg"):
+            self.btn_cfg.setEnabled(True)
+            self._reload()          # 账户名可能换了，下拉提示要跟着变
         self.refresh(force=True)
         if ok:
             self.changed.emit(self.cb.currentData() or "")

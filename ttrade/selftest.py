@@ -17567,6 +17567,45 @@ def _run() -> tuple[bool, list[str]]:
 
     check("因子面板：换单因子不重算 + 回测区间（预热不开仓）", _factor_panel_cached)
 
+    def _feed_accounts_dialog():
+        """行情源「配置」按钮：每个源各选一个账户（用户 2026-12-05）。
+
+        以前这个选择只躺在 `feed.json` 里，界面上看不到也改不了 —— 天勤有两个
+        `kq` 账户时，自动规则永远挑第一个，想换只能手改 JSON。
+        """
+        import inspect
+
+        from gui import feed_bar as FB
+        from gui import feed_accounts_dialog as FD
+        from ttrade import market_feed as MF
+
+        for name in ("_on_config", "_apply_accounts"):
+            if not hasattr(FB.FeedBar, name):
+                raise RuntimeError(f"`FeedBar` 缺 {name}()")
+        cfg_src = inspect.getsource(FB.FeedBar._on_config)
+        if "ask_feed_accounts" not in cfg_src:
+            raise RuntimeError("「配置」按钮没弹账户框")
+        app_src = inspect.getsource(FB.FeedBar._apply_accounts)
+        if "threading.Thread" not in app_src:
+            raise RuntimeError("改账户没放后台 ⇒ 天勤重登 3~4 秒会卡住整个窗口")
+        if "set_account" not in app_src:
+            raise RuntimeError("改账户没走 `MarketFeed.set_account()`（不会落盘）")
+
+        if not hasattr(FD.FeedAccountsDialog, "values"):
+            raise RuntimeError("账户弹框没有 `values()`")
+
+        # `set_account()` 的 `close()` 必须在锁外（柜台关连接要等 DLL 回调）
+        sa = inspect.getsource(MF.MarketFeed.set_account)
+        i_close = sa.find("ch.close()")
+        i_save = sa.find("save_settings(cfg)")
+        if i_close < 0:
+            raise RuntimeError("`set_account()` 不关旧通道 ⇒ 换了账户还在用老连接")
+        if i_save < 0 or i_close < i_save:
+            raise RuntimeError("`set_account()` 攥着锁关连接 ⇒ 会把策略线程一起堵住")
+        return ("行情源旁有「配置」按钮，弹框改三个源的账户；改完后台重连并落盘")
+
+    check("行情源「配置」按钮（每源选一个账户）", _feed_accounts_dialog)
+
 
 
     def _cross_switch_no_stall():
