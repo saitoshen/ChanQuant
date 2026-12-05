@@ -17534,6 +17534,20 @@ def _run() -> tuple[bool, list[str]]:
         # 绩效对比要**多空都做**（因子按滚动 IC 定向，能翻空）
         if "make_bt(market, True)" not in inspect.getsource(FP.bt_for):
             raise RuntimeError("绩效对比还是只做多 ⇒ 一半信号被砍掉")
+
+        # 参数要跨页 / 跨重启保留（2026-12-05 用户）
+        for name in ("_save", "_restore", "_snapshot"):
+            if not hasattr(FP.FactorPanel, name):
+                raise RuntimeError(f"`FactorPanel` 缺 {name}()：参数不会保留")
+        sm = inspect.getsource(FP.FactorPanel.set_market)
+        # 只看代码体：文档字符串里会写「以前这里 `self._fill_symbols()`」这种解释
+        sm = sm.split('"""')[-1] if '"""' in sm else sm
+        if "_fill_symbols" in sm:
+            raise RuntimeError("`set_market()` 还在重建下拉 ⇒ 切页回来参数被重置")
+        if "findData(keep)" not in inspect.getsource(FP.FactorPanel._fill_symbols):
+            raise RuntimeError("`_fill_symbols()` 没保留当前选择")
+        if "factor_panel.json" not in inspect.getsource(FP._settings_path):
+            raise RuntimeError("存档文件名变了（老参数会丢）")
         rs = inspect.getsource(FP.run_single)
         if '"signal"] = 0' not in rs:
             raise RuntimeError("预热段的 signal 没清零 ⇒ 区间之前就开仓了")

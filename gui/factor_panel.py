@@ -24,6 +24,8 @@ t 值算一遍排进左边的表；再在「单因子」下拉里换，右边就
 
 from __future__ import annotations
 
+import json
+import os
 import traceback
 
 import pandas as pd
@@ -35,7 +37,7 @@ from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
 
 from ttrade import factor_metrics, factors as F, replay, specs
 from ttrade import factor_strategy as fstrat
-from ttrade import tqdata
+from ttrade import paths, tqdata
 from ttrade.backtest import buy_and_hold, run_backtest
 
 from .range_picker import RangePicker
@@ -51,6 +53,36 @@ PERIOD_CHOICES = ("1d_tq", "1h", "30m", "15m", "5m")
 #: 本金 / 资金比例：和「策略研究」页的默认值一致，只为了让绩效对比有同一把尺子
 PRINCIPAL = 1_000_000.0
 CAPITAL_PCT = 20.0
+
+
+def _settings_path() -> str:
+    return os.path.join(paths.user_dir(), "factor_panel.json")
+
+
+def load_settings() -> dict:
+    """读参数存档。文件不存在 / 坏了都返回空 dict，不抛。
+
+    用户 2026-12-05：面板上调好的参数不能「切走再回来又变回默认」。
+    """
+    try:
+        with open(_settings_path(), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_settings(data: dict) -> None:
+    """原子替换写盘（写到一半断电不会留下半个 JSON）。"""
+    path = _settings_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def clip_range(df, rng, warm: int = 0):
@@ -233,6 +265,7 @@ class FactorPanel(QWidget):
         # 构造完就把「市场 → 品种 → 因子」填上：不填的话下拉是空的，用户点
         # 「分析」只会得到一句「先选品种和因子」，看着像页面坏了
         self._fill_symbols()
+        self._restore()          # 再把上次调好的参数盖回来（重启也保留）
 
     # ---- 左栏 ----
 
@@ -265,11 +298,13 @@ class FactorPanel(QWidget):
 
         self.cb_symbol = QComboBox()
         self.cb_symbol.setMinimumWidth(160)
+        self.cb_symbol.currentIndexChanged.connect(self._on_ui)
         form.addRow("品种", self.cb_symbol)
 
         self.cb_period = QComboBox()
         for p in PERIOD_CHOICES:
             self.cb_period.addItem(tqdata.PERIOD_LABEL.get(p, p), p)
+        self.cb_period.currentIndexChanged.connect(self._on_ui)
         form.addRow("周期", self.cb_period)
 
         self.cb_factor = QComboBox()
@@ -281,6 +316,7 @@ class FactorPanel(QWidget):
         self.sp_window.setRange(20, 1000)
         self.sp_window.setValue(252)
         self.sp_window.setToolTip("因子标准化窗口，也是 IC 的统计窗口（交易日）")
+        self.sp_window.valueChanged.connect(self._on_ui)
         form.addRow("因子窗口", self.sp_window)
 
         self.sp_entry = QDoubleSpinBox()
@@ -288,6 +324,7 @@ class FactorPanel(QWidget):
         self.sp_entry.setSingleStep(0.1)
         self.sp_entry.setValue(1.0)
         self.sp_entry.setToolTip("分数超过它就开仓（单因子模式下就是因子 z 值）")
+        self.sp_entry.valueChanged.connect(self._on_ui)
         form.addRow("进场阈值", self.sp_entry)
 
         self.sp_exit = QDoubleSpinBox()
@@ -295,6 +332,7 @@ class FactorPanel(QWidget):
         self.sp_exit.setSingleStep(0.1)
         self.sp_exit.setValue(0.3)
         self.sp_exit.setToolTip("分数回落到它就平仓；负值表示「反向到足够强才平」")
+        self.sp_exit.valueChanged.connect(self._on_ui)
         form.addRow("出场阈值", self.sp_exit)
 
         # 因子参数：标准化口径 + 定向。和研究页那两组是同一批取值
@@ -341,15 +379,19 @@ class FactorPanel(QWidget):
     # ---- 联动 ----
 
     def set_market(self, market: str) -> None:
-        """外部（主窗口切市场）同步过来。"""
+        """外部（主窗口切市场）同步过来。
+
+        🔴 **同一个市场就什么都不做**（2026-12-05 用户：切走再回来参数被重置了）。
+        以前这里 `else: self._fill_symbols()` —— 每次切回本页都把下拉重建一遍，
+        用户挑好的品种/因子就回到第一项。
+        """
         idx = self.cb_market.findData(market)
         if idx >= 0 and idx != self.cb_market.currentIndex():
             self.cb_market.setCurrentIndex(idx)
-        else:
-            self._fill_symbols()
 
     def _on_market(self) -> None:
         self._fill_symbols()
+        self._save()
 
     def _on_factor(self) -> None:
         """换单因子：**不重算**，直接拿缓存里的行情重跑这一个因子画图。
@@ -358,6 +400,7 @@ class FactorPanel(QWidget):
         好的，跟选中哪个因子无关；换因子只有「四格图 + 绩效曲线」要换，单因子
         回测是几百毫秒的量级，同步跑完就行，不必再起线程转圈。
         """
+        self._save()
         if self._busy or not self.cb_factor.count():
             return
         if getattr(self, "_raw_all", None) is not None:
@@ -365,15 +408,84 @@ class FactorPanel(QWidget):
 
     def _on_param(self) -> None:
         """换标准化口径 / 定向：同样只重跑当前因子。"""
+        self._save()
         if self._busy or getattr(self, "_raw_all", None) is None:
             return
         self._run_cached()
 
     def _on_range(self) -> None:
         """换回测区间：同样只重跑当前这一个因子。"""
+        self._save()
         if self._busy or getattr(self, "_raw_all", None) is None:
             return
         self._run_cached()
+
+    def _snapshot(self) -> dict:
+        """当前左栏的全部参数（存档用）。"""
+        rng = self.cb_range.value()
+        return {
+            "market": self.cb_market.currentData() or "cn",
+            "symbol": self.cb_symbol.currentData() or "",
+            "period": self.cb_period.currentData() or "1d_tq",
+            "factor": self.cb_factor.currentData() or "",
+            "window": int(self.sp_window.value()),
+            "entry": float(self.sp_entry.value()),
+            "exit": float(self.sp_exit.value()),
+            "method": self.cb_method.currentData() or "z",
+            "orient": self.cb_orient.currentData() or "auto",
+            "range_years": int(rng[0] or 0),
+            "bt_start": str(rng[1] or ""),
+            "bt_end": str(rng[2] or ""),
+        }
+
+    def _save(self) -> None:
+        if getattr(self, "_restoring", False):
+            return
+        save_settings(self._snapshot())
+
+    def _on_ui(self) -> None:
+        """纯粹因为「用户动了控件」—— 存盘即可，不自动重算。
+
+        自动重算看着贴心，实际很烦：改一个数字就转圈，而且他可能还想接着改
+        第二个。真要算的时候点「分析」（或者换因子/区间那两个会顺带重跑）。
+        """
+        self._save()
+
+    def _restore(self) -> None:
+        """把上次的参数盖回来。找不到的键就当默认值，不报错。"""
+        cfg = load_settings()
+        if not cfg:
+            return
+        self._restoring = True
+        try:
+            mk = str(cfg.get("market") or "cn")
+            i = self.cb_market.findData(mk)
+            if i >= 0:
+                self.cb_market.setCurrentIndex(i)
+            self._fill_symbols()
+            for cb, key in ((self.cb_symbol, "symbol"), (self.cb_period, "period"),
+                            (self.cb_factor, "factor"), (self.cb_method, "method"),
+                            (self.cb_orient, "orient")):
+                v = cfg.get(key)
+                if not v:
+                    continue
+                j = cb.findData(str(v))
+                if j >= 0:
+                    cb.setCurrentIndex(j)
+            for sp, key in ((self.sp_window, "window"), (self.sp_entry, "entry"),
+                            (self.sp_exit, "exit")):
+                v = cfg.get(key)
+                if isinstance(v, (int, float)):
+                    sp.setValue(type(sp.value())(v))
+            years = int(cfg.get("range_years") or 0)
+            start = str(cfg.get("bt_start") or "")
+            end = str(cfg.get("bt_end") or "")
+            if years or start or end:
+                self.cb_range.set_value(years, start, end)
+        except Exception:                        # noqa: BLE001 - 坏存档按默认跑
+            pass
+        finally:
+            self._restoring = False
 
     def _run_cached(self) -> None:
         """用首次「分析」缓存下来的行情，重跑当前因子（+ 当前区间）。"""
@@ -393,6 +505,8 @@ class FactorPanel(QWidget):
         self._show(got)
 
     def _fill_symbols(self) -> None:
+        """重建品种下拉。**保留当前选择**（按 key 找回），切市场/切页不会重置。"""
+        keep = self.cb_symbol.currentData()
         self.market = self.cb_market.currentData() or "cn"
         store = self.stores.get(self.market)
         keys = list(getattr(store, "symbols", []) or []) if store else []
@@ -400,16 +514,23 @@ class FactorPanel(QWidget):
         self.cb_symbol.clear()
         for k in keys:
             self.cb_symbol.addItem(k, k)
+        idx = self.cb_symbol.findData(keep) if keep else -1
+        if idx > 0:
+            self.cb_symbol.setCurrentIndex(idx)
         self.cb_symbol.blockSignals(False)
         self._fill_factors()
 
     def _fill_factors(self) -> None:
+        keep = self.cb_factor.currentData()
         keys = F.filter_by_market(self.market)
         self.cb_factor.blockSignals(True)
         self.cb_factor.clear()
         for k in keys:
             spec = F.FACTORS.get(k)
             self.cb_factor.addItem(getattr(spec, "label", k) or k, k)
+        idx = self.cb_factor.findData(keep) if keep else -1
+        if idx > 0:
+            self.cb_factor.setCurrentIndex(idx)
         self.cb_factor.blockSignals(False)
 
     # ---- 分析 ----
