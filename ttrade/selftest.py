@@ -16985,8 +16985,14 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("TL0 / TL 被当成了具体合约")
         if not looks_contract("TL2612"):
             raise RuntimeError("TL2612 没被当成具体合约")
-        if main_contract("TL", "CFFEX") != "TL2612":
-            raise RuntimeError("TL 的主力合约查不到")
+        # 🔴 别写死具体月份（2026-12-07）：原来断言 `main_contract("TL") == "TL2612"`，
+        # 12-07 数据一更新，主力从 2612 滚到 2703，用例就红了 —— 它测的是「品种键
+        # 归一 / 交易所解析」，不是「这个月主力是哪个月份」。改成正则校验格式。
+        import re as _re
+        got_main = main_contract("TL", "CFFEX")
+        if not _re.fullmatch(r"TL\d{4}", got_main or ""):
+            raise RuntimeError(
+                f"TL 的主力合约查不到（得到 {got_main!r}，应形如 TL2703）")
 
         # 数据文件要真的是正名后的（库里/配置里的迁移由 _tools/rename_tl0.py 做）
         d = data_dir("cn")
