@@ -69,6 +69,7 @@ from PySide6.QtWidgets import (
 
 from ttrade import cross as cross_engine
 from ttrade import factor_metrics, factors, factors_macro, mlmodels, tqdata
+from ttrade import factor_strategy as fstrat
 from ttrade.backtest import drawdown_series, month_matrix, stage_table
 from ttrade.replay import hold_text
 
@@ -92,6 +93,12 @@ C_FACTOR = "#0891b2"
 C_FACTOR_FILL = "#22d3ee"
 C_IC = "#2563eb"
 C_IC_NEG = "#dc2626"
+
+#: 因子表第 0 行「◆ 总体组合」的伪键。
+#: 它不是真因子 —— 没有 `factors.FACTORS` 条目、`factors.raw()` 也算不出来，
+#: 双击它要画的是 `pack.score`（综合分数）。用一个不可能和真因子重名的串，
+#: 免得哪天有因子正好叫 `__combo__`。
+COMBO_KEY = "__combo__"
 
 # K 线可视窗口（根）
 K_WIN_DEFAULT = 180
@@ -455,6 +462,24 @@ def _csv_cell(text):
     except ValueError:
         pass
     return s
+
+
+def _ic_decay_series(series, df, cfg,
+                     horizons=(1, 2, 3, 5, 10, 20, 60)) -> pd.Series:
+    """给定**现成的序列**（综合分数 / `pack.fmat` 的某列）算 IC 衰减。
+
+    `factor_metrics.ic_decay()` 只收因子**键**、自己拿 `factors.raw()` 重算，
+    对「◆ 总体组合」（综合分数，根本没有对应因子）和实例列（`mom_60@1w`）
+    都用不了。这里按**同一口径**实现：单点 spearman（全样本，非滚动）。
+    """
+    vals = {}
+    for h in horizons:
+        try:
+            vals[h] = factor_metrics.spearman(
+                series, factor_metrics.forward_return(df, h))
+        except Exception:                        # noqa: BLE001
+            vals[h] = float("nan")
+    return pd.Series(vals, name="ic").rename_axis("horizon")
 
 
 class ResultView(QObject):
@@ -839,6 +864,35 @@ class ResultView(QObject):
             self.df = df
             self._safe_draw("K线绘制", self._draw_kline, keep_window=True)
 
+    def update_leg_trades(self, fresh: dict) -> None:
+        """多品种 / 截面补到最新之后，把**逐腿的交易记录**换掉再重画。
+
+        `update_leg_kline` 只换 K 线 —— 补了历史、重算了信号，交易记录表却还是
+        打开那一刻那份，两边对不上（用户 2026-12-07：「交易记录和 K 线没有补
+        历史数据到最新」）。这里按品种把新交易并进去：给了新数据的那几条腿用
+        新的，没给的保持原样，组合那块「全部」也跟着重建。
+
+        绩效页不在这里动：组合净值是 N 条腿加权的结果，逐腿换掉之后要重跑
+        `combine` 才算得准，那是主线程几百毫秒的事，不在 5 秒一轮里做。
+        """
+        if not fresh or self.kind == "single":
+            return
+        keep, keys = [], set(fresh)
+        for name, tr in (self.trades or []):
+            # 腿名：多品种 / 截面是品种键。逐笔自己的 `Trade.symbol` 由回测端
+            # 盖上（和键同源），键对不上就说明这一腿要给新数据顶掉
+            sym = str(getattr(tr, "symbol", "") or "")
+            if str(name) in keys or (sym and sym in keys):
+                continue
+            keep.append((name, tr))
+        for key, rp in fresh.items():
+            res = getattr(rp, "res", None)
+            if res is None:
+                continue
+            keep.extend((str(t.symbol or key), t) for t in res.trades)
+        self.trades = keep
+        self._safe_draw("交易记录", self._refresh_trades)
+
     def _leg_key(self) -> str:
         """三页共用的「选中的那条腿」。空字符串 = 全部合计。"""
         cb = getattr(self, "cb_leg", None)
@@ -978,6 +1032,11 @@ class ResultView(QObject):
         # 留给名字不到 40px —— 一眼全是「时段 · 非活…」。面板本身加宽到 620
         # （见下面 `setSizes`），名字列才能完整露出来；真遇到更长的，悬停看全名
         ll.addWidget(self.tbl_factor, 1)
+        # 双击某一行 ⇒ 右边四格图换成**那个因子**的（滚动 IC / IC 衰减 / 分位收益
+        # + 它自己的分数序列）。「◆ 总体组合」那行画综合分数。
+        # 这一页没有历史净值 / 交易记录可看 —— 那是「绩效对比」「交易记录」两页的事，
+        # 这里只回答「这个（组）因子本身怎么样」。
+        self.tbl_factor.cellDoubleClicked.connect(self._on_factor_dbl)
         splitter.addWidget(left)
 
         self.canvas_f = MplCanvas(figsize=(8, 7), dpi=100)
@@ -1037,6 +1096,8 @@ class ResultView(QObject):
         self.tbl_cfactor.setSelectionMode(QAbstractItemView.NoSelection)
         self.tbl_cfactor.setShowGrid(False)
         self.tbl_cfactor.setSortingEnabled(False)
+        # 双击某行 ⇒ 第 1 格 IC 曲线换成那个因子的（★ 合成分数 = 默认）
+        self.tbl_cfactor.cellDoubleClicked.connect(self._on_cfactor_dbl)
         hh = self.tbl_cfactor.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Stretch)
         for i in range(1, 7):
@@ -1291,8 +1352,16 @@ class ResultView(QObject):
         self.trades = list(trades) if trades is not None else [
             (ctx.label, t) for t in (res.trades if res is not None else [])
         ]
-        self._report, self._report_key = None, ""
+        # 🔴 因子评估表**不能无条件清空**：它只跟「品种 + 市场 + 窗口 + 口径」有关，
+        # 跟选中哪个因子无关。原来每次 `show_result` 都把它扔掉，于是因子面板
+        # 换一次因子就要给 223 个因子重算一遍 IC（1 小时线上 13~17 秒），
+        # 而单因子回测本身只要 0.13 秒 —— 用户等的 99% 是重复劳动。
+        self._keep_report_for(ctx.market, ctx.symbol, ctx.factor_cfg)
+        # 换了结果（新品种 / 新参数）就把「双击聚焦的因子」清掉：
+        # 留着的话四格图还在画上一个结果的因子，和下面那张表对不上
+        self._focus_key = ""
         self._cf_rep, self._cf_key = None, ""
+        self._cfocus_key = ""
 
         self.pages()          # 确保控件都建好
         self._sync_leg_combo(res, getattr(ctx, "leg_noun", "") or "品种")
@@ -1418,7 +1487,11 @@ class ResultView(QObject):
         self.outcome = None
         self.trades = []
         self._report, self._report_key = None, ""
+        self._report_win, self._report_method = None, ""
+        # 这张表是不是「全市场每个因子」（因子面板给的）。见 `adopt_report`
+        self._report_all_market = False
         self._cf_rep, self._cf_key = None, ""
+        self._cfocus_key = ""
 
         self.pages()
         if self.kind == "single":
@@ -2856,32 +2929,241 @@ class ResultView(QObject):
     # ---------------------------------------------------------- 因子分析页
 
     def _ensure_report(self) -> pd.DataFrame:
-        """当前标的的因子评估表（**只含当前市场能用的因子**）。
+        """当前标的的因子评估表 —— **只算这条策略用到的因子**。
 
-        按「市场+标的」缓存，切参数不用重算 —— 一百多个因子各算一遍 IC，每次
-        拖滑杆都重来会明显拖慢交互。
+        按「市场+标的+因子集合+窗口+口径」缓存，切参数不用重算。
 
         为什么按市场过滤：这张表原来列的是**全库**因子，期货标的上会跟着列出
         「盈利收益率 E/P」「所属概念数」这些 A 股专属因子，整列「无数据」。
         它们在这条标的上永远算不出来，列着只是噪音，还容易被当成 bug 反复查。
+
+        🔴 为什么还要按「策略用了哪几个」过滤（用户 2026-12-07）：原来无条件把
+        本市场**全部** 223 个因子各算一遍 IC / ICIR / 分位收益，进这一页要等
+        十几秒；而多因子组合通常只用 3~20 个，剩下的两百个纯属白算。实测
+        1 小时线 223 个因子 14.4 秒，只算策略用到的 3 个 0.2 秒。
         """
         key = f"{self.market}:{self.ctx.symbol}"
-        if self._report is not None and self._report_key == key:
+        _w = getattr(self.factor_cfg, "window", None)
+        _m = str(getattr(self.factor_cfg, "method", "") or "")
+        # 🔴 因子面板那一页是「看全市场所有因子」，不是「看某条策略用了哪几个」。
+        # 它交来的表已经带了全市场，直接用它；再按策略因子重算会把 223 行砍成 1 行
+        # （2026-12-07 用户报「只列出一个因子」就是这么来的）。
+        if (getattr(self, "_report_all_market", False)
+                and self._report is not None
+                and self._report_key == key
+                and getattr(self, "_report_win", _w) == _w
+                and getattr(self, "_report_method", _m) == _m):
+            return self._report
+        keys = self._report_keys()
+        _k = ",".join(keys)
+        same = (self._report is not None and self._report_key == key
+                # 窗口 / 口径变了，宿主管过来的那张表就不是这套参数的结论
+                and getattr(self, "_report_win", _w) == _w
+                and getattr(self, "_report_method", _m) == _m
+                # 换了因子集合（多因子组合改了勾选）也要重算
+                and getattr(self, "_report_keyset", "") == _k)
+        if same:
             return self._report
         df = self.raw
         if df is None or df.empty or self.factor_cfg is None:
             return pd.DataFrame()
         cfg = self.factor_cfg
+        out = self.outcome
+        rep = pd.DataFrame()
+        # ① 有 `outcome` 就走 `outcome_report`：它直接拿 `pack.fmat` 里**已经算好
+        #    的那几列**算 IC，连因子都不用重算 —— 这是最省的一条路，也正是
+        #    「只算策略用到的因子」最彻底的实现。
         try:
-            rep = factor_metrics.factor_report(
-                df, factors.filter_by_market(self.market), horizon=cfg.horizon,
-                window=cfg.window, method=cfg.method,
-            )
-        except Exception:  # noqa: BLE001
+            if out is not None and getattr(out, "pack", None) is not None:
+                rep = fstrat.outcome_report(df, out.pack, cfg)
+        except Exception:                        # noqa: BLE001
             rep = pd.DataFrame()
+        # ② 没有 outcome（老结果 / 刚点开）就按因子键只算那几个
+        if rep is None or rep.empty:
+            try:
+                # 窗口口径和 ① 一致：`factor_report` 收的是**根数**，
+                # 配置里存的是「交易日 / 根」，先折一次再喂进去
+                _cfg = fstrat.bind_window(cfg, df.index)
+                rep = factor_metrics.factor_report(
+                    df, keys, horizon=_cfg.horizon,
+                    window=int(_cfg.window), method=_cfg.method,
+                )
+            except Exception:  # noqa: BLE001
+                rep = pd.DataFrame()
         self._report = rep
         self._report_key = key
+        self._report_win, self._report_method = _w, _m
+        self._report_keyset = _k
+        # 这一份是**按策略因子**现算的，不再是「全市场」那一份
+        self._report_all_market = False
         return rep
+
+    def _report_keys(self) -> list:
+        """这条策略**实际用到**的因子键（顺序按选中的先后，去重）。
+
+        三档来源，越靠前越准：
+          ① `outcome.pack.fmat.columns` —— 真正进了打分的因子（`filter_available`
+             剔掉没数据的之后剩下的），这才是策略在用的那一份；
+          ② `self.selected_keys` —— 宿主（因子面板 / 研究页）显式告诉我们的勾选；
+          ③ 兜底：本市场全部（老结果没有 outcome 时的行为，保持原样）。
+        """
+        out = self.outcome
+        got = []
+        try:
+            if out is not None and getattr(out, "pack", None) is not None:
+                got = [str(c) for c in (out.pack.fmat.columns or [])]
+        except Exception:                        # noqa: BLE001
+            got = []
+        if not got:
+            got = [str(k) for k in (self.selected_keys or [])]
+        # 只留本市场认得、且因子库里真有的：别让一个拼错的键把整表搞空
+        pool = [k for k in (got or []) if k in factors.FACTORS]
+        if not pool:
+            return list(factors.filter_by_market(self.market))
+        seen, out_keys = set(), []
+        for k in pool:
+            if k not in seen:
+                seen.add(k)
+                out_keys.append(k)
+        return out_keys
+
+    def _keep_report_for(self, market: str, symbol: str, cfg) -> None:
+        """换结果时决定旧的那张因子评估表还留不留。
+
+        **判定只有一处**（这里），`_ensure_report` 只负责按同一把尺子比对：
+        市场、标的、标准化窗口、口径 —— 四样全同，表就还是那张表，留着直接用；
+        任何一样变了才作废。选中哪个因子**不在**这四样里，换因子不该触发重算。
+        """
+        if self._report is None or getattr(self._report, "empty", True):
+            self._report, self._report_key = None, ""
+            self._report_win, self._report_method = None, ""
+            self._report_all_market = False
+            return
+        w = getattr(cfg, "window", None)
+        m = str(getattr(cfg, "method", "") or "")
+        if (f"{(market or '')}:{symbol or ''}" != self._report_key
+                or w != self._report_win or m != self._report_method):
+            self._report, self._report_key = None, ""
+            self._report_win, self._report_method = None, ""
+            self._report_all_market = False
+
+    def adopt_report(self, rep, market: str, symbol: str,
+                     window=None, method: str = "",
+                     all_market: bool = False) -> None:
+        """接管宿主**已经算好**的因子评估表。
+
+        🔴 少了这一步，因子面板每双击一次因子就要重算一遍全库 IC（223 个因子，
+        1 小时线上实测 14~17 秒），而用户只是换个因子看一眼 —— 单因子回测本身
+        只要 0.13 秒，99% 的时间花在这张早就有的表上。
+
+        缓存键必须和 `_ensure_report` 完全一致（`市场:标的`），并且把**口径**
+        （窗口 / 标准化方法）一并记下来：宿主那张表是它自己的参数算的，
+        窗口或口径一变就得作废，否则页面上留着别的参数算出来的 IC。
+
+        `all_market=True` 表示这张表是**全市场每个因子**（因子面板给的）：
+        那一页的用途是「一眼看遍所有因子、发掘特性」，不是看某条策略用了哪些。
+        标记要跟着缓存一起存，否则 `_ensure_report` 会按「策略用到的那几个」
+        判它不一致、又重算出只剩一行（2026-12-07 用户报的就是这个）。
+        """
+        self._report = rep
+        self._report_key = f"{market}:{symbol}" if rep is not None else ""
+        # 口径一并钉住：`_ensure_report` 只在键相等时直接返回，窗口 / 方法变了
+        # 键却不变的话，会拿旧口径的表冒充新结果
+        self._report_win = window
+        self._report_method = str(method or "")
+        self._report_all_market = bool(all_market)
+        # 因子集合也要记：宿主交来的表是按它自己那几个因子算的，
+        # 不记的话 `_ensure_report` 一比 keyset 就判「不一样」⇒ 又重算一遍
+        try:
+            self._report_keyset = ",".join(str(k) for k in rep["key"].tolist())
+        except Exception:                        # noqa: BLE001
+            self._report_keyset = ""
+
+
+    def _on_factor_dbl(self, row: int, _col: int = 0) -> None:
+        """双击因子表一行 → 右边四格图换成那个因子的（用户 2026-12-07）。
+
+        和「因子面板」双击同一个交互，但这里**不回测**：本页只讲「这个因子本身
+        有没有用」，历史净值 / 交易记录在「绩效对比」「交易记录」两页。
+        """
+        tbl = getattr(self, "tbl_factor", None)
+        if tbl is None:
+            return
+        it = tbl.item(int(row), 0)
+        key = str(it.data(Qt.UserRole) or "") if it is not None else ""
+        if not key:
+            return
+        # 同一行再双击一次 = 取消聚焦，回到默认（第一个选中的因子）
+        self._focus_key = "" if getattr(self, "_focus_key", "") == key else key
+        # 表格本身不给选中态（NoSelection），双击后没有任何视觉反馈 ——
+        # 用户的唯一线索就是右边四格图的标题，所以这里必须**立刻重画**
+        self._redraw_factor_charts()
+
+    def _redraw_factor_charts(self) -> None:
+        """按当前 `_focus_key` 重画四格图（不重算表、不重跑回测）。"""
+        df = self.raw
+        cfg = self.factor_cfg
+        if df is None or df.empty or cfg is None:
+            return
+        rep = self._report if self._report is not None else pd.DataFrame()
+        try:
+            # 绕过 defer：用户刚双击，就是要现在看
+            with self.canvas_f.frozen():
+                self._plot_factor_charts_impl(df, cfg, rep, self.outcome)
+        except Exception:                        # noqa: BLE001
+            pass
+
+    def _add_combo_row(self, cell) -> None:
+        """往因子表第 0 行写「总体组合」那一行（`fstrat.combo_ic`）。
+
+        `cell` 是调用方的闭包工厂，复用同一套格式（对齐 / 加粗 / 颜色）。
+        算不出来（没有 outcome、分数全空）就**不插这一行** —— 插一行「—」
+        会让人以为「总体 IC 是 0」，那比没有更误导。
+        """
+        out = self.outcome
+        cfg = self.factor_cfg
+        df = self.raw
+        if out is None or cfg is None or df is None or df.empty:
+            return
+        # 因子面板那一页列的是「全市场每个因子」，没有「这条策略用了哪几个、
+        # 怎么加权」这回事 —— 硬塞一行「总体组合」会让人以为那 223 个因子是
+        # 一起参与合成的
+        if getattr(self, "_report_all_market", False):
+            return
+        try:
+            st = fstrat.combo_ic(df, out.pack, cfg)
+        except Exception:                        # noqa: BLE001
+            return
+        if not st or "ic" not in st or pd.isna(st.get("ic")):
+            return
+        i = self.tbl_factor.rowCount()
+        self.tbl_factor.insertRow(i)
+
+        ic = float(st["ic"])
+        it0 = cell("◆ " + str(st.get("label") or "总体组合"), False, True, "#0f172a")
+        # 双击要能定位到「画综合分数」而不是某个真因子 ⇒ 存 COMBO_KEY
+        it0.setData(Qt.UserRole, COMBO_KEY)
+        it0.setToolTip(
+            "这条策略**合起来**的 IC：拿综合分数（按策略的因子权重 / 定向 /"
+            " 合成方式算出的那一列）当唯一因子，前向收益与逐因子表完全相同。\n\n"
+            "和下面各行不是一个东西：下面每行是「那个因子单独用」的成绩，"
+            "这一行是「它们在本策略里合起来」的成绩。\n"
+            "多因子互相抵消时会出现「单个都不错、总体却不行」，反过来也有可能。")
+        self.tbl_factor.setItem(i, 0, it0)
+        self.tbl_factor.setItem(i, 1, cell(f"{ic:+.4f}", True, True,
+                                           "#1d4ed8" if ic > 0 else "#b91c1c"))
+        for j, col in enumerate(("ir", "ic_pos", "t", "mono", "turnover"), start=2):
+            v = st.get(col)
+            if v is None or (isinstance(v, float) and pd.isna(v)):
+                txt = ""
+            elif col == "ic_pos":
+                txt = f"{float(v):.0%}"
+            elif col == "t":
+                txt = f"{float(v):+.2f}"
+            else:
+                txt = f"{float(v):+.3f}" if col in ("ir", "mono") else f"{float(v):.3f}"
+            self.tbl_factor.setItem(i, j, cell(txt, True, True))
+        self.tbl_factor.setRowHeight(i, 24)
 
     def _refresh_factor_tab(self) -> None:
         """刷新因子分析页：表格 + 四格图。没有因子在用时也列出全市场因子一览。"""
@@ -2905,22 +3187,32 @@ class ResultView(QObject):
         sel_set = set(selected)
 
         self.tbl_factor.setRowCount(0)
+
+        def cell(text, align_right=True, bold=False, color=None):
+            it = QTableWidgetItem(str(text))
+            if align_right:
+                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if bold:
+                f = it.font()
+                f.setBold(True)
+                it.setFont(f)
+            if color:
+                it.setForeground(QColor(color))
+            return it
+
+        # ---- 第 0 行：**这条策略总体**的 IC / ICIR（用户 2026-12-07）----
+        #
+        # 逐因子那几行回答「每个因子单独有没有用」；这一行回答「按策略的权重 /
+        # 定向 / 合成方式合起来之后，整体有没有用」。多因子组合里单因子 IC 都
+        # 很平淡、合起来却不错（或反过来互相抵消）时，只有这一行看得出来。
+        # 放第一行并加粗：它跟下面那些因子**不是同一类东西**，混在中间会被当成
+        # 「又一个因子」。
+        self._add_combo_row(cell)
+
         for _, r in rep.iterrows():
             i = self.tbl_factor.rowCount()
             self.tbl_factor.insertRow(i)
             on = r["key"] in sel_set
-
-            def cell(text, align_right=True, bold=False, color=None):
-                it = QTableWidgetItem(str(text))
-                if align_right:
-                    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if bold:
-                    f = it.font()
-                    f.setBold(True)
-                    it.setFont(f)
-                if color:
-                    it.setForeground(QColor(color))
-                return it
 
             name = ("● " if on else "　") + str(r["label"])
             it_name = cell(name, False, on, "#1d4ed8" if on else None)
@@ -2965,9 +3257,26 @@ class ResultView(QObject):
 
         n_ok = int(rep["t"].notna().sum()) if "t" in rep else 0
         n_sig = int((rep["t"].abs() > 2).sum()) if "t" in rep else 0
+        # 窗口写**根数**：配置里存的是「交易日 / 根」两档，这里直接写「根」
+        # 会让「252 交易日」在 1 小时线上显示成 252 根，看着像只回看了 10 天
+        try:
+            _wb = int(fstrat.bind_window(cfg, df.index).window)
+        except Exception:                        # noqa: BLE001
+            _wb = int(getattr(cfg, "window", 0) or 0)
+        # 说清楚这一页列的是「全市场」还是「这条策略用到的」—— 两页的用途不同，
+        # 同一个数字（1 个 / 223 个）在两边都是对的，不写清楚就会被当成 bug
+        if getattr(self, "_report_all_market", False):
+            _scope = f"全市场 {len(rep)} 个因子（逐个看特性，不跟随策略）"
+        elif self.outcome is not None:
+            _scope = f"只算这条策略用到的 {len(rep)} 个因子"
+        else:
+            _scope = f"{len(rep)} 个因子"
         self.lbl_frep.setText(
-            f"{len(rep)} 个因子 · 前向 {cfg.horizon} 根 · 标准化窗口 {cfg.window} 根\n"
+            f"{_scope} · 前向 {cfg.horizon} 根 · 标准化窗口 {_wb} 根\n"
             f"|t|>2 的因子 {n_sig} 个（Newey-West 调整后），有效评估 {n_ok} 个"
+            + ("；首行「◆ 总体组合」是这些因子按本策略权重合成后的 IC"
+               if self.outcome is not None
+               and not getattr(self, "_report_all_market", False) else "")
         )
 
         self._plot_factor_charts(df, cfg, rep, out)
@@ -2979,7 +3288,38 @@ class ResultView(QObject):
         with self.canvas_f.frozen():
             self._plot_factor_charts_impl(df, cfg, rep, out)
 
+    def _focus_series(self, df, key: str):
+        """双击某个因子行时要画的那个序列 + 标题后缀。
+
+        `key == COMBO_KEY` 表示「◆ 总体组合」那一行：画的是**综合分数**
+        （`pack.score`，已经按策略的权重 / 定向合成好），不是某个单因子。
+        其余情况用 `pack.fmat` 里那一列（实例列名，带周期后缀的也认），
+        拿不到才退回 `factors.raw()` 重算。
+        """
+        out = self.outcome
+        if key == COMBO_KEY and out is not None:
+            sc = getattr(out.pack, "score", None)
+            # `focus_tag` 只写「综合」两字：标题里已经带了「总体组合」，
+            # 再拼「综合因子分数」会读成「总体组合综合因子分数」
+            return (sc.astype(float) if sc is not None else None), "（综合）"
+        if out is not None and getattr(out.pack, "fmat", None) is not None:
+            if key in out.pack.fmat.columns:
+                return out.pack.fmat[key].astype(float), ""
+        try:
+            base, _p = factors.split_spec(key)
+            f = factors.raw(df, base)
+            return f, ""
+        except Exception:                        # noqa: BLE001
+            return None, ""
+
     def _plot_factor_charts_impl(self, df, cfg, rep, out) -> None:
+        # 🔴 窗口在这里折成**根数**：`cfg.window` 存的是「交易日 / 根」两档，
+        # 直接喂给 `standardize` / `ic_series` 等于把 252 交易日当 252 根，
+        # 1 小时线上只回看 10 天 —— 四格图和上面那张表的 IC 会对不上
+        try:
+            cfg = fstrat.bind_window(cfg, df.index)
+        except Exception:                        # noqa: BLE001
+            pass
         fig = self.canvas_f.fresh()
         axes = fig.subplots(2, 2)
         fig.subplots_adjust(left=0.075, right=0.975, top=0.93, bottom=0.09,
@@ -2998,10 +3338,34 @@ class ResultView(QObject):
 
         keys = list(out.pack.fmat.columns) if out is not None else self.selected_keys
         primary = keys[0] if keys else None
+        # 🔴 双击因子表某一行之后，四格图跟着画**那一个**（用户 2026-12-07）。
+        # `self._focus_key` 为空 = 老行为（画第一个选中的因子）。
+        # 「◆ 总体组合」那行走 `COMBO_KEY`，画综合分数。
+        if getattr(self, "_focus_key", ""):
+            primary = self._focus_key
+        focus_ser, focus_tag = (None, "")
+        if primary:
+            try:
+                focus_ser, focus_tag = self._focus_series(df, primary)
+            except Exception:                    # noqa: BLE001
+                focus_ser, focus_tag = None, ""
+
+        def _label_of(k: str) -> str:
+            """因子键 → 显示名。「总体组合」不是真因子，得单独给名字。"""
+            if k == COMBO_KEY:
+                return "总体组合"
+            try:
+                return factors.spec_label(k)
+            except Exception:                    # noqa: BLE001
+                return str(k)
 
         # ---- 1. IC 时序
         if primary:
-            f = factors.standardize(factors.raw(df, primary), window=cfg.window, method=cfg.method)
+            if focus_ser is not None and len(focus_ser):
+                f = factors.standardize(focus_ser, window=cfg.window, method=cfg.method)
+            else:
+                f = factors.standardize(factors.raw(df, primary), window=cfg.window,
+                                        method=cfg.method)
             fwd = factor_metrics.forward_return(df, cfg.horizon)
             ser = factor_metrics.ic_series(f, fwd, cfg.window).dropna()
             if len(ser) > 10:
@@ -3010,7 +3374,7 @@ class ResultView(QObject):
                 mu = float(ser.mean())
                 a_ic.axhline(mu, color=C_IC_NEG, lw=0.9, ls="--", alpha=0.85)
                 a_ic.set_title(
-                    f"滚动 IC · {factors.FACTORS[primary].label}（均值 {mu:+.3f}）",
+                    f"滚动 IC · {_label_of(primary)}{focus_tag}（均值 {mu:+.3f}）",
                     fontsize=9.5, color=C_TEXT, loc="left",
                 )
             else:
@@ -3026,7 +3390,12 @@ class ResultView(QObject):
 
         # ---- 2. IC 衰减
         if primary:
-            decay = factor_metrics.ic_decay(df, primary, window=cfg.window, method=cfg.method)
+            if focus_ser is not None and len(focus_ser):
+                # 自己算衰减：`ic_decay()` 只收因子**键**，收不了现成的序列
+                decay = _ic_decay_series(focus_ser, df, cfg)
+            else:
+                decay = factor_metrics.ic_decay(df, primary, window=cfg.window,
+                                                method=cfg.method)
             xs = np.arange(len(decay))
             vals = decay.to_numpy(dtype=float)
             a_decay.bar(xs, vals, color=[C_IC if v >= 0 else C_IC_NEG for v in vals],
@@ -3040,9 +3409,13 @@ class ResultView(QObject):
 
         # ---- 3. 分位收益
         if primary:
-            f = factors.standardize(factors.raw(df, primary), window=cfg.window, method=cfg.method)
+            if focus_ser is not None and len(focus_ser):
+                _fs = factors.standardize(focus_ser, window=cfg.window, method=cfg.method)
+            else:
+                _fs = factors.standardize(factors.raw(df, primary), window=cfg.window,
+                                          method=cfg.method)
             q = factor_metrics.quantile_returns(
-                f, factor_metrics.forward_return(df, cfg.horizon), 5, cfg.window
+                _fs, factor_metrics.forward_return(df, cfg.horizon), 5, cfg.window
             )
             if len(q):
                 xs = np.arange(len(q))
@@ -3060,7 +3433,27 @@ class ResultView(QObject):
 
         # ---- 4. 特征重要度 / 综合分数
         imp = out.pack.importance if out is not None else None
-        if imp is not None and len(imp):
+        # 双击了某个因子 ⇒ 第 4 格显示**它的分数序列**（比「综合分数」更贴题：
+        # 用户点的是这个因子，就该看到这个因子怎么走的）。
+        # 双击「◆ 总体组合」⇒ 还是综合分数，和默认一致。
+        focus_pick = getattr(self, "_focus_key", "")
+        if focus_pick and focus_pick != COMBO_KEY and focus_ser is not None \
+                and len(focus_ser):
+            _sc = focus_ser.dropna()
+            if len(_sc) > 30:
+                a_last.plot(_sc.index, _sc.to_numpy(), color=C_FACTOR, lw=0.8)
+                a_last.axhline(0, color="#94a3b8", lw=0.8)
+                for lv, col in ((cfg.entry_z, C_LONG_SIG), (-cfg.entry_z, C_SHORT_SIG)):
+                    a_last.axhline(lv, color=col, lw=0.8, ls="--", alpha=0.75)
+                a_last.set_title(f"因子分数 · {_label_of(focus_pick)}",
+                                 fontsize=9.5, color=C_TEXT, loc="left")
+                a_last.xaxis.set_major_locator(AutoDateLocator(maxticks=5))
+                a_last.xaxis.set_major_formatter(DateFormatter("%Y"))
+                a_last.tick_params(axis="x", labelsize=8)
+            else:
+                a_last.set_title("因子分数（样本不足）", fontsize=9.5,
+                                 color=C_MUTED, loc="left")
+        elif imp is not None and len(imp):
             top = imp.head(10)[::-1]
             names = [factors.spec_label(k) for k in top.index]
             a_last.barh(np.arange(len(top)), top.to_numpy(), color=C_FACTOR, alpha=0.85)
@@ -3129,6 +3522,36 @@ class ResultView(QObject):
         self._cf_rep, self._cf_key = rep, key
         return rep
 
+    def _on_cfactor_dbl(self, row: int, _col: int = 0) -> None:
+        """双击截面因子表一行 → 第 1 格换成那个因子的逐期截面 IC（用户 2026-12-07）。
+
+        `__score__`（★ 合成分数）就是默认那一条，双击它等于取消聚焦。
+        截面这一页没有「分位收益 / 多空价差」的逐因子版本 —— 那是按合成分数
+        分桶算的，换一个因子就得重算一遍整个截面，而且看它自己的 IC 曲线
+        已经说明问题，所以只切第 1 格。
+        """
+        tbl = getattr(self, "tbl_cfactor", None)
+        if tbl is None:
+            return
+        it = tbl.item(int(row), 0)
+        key = str(it.data(Qt.UserRole) or "") if it is not None else ""
+        if not key:
+            return
+        self._cfocus_key = "" if key == "__score__" else (
+            "" if getattr(self, "_cfocus_key", "") == key else key)
+        ctx_cross = getattr(self.ctx, "cross", None)
+        if not ctx_cross:
+            return
+        frames, ccfg, score = ctx_cross
+        rep = self._ensure_cross_report(frames, ccfg, score)
+        if rep is None or not rep.ok:
+            return
+        try:
+            with self.canvas_cf.frozen():
+                self._plot_cross_factor_charts_impl(frames, ccfg, rep)
+        except Exception:                        # noqa: BLE001
+            pass
+
     def _refresh_cross_factor(self) -> None:
         """刷新截面因子分析页：表格 + 四格图。
 
@@ -3174,8 +3597,10 @@ class ResultView(QObject):
             # 合成分数单独一行：它是真正拿去排序的东西，得一眼能找出来
             main = key == "__score__"
             name = ("★ " if main else "　") + str(r["label"])
-            tbl.setItem(i, 0, cell(name, False, main,
-                                   C_FACTOR if main else None))
+            it_name = cell(name, False, main, C_FACTOR if main else None)
+            # 双击要能定位到是哪一行：存因子键（合成分数存 `__score__`）
+            it_name.setData(Qt.UserRole, str(key))
+            tbl.setItem(i, 0, it_name)
 
             ic = r.get("ic")
             if pd.notna(ic):
@@ -3282,7 +3707,15 @@ class ResultView(QObject):
             a.xaxis.set_major_formatter(DateFormatter(fmt))
             a.tick_params(axis="x", labelsize=8)
 
-        # ---- 1. 合成分数的逐期截面 IC
+        # ---- 1. 逐期截面 IC：默认画合成分数，双击某因子行就画它自己的
+        _fk = getattr(self, "_cfocus_key", "")
+        _ics = dict(getattr(rep, "ic_series", None) or {})
+        if _fk and _fk in _ics:
+            ic = pd.Series(_ics[_fk]).dropna()
+            _who = str(rep.table.loc[_fk, "label"]) if _fk in rep.table.index else _fk
+        else:
+            _fk = ""
+            _who = "合成分数"
         if len(ic) > 10:
             win = max(5, min(60, len(ic) // 8))
             a_ic.plot(ic.index, ic.to_numpy(), color=C_IC, lw=0.7, alpha=0.45)
@@ -3292,12 +3725,12 @@ class ResultView(QObject):
             mu = float(ic.mean())
             a_ic.axhline(mu, color=C_IC_NEG, lw=0.9, ls="--", alpha=0.85)
             a_ic.set_title(
-                f"合成分数 · 逐期截面 IC（均值 {mu:+.3f}，{win} 期平滑）",
+                f"{_who} · 逐期截面 IC（均值 {mu:+.3f}，{win} 期平滑）",
                 fontsize=9.5, color=C_TEXT, loc="left",
             )
             date_axis(a_ic)
         else:
-            a_ic.set_title("合成分数 · 逐期截面 IC（样本不足）",
+            a_ic.set_title(f"{_who} · 逐期截面 IC（样本不足）",
                            fontsize=9.5, color=C_MUTED, loc="left")
         a_ic.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}"))
 
@@ -3348,8 +3781,9 @@ class ResultView(QObject):
             names = [("★ " if k == "__score__" else "") + str(r["label"])
                      for k, r in tab.iterrows()]
             vals = tab["ic"].to_numpy(dtype=float)
-            colors = [C_FACTOR if k == "__score__"
-                      else (C_IC if v >= 0 else C_IC_NEG)
+            # 双击选中的那一条加深（合成分数本来就是 `C_FACTOR`）
+            colors = [(C_FACTOR if k == "__score__" or k == _fk
+                       else (C_IC if v >= 0 else C_IC_NEG))
                       for k, v in zip(tab.index, vals)]
             ys = np.arange(len(tab))
             a_bar.barh(ys, vals, color=colors, alpha=0.88)

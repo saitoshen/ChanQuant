@@ -66,6 +66,10 @@ LAST_EXIT = ""
 #: 另一个实例的 marker，它既不该改那个文件，也不该在退出时删掉（见 `_pid_alive`）。
 _OWNS_MARKER = True
 
+#: 主线程「现在在干什么」—— 见 `stage()`。只写不读热点，赋值本身是原子的。
+_STAGE = ""
+_STAGE_AT = 0.0
+
 
 def _log(name: str) -> str:
     from ttrade.paths import log_dir
@@ -127,11 +131,51 @@ def _frame_line(frame) -> str:
     return f"{fn}:{frame.f_lineno} {code.co_name}"
 
 
+def stage(name: str) -> None:
+    """标记「主线程现在在干什么」，崩溃后能看到最后一步是什么（用户 2026-12-07）。
+
+    ## 为什么需要
+
+    平时 `MainThread` 的心跳栈永远只有三行：
+
+        app.py:8327  main        ← Qt 事件循环
+        launcher.py:63 run
+        launcher.py:72 <module>
+
+    因为业务代码是在 `QApplication.exec()` 的 C++ 事件循环里被回调进来的，
+    Python 帧只到 `main()` 为止。2026-12-07 15:51:34 那次 `0xc0000409`
+    （BEX64 / ucrtbase.dll，硬件栈保护）就是这样：心跳里只能看到
+    `_on_exit_rules`（弹出场规则框），**看不出回测跑到哪一步**。
+
+    现在业务代码在关键节点写一句 `stage("回测-因子")`，心跳每 10 秒把
+    `_STAGE` 一起写进文件头 ⇒ 崩溃后最后一行就是「死在哪一步」。
+
+    **代价必须极小**：只做一次字符串赋值（GIL 下原子），不加锁、不打日志。
+    热点路径（每根 bar）也别调 —— 放在「一次操作」粒度上。
+    """
+    global _STAGE, _STAGE_AT
+    _STAGE = str(name or "")
+    _STAGE_AT = time.time()
+
+
+def current_stage() -> str:
+    """当前阶段 + 停留时长。给心跳和「上次异常退出」提示共用。"""
+    if not _STAGE:
+        return ""
+    try:
+        age = max(0.0, time.time() - _STAGE_AT)
+    except Exception:                        # noqa: BLE001
+        age = 0.0
+    return f"{_STAGE}（已停留 {age:.0f}s）" if age >= 1.0 else _STAGE
+
+
 def snapshot(reason: str = "") -> list[str]:
     """所有线程的栈顶快照。**不加锁、不分配大对象**，可在任何时候调。"""
     out = [""]
+    _st = current_stage()
     out.append(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} {reason} "
-               f"rss={_rss_mb():.0f}MB ===")
+               f"rss={_rss_mb():.0f}MB ==="
+               + (f"\n>>> 阶段: {_st}" if _st else ""))
     me = threading.current_thread()
     frames = sys._current_frames()
     for th in threading.enumerate():

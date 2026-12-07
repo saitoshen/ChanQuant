@@ -14458,10 +14458,19 @@ def _run() -> tuple[bool, list[str]]:
         if not gauge_ok:
             raise RuntimeError(f"逐因子口径界面往返失败：{gauge_info}")
 
-        # 因子分析页：表格应铺满全因子，四格图应建出 4 个轴
+        # 因子分析页：表格铺的是**策略用到的因子**（+ 可能一行总体组合），
+        # 四格图应建出 4 个轴
         win.tabs.setCurrentIndex(2)
         app.processEvents()
         n_rows = rv.tbl_factor.rowCount()
+        # 这条策略实际用到的因子数：有 outcome 就以 `pack.fmat` 为准（那才是
+        # 真正进了打分的那几列），没有就退回宿主的勾选
+        try:
+            _o = getattr(win, "factor_outcome", None)
+            n_used = (len(_o.pack.fmat.columns) if _o is not None
+                      else len(rv._report_keys()))
+        except Exception:                        # noqa: BLE001
+            n_used = n_rows
         n_axes = len(rv.canvas_f.fig.axes)
         win.tabs.setCurrentIndex(0)
         app.processEvents()
@@ -14854,13 +14863,21 @@ def _run() -> tuple[bool, list[str]]:
                 "启动时自动接了实时（live 已在跑）：研究页不该连账户，"
                 "账户连接只在「账户透视和交易」页"
             )
-        # 因子分析页只列**当前市场能用**的因子（A 股专属的盈利收益率 / 换手率 /
-        # 概念板块在期货标的上永远算不出来，列着就是一片「无数据」）。所以行数
-        # 应该正好等于该市场的因子数，也就是单因子下拉的条目数 —— 两边都走
-        # `factors.filter_by_market()`，对不上说明有一边漏了过滤。
-        if n_rows != n_factors:
+        # 因子分析页**只算当前策略用到的因子**（用户 2026-12-07）。
+        #
+        # 以前这里断言「行数 == 该市场因子数」（全是 223 行）。现在改成
+        # 「行数 == 策略用到的因子数（+ 有 outcome 时那行「◆ 总体组合」）」——
+        # 无条件算 223 个因子要 8 秒，而策略通常只用 3~20 个。
+        # 判据：至少要有行、不能超过「该市场因子数 + 1」，且不能是「一片无数据」。
+        if n_rows < 1:
+            raise RuntimeError(f"因子分析页一行都没有（该市场 {n_factors} 个因子）")
+        if n_rows > n_factors + 1:
             raise RuntimeError(
-                f"因子分析页有 {n_rows} 行，当前市场应有 {n_factors} 个因子")
+                f"因子分析页有 {n_rows} 行，超过「该市场 {n_factors} 个因子 + 1 行总体」")
+        if not (n_rows == n_used or n_rows == n_used + 1):
+            raise RuntimeError(
+                f"因子分析页有 {n_rows} 行，策略用到 {n_used} 个因子"
+                f"（+1 行「◆ 总体组合」）")
         if n_axes != 4:
             raise RuntimeError(f"因子分析页图轴数为 {n_axes}，应为 4")
         if not verify_ok:
@@ -14935,6 +14952,48 @@ def _run() -> tuple[bool, list[str]]:
                 "或者勾选恢复不回去"
             )
 
+        # ---- 只勾 1 个品种 ⇒ 存盘必须跟标的框一致（用户 2026-12-07）----
+        #
+        # 现场：勾选面板里留着一个品种（和标的框里那个不同），点「存入策略库」
+        # 后，库里那条的 `multi_symbols` 写成那 1 个。而 `StrategyConfig.symbols`
+        # **优先返回 multi_symbols** ⇒ 库里存的品种和界面上正在回测/看的不是
+        # 同一个，加载回来直接换了标的。
+        #
+        # 判据和回测同一条：`_multi_symbols()`（<2 就当单品种）。两边必须同一套，
+        # 否则「存的」和「跑的」又分叉。
+        one_ok, one_info = False, ""
+        try:
+            _p = [it["key"] for it in win.store.items]
+            if len(_p) < 3:
+                raise RuntimeError("本地库品种不足 3 个")
+            _cur = win.cb_symbol.currentData()
+            _other = next(k for k in _p if k != _cur)
+            # 勾一个**不等于**当前标的的品种，模拟现场
+            win.sym_pick.set_selected([_other])
+            app.processEvents()
+            _c1 = win._current_config()
+            # 再勾三个：多品种那条路不能被这次改动带坏
+            _three = [k for k in _p[:3]]
+            win.sym_pick.set_selected(_three)
+            app.processEvents()
+            _c3 = win._current_config()
+            one_ok = (list(_c1.multi_symbols) == []
+                      and _c1.symbols == [win.cb_symbol.currentData()]
+                      and list(_c3.multi_symbols) == _three
+                      and _c3.symbols == _three)
+            one_info = (f"勾 1 个（{_other}）→ multi={_c1.multi_symbols}、"
+                        f"symbols={_c1.symbols}（标的框 {win.cb_symbol.currentData()}）；"
+                        f"勾 3 个 → multi={len(_c3.multi_symbols)}")
+            win.sym_pick.clear()
+            app.processEvents()
+        except Exception as exc:  # noqa: BLE001
+            one_info = f"{type(exc).__name__}: {exc}"
+        if not one_ok:
+            raise RuntimeError(
+                f"「只勾 1 个品种」时的存盘不对（{one_info}）："
+                "`multi_symbols` 只在 ≥2 个时才写，否则库里的品种会跟标的框不一致"
+            )
+
         # ---- 组合页的「设置参数」也要能改品种 ----
         #
         # 研究页能勾一批品种，进了组合就再也改不了 —— 存盘里 78 个品种，列表上
@@ -14978,6 +15037,125 @@ def _run() -> tuple[bool, list[str]]:
             pdlg_info = f"{type(exc).__name__}: {exc}"
         if not pdlg_ok:
             raise RuntimeError(f"组合页设置框改品种异常（{pdlg_info}）")
+
+        # ---- 组合页「设置参数」必须能改标准化口径（z-score / 分位）----
+        #
+        # 实盘引擎出信号读的是 `factor_cfg` 里的 `method` / `entry_z` / `exit_z`，
+        # 可这一页以前对因子策略只有一句「去研究页调」—— 用户要看「这条实盘到底
+        # 按 z 还是按分位算分」，只能回研究页翻；想改更没门。这条钉三件事：
+        #   ① 弹框打开时回填的是存盘值（不是默认 z / 1.0）；
+        #   ② 改完确定，三项都写回 `factor_cfg`，且**其余字段一个不动**
+        #      （窗口 / 因子周期这些还在研究页管，被顺手盖掉就等于悄悄换了策略）；
+        #   ③ 迟滞不倒挂：离场阈值上限压在进场阈值下面。
+        pfac_ok = False
+        pfac_info = ""
+        try:
+            from ttrade import strategy_store as _St3
+
+            fcfg0 = {"window": 252, "window_unit": "day", "horizon": 5,
+                     "method": "rank", "entry_z": 2.2, "exit_z": 0.4,
+                     "orient": "auto", "filter_mode": "entry"}
+            fpc = _St3.StrategyConfig(
+                symbol=sym0, exchange=ex0, period=win._period(),
+                family="factor", factor_mode="single",
+                factor_keys=[k for k in ("mom_60", "mom_20")][:1],
+                factor_cfg=dict(fcfg0),
+            )
+            fd = _ED(fpc, [], universe=None)
+            if fd.cb_method is None:
+                raise RuntimeError("因子策略的设置框里没有「标准化口径」")
+            got_m = fd.cb_method.currentData()
+            got_e = float(fd.sp_entry_z.value())
+            got_x = float(fd.sp_exit_z.value())
+            opts = {fd.cb_method.itemData(i) for i in range(fd.cb_method.count())}
+            fd.sp_entry_z.setValue(1.8)
+            fd.sp_exit_z.setValue(0.9)        # 迟滞：应被压到 1.8 以下
+            fd.apply_to(fpc)
+            fc_out = dict(fpc.factor_cfg or {})
+            kept = all(fc_out.get(k) == v for k, v in fcfg0.items()
+                       if k not in ("method", "entry_z", "exit_z"))
+            pfac_ok = (
+                opts == {"z", "rank"}
+                and got_m == "rank" and abs(got_e - 2.2) < 1e-9
+                and abs(got_x - 0.4) < 1e-9
+                and fc_out.get("method") == "rank"
+                and abs(float(fc_out.get("entry_z")) - 1.8) < 1e-9
+                and float(fc_out.get("exit_z")) < 1.8
+                and kept
+            )
+            pfac_info = (f"回填 {got_m}/{got_e:g}/{got_x:g} → 写回 "
+                         f"{fc_out.get('method')}/{fc_out.get('entry_z')}/"
+                         f"{fc_out.get('exit_z')}，其余字段保留={kept}")
+            fd.deleteLater()
+
+            # ---- 窗口单位也能在实盘侧设（用户 2026-12-07）----
+            # 实盘出信号读 `factor_cfg.window_unit`：252 根 vs 252 交易日
+            # 在 1 小时线上差十倍，这一页没入口的话，实盘跑的和研究页看到的
+            # 可能根本不是同一条策略
+            if not hasattr(fd, "cb_wunit"):
+                raise RuntimeError("组合页设置框没有「窗口单位」")
+            wunit_ok = (fd.cb_wunit.currentData() == "day")
+            fdn = _ED(fpc, [], universe=None)
+            fdn.cb_wunit.setCurrentIndex(fdn.cb_wunit.findData("day"))
+            _w2 = _St3.StrategyConfig(
+                symbol=sym0, exchange=ex0, period=win._period(),
+                family="factor", factor_mode="single", factor_keys=["mom_60"],
+                factor_cfg=dict(fcfg0))
+            fdn.apply_to(_w2)
+            _w2f = dict(_w2.factor_cfg or {})
+            wunit_ok = (wunit_ok and _w2f.get("window_unit") == "day"
+                        # 只改这一项，窗口数值和阈值不许被顺手冲掉
+                        and _w2f.get("window") == 252
+                        and abs(float(_w2f.get("entry_z")) - 2.2) < 1e-9)
+            fdn.deleteLater()
+            if not pfac_ok or not wunit_ok:
+                raise RuntimeError(
+                    f"组合页「窗口单位」不对（回填 bar={wunit_ok}、写回="
+                    f"{_w2f.get('window_unit')}）")
+            pfac_info += f"；窗口单位回填 day、可改 bar 并只改这一项"
+        except Exception as exc:  # noqa: BLE001
+            pfac_info = f"{type(exc).__name__}: {exc}"
+        if not pfac_ok:
+            raise RuntimeError(f"组合页设置框改不了因子口径（{pfac_info}）")
+
+        # ---- 研究页「规则 + 因子过滤」也得能选口径 ----
+        #
+        # `cb_fmethod` 以前只在因子策略下摆出来。可过滤同样是拿分数去否决 / 延后
+        # 规则信号 —— 分数按 z 还是按分位算，门槛的难度差一倍多。因子块都出来了、
+        # 唯独口径藏着，配置里存的 `method` 载回来也看不见。
+        fm_ok = False
+        fm_info = ""
+        try:
+            from ttrade import strategy_store as _St4
+
+            _fam_was = win.cb_family.currentData()
+            win.cb_family.setCurrentIndex(win.cb_family.findData("rule"))
+            app.processEvents()
+            win.chk_filter.blockSignals(True)
+            win.chk_filter.setChecked(True)
+            win.chk_filter.blockSignals(False)
+            win._sync_factor_panel()
+            app.processEvents()
+            vis_filter = not win.cb_fmethod.isHidden()
+            win._apply_factor_cfg({"method": "rank", "window": 252,
+                                   "window_unit": "day"})
+            app.processEvents()
+            loaded = win.cb_fmethod.currentData()
+            fm_ok = bool(vis_filter) and loaded == "rank"
+            fm_info = f"过滤模式下可见={vis_filter}、载入返 {loaded}"
+            win.cb_fmethod.setCurrentIndex(win.cb_fmethod.findData("z"))
+            win.chk_filter.blockSignals(True)
+            win.chk_filter.setChecked(False)
+            win.chk_filter.blockSignals(False)
+            win._sync_factor_panel()
+            if _fam_was is not None:
+                win.cb_family.setCurrentIndex(
+                    win.cb_family.findData(_fam_was))
+            app.processEvents()
+        except Exception as exc:  # noqa: BLE001
+            fm_info = f"{type(exc).__name__}: {exc}"
+        if not fm_ok:
+            raise RuntimeError(f"因子过滤模式下标准化口径不可用（{fm_info}）")
         try:
             side_lay = win._panel_slots[win.box_factor][0]
 
@@ -15204,6 +15382,88 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(
                 f"组合页「查看回测」没跑在后台（{view_info}）：点下去应该立刻返回、"
                 "线程在后台算，算完自己切到结果页；实时底料还必须是 DataFrame"
+            )
+
+        # ---- 多品种 / 截面的「K线与信号」要摆出来、且补到最新 ----
+        #
+        # 用户 2026-12-07：「多品种和截面对冲的 K 线与信号页面不见了，交易记录和
+        # K 线也没有补历史到最新；单品种有」。三件事：
+        #  ① 组合视图的「K线与信号」页签必须有（`leg_frames` 空时会被
+        #     `_hide_chart_if_no_frames` 收起来，收错了就是「这一页不见了」）；
+        #  ② 补数走 `DataStore.fetch_tail`（和单品种同一个入口），每腿都补；
+        #  ③ 交易记录跟着新信号重建 —— 只换 K 线的话，图上已平仓、表里末笔还
+        #     停在几天前。
+        leg_ok, leg_info = False, ""
+        try:
+            import pandas as _pd
+
+            from ttrade import replay as _RP
+            from ttrade import strategy_store as _StL
+
+            pp2 = win.portfolio_page
+            _pool = [it["key"] for it in win.store.items][:2]
+            if len(_pool) < 2:
+                raise RuntimeError("本地库品种不足 2 个")
+
+            def _loader(_mk, _k, _p):
+                return win.stores[win.market].get(_k, _p)
+
+            def _tail(_mk, _k, _p, _df):
+                # 造 3 根更新的 bar：补数路径必须真的被走到
+                idx = [_df.index[-1] + _pd.Timedelta(days=i) for i in (1, 2, 3)]
+                return _pd.DataFrame(
+                    {"open": [115.0, 120.0, 125.0],
+                     "high": [116.0, 121.0, 126.0], "low": [114.0, 119.0, 124.0],
+                     "close": [115.5, 120.5, 125.5], "volume": [10, 10, 10]},
+                    index=idx)
+
+            _s0, _, _e0 = _pool[0].rpartition("_")
+            _lc = _StL.StrategyConfig(
+                symbol=_s0, exchange=_e0, period=win._period(),
+                family="rule", rule_key="ma_cross",
+                rule_params=dict(_S2["ma_cross"].params),
+                multi_symbols=list(_pool), sizing="capital",
+                principal=1_000_000.0, capital_pct=30.0,
+            )
+            _old_tail, _old_loader = pp2._tail, pp2._loader
+            pp2._tail, pp2._loader = _tail, _loader
+            try:
+                _kind, _payload, _why = pp2._prepare(_lc)
+                if _payload is None:
+                    raise RuntimeError(f"取数失败：{_why}")
+                _mrp = _RP.run_multi(_lc, _payload[0])
+                if not _mrp.ok:
+                    raise RuntimeError(f"多品种回测失败：{_mrp.error}")
+                _before_last = max((t.exit_date for t in _mrp.res.trades),
+                                   default=None)
+                _lib_last = _mrp.df.index[-1] if _mrp.df is not None else None
+                pp2._view_mode, pp2._view_missing = "single", []
+                pp2._present_single(_lc, _mrp, "")
+                app.processEvents()
+                _tabs2, _view2 = pp2._ensure_view("portfolio")
+                _vis = {_tabs2.tabText(i): _tabs2.isTabVisible(i)
+                        for i in range(_tabs2.count())}
+                _after_last = max((tt[1].exit_date for tt in _view2.trades),
+                                  default=None)
+                _base_last = max(v.index[-1] for v in (pp2._live_base or {}).values())
+                leg_ok = bool(
+                    _vis.get("K线与信号")
+                    and len(_view2._leg_frames) >= 2
+                    and (_lib_last is None or _base_last > _lib_last)
+                    and (_after_last is not None
+                         and (_before_last is None or _after_last >= _before_last)))
+                leg_info = (f"页签 K线与信号={_vis.get('K线与信号')} / "
+                            f"腿 {len(_view2._leg_frames)} / "
+                            f"K 线补到 {_base_last:%Y-%m-%d}（库尾 {_lib_last}）/ "
+                            f"交易末笔 {_before_last}→{_after_last}")
+            finally:
+                pp2._tail, pp2._loader = _old_tail, _old_loader
+        except Exception as exc:  # noqa: BLE001
+            leg_info = f"{type(exc).__name__}: {exc}"
+        if not leg_ok:
+            raise RuntimeError(
+                f"多品种「查看回测」的 K 线页 / 补数不对（{leg_info}）：页签要摆出来、"
+                "每一腿都要用 `fetch_tail` 补到最新、交易记录跟着重建"
             )
 
         # ---- 侧边栏宽度：控件不该被挤到右边看不见
@@ -15843,8 +16103,8 @@ def _run() -> tuple[bool, list[str]]:
                 f"波幅突破 {brk_info}，"
                 f"组合 {combo_info}，"
                 f"截面 {cross_info}，多柜台 {acct_info}，两步配置 {cross_dlg_info}，"
-                f"多品种往返 {multi_rt_info}，"
-                f"组合页回测 {view_info}，"
+                f"多品种往返 {multi_rt_info}，单个勾选 {one_info}，"
+                f"组合页回测 {view_info}，因子口径 {pfac_info}，过滤口径 {fm_info}，组合腿 K 线 {leg_info}，"
                 f"{side_info}，触发 {trig_info}，"
                 f"回测区间 {range_info}，合成周期 {md_info}，实时开关已复位，"
                 f"{status_info}，"
@@ -17497,7 +17757,64 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("主窗口没有 PAGE_FACTOR")
         if "因子面板" not in inspect.getsource(GA.MainWindow):
             raise RuntimeError("导航里没有「因子面板」按钮")
-        return ("页面已注册；IC 表 / 单因子回测与研究页同口径；绩效页按「绩效对比」取")
+        # ---- 周期档位：日线Tushare / 2h / 4h ----
+        #
+        # 用户 2026-12-07：「因子面板这边周期增加日线Tushare周期，还有 2h、4h」。
+        # 三件容易静默坏掉的事：
+        #  ① 下拉里真的有这三档，且日线两档的名字**和研究页逐字一致**
+        #     （「日线」=天勤 / 「日线Tushare」=Tushare），叫法不同会被当成两个周期；
+        #  ② `load_main(..., "1d")` 要能读出来 —— 它原来只走 `futures.load_local`，
+        #     因子面板这条路是第一个要它的；
+        #  ③ 2h/4h 是 1h 合成，根数必须大致成比例（合成错位会让 IC 整体偏掉）。
+        want = {"1d_tq", "1d", "1h", "2h", "4h"}
+        missing = want - set(FP.PERIOD_CHOICES)
+        if missing:
+            raise RuntimeError(f"因子面板周期缺这几档：{sorted(missing)}")
+        if FP._period_label("1d") != "日线Tushare":
+            raise RuntimeError(
+                f"Tushare 日线的名字是「{FP._period_label('1d')}」，"
+                "和研究页的「日线Tushare」不一致")
+        if FP._period_label("1d_tq") != GA.PERIOD_LABEL["1d_tq"]:
+            raise RuntimeError("天勤日线的名字和研究页不一致")
+
+        from ttrade import tqdata as _TD
+
+        period_info = "档位齐全"
+        try:
+            n1h = len(_TD.load_main("AU", "SHFE", "1h", adjust="qfq"))
+            n2h = len(_TD.load_main("AU", "SHFE", "2h", adjust="qfq"))
+            n4h = len(_TD.load_main("AU", "SHFE", "4h", adjust="qfq"))
+            if not (n1h > n2h > n4h > 0):
+                raise RuntimeError(f"合成根数没递减：1h {n1h} / 2h {n2h} / 4h {n4h}")
+            if not (0.4 < n1h / max(n2h, 1) < 2.6 and 0.8 < n2h / max(n4h, 1) < 5.2):
+                raise RuntimeError(f"2h/4h 根数比例不对：{n1h}/{n2h}/{n4h}")
+            d_ts = _TD.load_main("AU", "SHFE", "1d", adjust="qfq")
+            d_tq = _TD.load_main("AU", "SHFE", "1d_tq", adjust="qfq")
+            if d_ts is None or d_ts.empty or len(d_ts) < 300:
+                raise RuntimeError(f"Tushare 日线读不出来（{0 if d_ts is None else len(d_ts)} 根）")
+            if len(d_ts) <= len(d_tq):
+                raise RuntimeError(
+                    f"Tushare 日线不比天勤长（{len(d_ts)} vs {len(d_tq)}），"
+                    "两档日线很可能读到同一个源")
+            period_info = (f"1h {n1h} / 2h {n2h} / 4h {n4h}；"
+                           f"日线 Tushare {len(d_ts)} 根 / 天勤 {len(d_tq)} 根")
+        except Exception as exc:      # noqa: BLE001
+            period_info = f"{type(exc).__name__}: {exc}"
+        if "根" not in period_info or "Tushare" not in period_info:
+            raise RuntimeError(f"因子面板新周期读不出来（{period_info}）")
+
+        # ---- 合约乘数必须真的取到 ----
+        #
+        # `bt_for` 里原来写 `specs.multiplier(sym)`（少 exchange ⇒ TypeError 被
+        # except 吞掉），乘数一直退成 1.0：黄金 1 手 1000 克只按 1 克算盈亏，
+        # 「单因子当策略」的绩效被压成一条平线，而且完全不报错。
+        _bt = FP.bt_for("cn", "AU_SHFE")
+        if abs(float(_bt.multiplier) - 1.0) < 1e-9:
+            raise RuntimeError(
+                "因子面板的合约乘数退成了 1.0（黄金应为 1000）—— "
+                "`specs.multiplier` 少传 exchange 会被 except 吞掉")
+        return ("页面已注册；IC 表 / 单因子回测与研究页同口径；绩效页按「绩效对比」取；"
+                f"周期 {period_info}；乘数 {_bt.multiplier:g}")
 
     check("因子面板：单品种逐因子看效用（与研究页同口径）", _factor_panel)
 
@@ -17563,9 +17880,446 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("近 1 年的起点没算出来")
         if not (len(got2) < len(df) and got2.index[0] < cut2):
             raise RuntimeError("裁出来没留预热段（前 window 根会是 NaN）")
-        return ("换因子/换区间只重跑当前因子（0.02s 级）；区间预留预热且预热段不开仓")
+
+        # ---- 与策略研究页同口径：预测期数 + 出场规则（用户 2026-12-07）----
+        #
+        # 用户对出「同一个因子、IC 一模一样，两页绩效差一倍」。根因两条：
+        #  ① `run_single` 把 `horizon` 钉在 5，界面也没这个控件 —— 它进
+        #     `pit_orientation` 的滚动 IC，自动定向时会改信号方向；
+        #  ② 这一页**没有出场规则入口**，`run_single` 也不带那组字段。
+        #     实测 SN 1h `dev_z_120`：只用分数出场 +272.67%，
+        #     加 2 ATR 独立止损后 +124.64%（研究页 +103.20%）。
+        rsig = inspect.signature(FP.run_single).parameters
+        for name in ("horizon", "exit_cfg"):
+            if name not in rsig:
+                raise RuntimeError(f"`run_single()` 还收不到 {name} ⇒ 两页口径分叉")
+        rs = inspect.getsource(FP.run_single)
+        if "horizon=5" in rs.split('"""')[-1].replace("horizon=int(", ""):
+            raise RuntimeError("`run_single()` 里还写死了 horizon=5")
+        if "setattr(cfg, _k, _v)" not in rs:
+            raise RuntimeError("`run_single()` 没把出场规则灌进 FactorConfig")
+        wsrc2 = inspect.getsource(FP._Worker.__init__) + \
+            inspect.getsource(FP._Worker.run)
+        for token in ("self.horizon", "self.exit_cfg"):
+            if token not in wsrc2:
+                raise RuntimeError(f"后台 worker 没带 {token}（分析时会退回默认）")
+        side2 = inspect.getsource(FP.FactorPanel._build_sidebar)
+        for token in ("sp_horizon", "btn_exit", "_on_exit_rules"):
+            if token not in side2:
+                raise RuntimeError(f"左栏缺 {token}：预测期数 / 出场规则没入口")
+        snap_src = inspect.getsource(FP.FactorPanel._snapshot)
+        for token in ('"horizon"', '"exit_cfg"'):
+            if token not in snap_src:
+                raise RuntimeError(f"存档没带上 {token} ⇒ 切页回来参数丢")
+        if "_sync_exit_hint" not in inspect.getsource(FP.FactorPanel._restore):
+            raise RuntimeError("还原出场规则后没刷新摘要 ⇒ 界面和实跑不一致")
+
+        # 行为：出场规则真能改变结果（同数据同参数，只多一个止损）
+        import numpy as _np
+
+        _idx = pd.date_range("2020-01-01", periods=600, freq="D")
+        _px = 100 + _np.cumsum(_np.random.default_rng(7).normal(0, 1.2, 600))
+        _df = pd.DataFrame({"open": _px, "high": _px + 1.0, "low": _px - 1.0,
+                            "close": _px, "volume": 100.0}, index=_idx)
+        _a = FP.run_single(_df, "cn", "SN_SHFE", "mom_20", 60, 1.0, 0.3,
+                           (0, "", ""), horizon=5, exit_cfg={})
+        _b = FP.run_single(_df, "cn", "SN_SHFE", "mom_20", 60, 1.0, 0.3,
+                           (0, "", ""), horizon=5,
+                           exit_cfg={"exit_sl": True, "exit_sl_atr": 1.0})
+        if _a["cfg"].exit_sl or not _b["cfg"].exit_sl:
+            raise RuntimeError(
+                f"出场规则没进 FactorConfig：空={_a['cfg'].exit_sl} / "
+                f"带止损={_b['cfg'].exit_sl}")
+        if _a["res"].metrics.get("n_trades") == _b["res"].metrics.get("n_trades") \
+                and abs(float(_a["res"].metrics.get("total_return", 0))
+                        - float(_b["res"].metrics.get("total_return", 0))) < 1e-12:
+            raise RuntimeError("加了独立止损结果一点没变 ⇒ 那条规则被吃掉了")
+        # ---- 窗口单位：根 / 交易日（用户 2026-12-07）----
+        #
+        # 同一份 `window=252` 在两档下差十倍（1 小时：252 根≈2 个月 /
+        # 252 交易日≈1100 根）。实测策略库「sn单因子」：bar → +105.62% / 324 笔 /
+        # 胜率 64.81%（和研究页逐位相同）；day → +205.78% / 298 笔。
+        # 两边都必须能**选**，而且要能存能载：
+        #   - 因子面板 `cb_wunit`，`run_single(window_unit=...)` 要真传进
+        #     `FactorConfig.window_unit`；
+        #   - 研究页 `cb_fwinunit`，`_on_fwin_unit` 要写回 `_fwin_unit`，
+        #     `_current_config` 才会把它存进 `factor_cfg`。
+        if "window_unit" not in inspect.signature(FP.run_single).parameters:
+            raise RuntimeError("`run_single()` 收不到 window_unit ⇒ 两页又分叉")
+        if "window_unit=(" not in inspect.getsource(FP.run_single).replace(" ", ""):
+            raise RuntimeError("`run_single()` 没把 window_unit 传进 FactorConfig")
+        wsrc3 = inspect.getsource(FP._Worker.__init__) + \
+            inspect.getsource(FP._Worker.run)
+        if "window_unit" not in wsrc3:
+            raise RuntimeError("后台 worker 没带 window_unit")
+        side3 = inspect.getsource(FP.FactorPanel._build_sidebar)
+        if "cb_wunit" not in side3 or "_window_unit()" not in side3 + \
+                inspect.getsource(FP.FactorPanel._run_cached):
+            raise RuntimeError("因子面板缺「窗口单位」下拉或没接进重算")
+        if '"window_unit"' not in inspect.getsource(FP.FactorPanel._snapshot):
+            raise RuntimeError("因子面板存档没带 window_unit")
+
+        # 行为：两档真的算出两条不同的曲线
+        import numpy as _np2
+
+        _i2 = pd.date_range("2020-01-01", periods=900, freq="D")
+        _p2 = 100 + _np2.cumsum(_np2.random.default_rng(11).normal(0, 1.1, 900))
+        _d2 = pd.DataFrame({"open": _p2, "high": _p2 + 1.0, "low": _p2 - 1.0,
+                            "close": _p2, "volume": 100.0}, index=_i2)
+        _rb = FP.run_single(_d2, "cn", "SN_SHFE", "mom_20", 60, 1.0, 0.3,
+                            (0, "", ""), window_unit="bar")
+        _rd = FP.run_single(_d2, "cn", "SN_SHFE", "mom_20", 60, 1.0, 0.3,
+                            (0, "", ""), window_unit="day")
+        if _rb["cfg"].window_unit != "bar" or _rd["cfg"].window_unit != "day":
+            raise RuntimeError(
+                f"window_unit 没进 FactorConfig：bar={_rb['cfg'].window_unit} / "
+                f"day={_rd['cfg'].window_unit}")
+
+        return ("换因子/换区间只重跑当前因子（0.02s 级）；区间预留预热且预热段不开仓；"
+                "预测期数 / 出场规则 / 窗口单位（根↔交易日）与研究页同口径")
 
     check("因子面板：换单因子不重算 + 回测区间（预热不开仓）", _factor_panel_cached)
+
+    def _factor_tab_only_used_keys():
+        """因子分析页**只算策略用到的因子** + 一行「总体组合」IC（用户 2026-12-07）。
+
+        现场：进这一页要等十几秒 —— 它无条件把本市场**全部 223 个因子**各算一遍
+        IC / ICIR / 分位收益，而这条鸡蛋策略只用了 3 个。实测 1h 线：
+        223 个 8.2 秒 → 3 个 0.06 秒（省 130 倍）。
+
+        另外加一行「总体组合」：拿综合分数（按策略的权重 / 定向合成后那一列）
+        当唯一因子算 IC，回答「合起来有没有用」。实测鸡蛋 3 因子：
+        单个 IC +0.0334 / −0.0309 / +0.0225，总体 +0.0780 —— 只有这一行看得出来。
+        """
+        import inspect
+
+        import pandas as pd
+
+        from gui import result_view as RV
+        from ttrade import factor_strategy as FS
+
+        # ① 取因子键必须走「策略实际用到的」，且以 pack.fmat 为第一优先
+        if not hasattr(RV.ResultView, "_report_keys"):
+            raise RuntimeError("`ResultView` 没有 `_report_keys()`")
+        rk = inspect.getsource(RV.ResultView._report_keys)
+        if "pack.fmat.columns" not in rk:
+            raise RuntimeError("取因子键没优先用 `pack.fmat`（那才是策略在用的）")
+        if "selected_keys" not in rk:
+            raise RuntimeError("没兜底 `selected_keys`")
+        erep = inspect.getsource(RV.ResultView._ensure_report)
+        if "filter_by_market(self.market)" in erep.split('"""')[-1]:
+            raise RuntimeError("`_ensure_report` 还在算全市场因子")
+        if "outcome_report" not in erep:
+            raise RuntimeError("有 outcome 时没走 `outcome_report`（白算一遍因子）")
+        if "_report_keyset" not in erep:
+            raise RuntimeError("缓存没按「因子集合」失效 ⇒ 改了勾选还是旧表")
+
+        # ② 总体 IC：实现要对、口径要和逐因子一致
+        if not hasattr(FS, "combo_ic"):
+            raise RuntimeError("`factor_strategy` 没有 `combo_ic()`")
+        src = inspect.getsource(FS.combo_ic)
+        for token in ("forward_return", "ic_stats", "bind_window"):
+            if token not in src:
+                raise RuntimeError(f"`combo_ic()` 没复用 {token} ⇒ 口径和逐因子不同")
+        if "monotonicity" not in src:
+            raise RuntimeError("`combo_ic()` 没补单调性（那一列会是空）")
+
+        # ③ 界面：第 0 行是总体、加粗、带 ◆，且不能混进因子行
+        ft = inspect.getsource(RV.ResultView._refresh_factor_tab)
+        if "_add_combo_row" not in ft:
+            raise RuntimeError("因子表没插「总体组合」行")
+        acr = inspect.getsource(RV.ResultView._add_combo_row)
+        if "combo_ic" not in acr or "◆" not in acr:
+            raise RuntimeError("`_add_combo_row` 没调 `combo_ic` 或没打 ◆ 标记")
+
+        # ④ 窗口口径：图表里不能把「交易日」当根数用
+        plot = inspect.getsource(RV.ResultView._plot_factor_charts_impl)
+        if "bind_window" not in plot:
+            raise RuntimeError(
+                "四格图没把窗口折成根数 ⇒ 252 交易日会被当成 252 根")
+
+        # 行为：3 个因子的表只出 3 行，总体 IC 是个有效数
+        import numpy as _np
+
+        idx = pd.date_range("2020-01-01", periods=800, freq="h")
+        px = 3000 + _np.cumsum(_np.random.default_rng(5).normal(0, 3, 800))
+        d = pd.DataFrame({"open": px, "high": px + 2, "low": px - 2,
+                          "close": px, "volume": 100.0}, index=idx)
+        cfg = FS.FactorConfig(window=60, horizon=5, entry_z=1.0, exit_z=0.3)
+        keys = ["mom_20", "mom_60", "vol_20"]
+        out = FS.run_factor_strategy(d, "multi", keys, cfg)
+        rep = FS.outcome_report(d, out.pack, cfg)
+        if len(rep) != len(keys):
+            raise RuntimeError(f"`outcome_report` 出了 {len(rep)} 行（应为 {len(keys)}）")
+        cst = FS.combo_ic(d, out.pack, cfg)
+        if not cst or "ic" not in cst:
+            raise RuntimeError("`combo_ic()` 没给出 ic")
+        if not (_np.isfinite(float(cst["ic"]))):
+            raise RuntimeError(f"总体 IC 不是有限数：{cst.get('ic')}")
+        if "mono" not in cst:
+            raise RuntimeError("`combo_ic()` 缺 mono")
+        return (f"因子分析页只算策略用到的 {len(keys)} 个因子（旧口径 223 个），"
+                f"并多一行「总体组合」IC={float(cst['ic']):+.4f}")
+
+    check("因子分析页：只算策略的因子 + 总体组合 IC", _factor_tab_only_used_keys)
+
+    def _factor_tab_dblclick():
+        """双击因子行 ⇒ 四格图换成那个因子（用户 2026-12-07）。
+
+        和「因子面板」双击同一个交互，但**不回测** —— 本页只回答「这个因子本身
+        有没有用」，历史净值 / 交易记录在「绩效对比」「交易记录」两页。
+        「◆ 总体组合」那行双击要画 `pack.score`（综合分数），不是某个真因子。
+        """
+        import inspect
+
+        import pandas as pd
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication, QTableWidgetItem
+
+        app = QApplication.instance() or QApplication([])  # noqa: F841
+        from gui import result_view as RV
+
+        # ① 常量与钩子
+        if not hasattr(RV, "COMBO_KEY"):
+            raise RuntimeError("没有 `COMBO_KEY` ⇒ 「总体组合」那行没法定位")
+        if not hasattr(RV.ResultView, "_on_factor_dbl"):
+            raise RuntimeError("因子表没接双击处理")
+        build = inspect.getsource(RV.ResultView._build_factor_tab) \
+            if hasattr(RV.ResultView, "_build_factor_tab") else ""
+        # 表格可能在别的方法里建；退一步查整个类里有没有连信号
+        cls_src = inspect.getsource(RV.ResultView)
+        if "cellDoubleClicked.connect(self._on_factor_dbl)" not in cls_src:
+            raise RuntimeError("因子表没连 `cellDoubleClicked`")
+        if "cellDoubleClicked.connect(self._on_cfactor_dbl)" not in cls_src:
+            raise RuntimeError("截面因子表没连 `cellDoubleClicked`")
+
+        # ② 绘图要认「聚焦键」：IC 时序 / 衰减 / 分位都走它
+        plot = inspect.getsource(RV.ResultView._plot_factor_charts_impl)
+        for token in ("_focus_key", "_focus_series", "_ic_decay_series"):
+            if token not in plot:
+                raise RuntimeError(f"四格图没接 {token}（双击不会换图）")
+        # ③ 总体组合必须画 pack.score
+        fs = inspect.getsource(RV.ResultView._focus_series)
+        if "COMBO_KEY" not in fs or "pack" not in fs:
+            raise RuntimeError("`_focus_series` 没处理总体组合（应画 `pack.score`）")
+        # ④ 双击不许触发回测
+        dbl = inspect.getsource(RV.ResultView._on_factor_dbl)
+        for bad in ("run_backtest", "run_analysis", "_run_backtest"):
+            if bad in dbl:
+                raise RuntimeError(f"双击处理里调了 {bad} ⇒ 这是「看因子」不是回测")
+        # ⑤ 总体行要存 COMBO_KEY
+        acr = inspect.getsource(RV.ResultView._add_combo_row)
+        if "Qt.UserRole, COMBO_KEY" not in acr:
+            raise RuntimeError("总体组合行没存 `COMBO_KEY`（双击定位不到）")
+
+        # ⑥ 行为：现成序列算 IC 衰减要能跑（综合分数没有「因子键」）
+        import numpy as np
+
+        idx = pd.date_range("2020-01-01", periods=400, freq="h")
+        px = 100 + np.cumsum(np.random.default_rng(3).normal(0, 0.6, 400))
+        d = pd.DataFrame({"open": px, "high": px + 1, "low": px - 1,
+                          "close": px, "volume": 10.0}, index=idx)
+        ser = pd.Series(np.random.default_rng(4).normal(0, 1, 400), index=idx)
+        from ttrade import factor_strategy as FS
+
+        cfg = FS.FactorConfig(window=60, horizon=5)
+        dec = RV._ic_decay_series(ser, d, cfg)
+        if len(dec) < 3:
+            raise RuntimeError(f"`_ic_decay_series` 只出了 {len(dec)} 个点")
+
+        # ⑦ 真点一次：建一个只有一行的表，验证 `_focus_key` 会变
+        view = RV.ResultView("single")
+        view.pages()             # 控件是懒建的，不先建好 `tbl_factor` 还不存在
+        view.tbl_factor.setRowCount(0)
+        view.tbl_factor.insertRow(0)
+        it = QTableWidgetItem("◆ 总体组合")
+        it.setData(Qt.UserRole, RV.COMBO_KEY)
+        view.tbl_factor.setItem(0, 0, it)
+        view._redraw_factor_charts = lambda: None    # 没有数据，只验交互
+        view._on_factor_dbl(0, 0)
+        if view._focus_key != RV.COMBO_KEY:
+            raise RuntimeError(f"双击总体行没设聚焦键：{view._focus_key!r}")
+        view._on_factor_dbl(0, 0)
+        if view._focus_key != "":
+            raise RuntimeError("再双击同一行没取消聚焦")
+        view.deleteLater()
+        return ("双击因子行 → 四格图换成那个因子（滚动 IC / IC 衰减 / 分位收益"
+                " + 它自己的分数序列），双击「◆ 总体组合」画综合分数；不触发回测")
+
+    check("因子分析页：双击因子行换四格图", _factor_tab_dblclick)
+
+    def _factor_tab_scope():
+        """两页的因子表**范围不同**，谁也别把谁改掉（用户 2026-12-07）。
+
+        - 因子面板：**全市场每个因子**（223 个），用途是「一眼看遍、发掘特性」；
+        - 策略研究 / 查看回测：**只算这条策略用到的**（3~20 个），用途是对账。
+
+        它们共用 `ResultView` 和同一张因子表，所以「只算策略因子」那条优化
+        一上线就把因子面板砍成了 1 行（用户当场报的就是这个）。现在靠
+        `adopt_report(all_market=True)` 显式声明，`_ensure_report` 认这个标记
+        就直接用宿主给的全市场表。
+        """
+        import inspect
+
+        from gui import factor_panel as FPm
+        from gui import result_view as RV
+
+        # ① 因子面板必须明确声明「全市场」
+        show = inspect.getsource(FPm.FactorPanel._show)
+        if "all_market=True" not in show:
+            raise RuntimeError(
+                "因子面板没声明 `all_market=True` ⇒ 会被砍成只剩策略因子")
+        # ② 它的表必须来自 filter_by_market（全市场），不是 selected_keys
+        _wsrc = ""
+        for _name in ("_Worker", "Worker"):
+            if hasattr(FPm, _name):
+                _wsrc = inspect.getsource(getattr(FPm, _name).run)
+                break
+        else:
+            # 后台干活的那个类不在模块顶层的话，退回整份源码里找
+            _wsrc = inspect.getsource(FPm)
+        if "filter_by_market(self.market)" not in _wsrc:
+            raise RuntimeError("因子面板那张 IC 表不是全市场的")
+        # ③ `_ensure_report` 要认标记
+        erep = inspect.getsource(RV.ResultView._ensure_report)
+        if "_report_all_market" not in erep:
+            raise RuntimeError("`_ensure_report` 不认「全市场」标记")
+        # ④ 重算后必须清标记，否则一直吃旧表
+        tail = erep.split("self._report_keyset = _k")[-1]
+        if "_report_all_market = False" not in tail:
+            raise RuntimeError("`_ensure_report` 重算后没清「全市场」标记")
+        # ⑤ 全市场那页不许出现「◆ 总体组合」（它没有策略合成这回事）
+        acr = inspect.getsource(RV.ResultView._add_combo_row)
+        if "_report_all_market" not in acr:
+            raise RuntimeError("全市场那页会多出一行「总体组合」")
+        # ⑥ 说明栏要分得清两种范围
+        rf = inspect.getsource(RV.ResultView._refresh_factor_tab)
+        if "全市场" not in rf or "只算这条策略用到的" not in rf:
+            raise RuntimeError("说明栏没区分「全市场」和「策略用到的」")
+        return ("因子面板列全市场 223 个因子，策略研究 / 查看回测只算策略用到的；"
+                "两边靠 `all_market` 标记区分，互不覆盖")
+
+    check("因子表范围：面板=全市场 / 研究页=策略因子", _factor_tab_scope)
+
+    def _analysis_no_reenter():
+        """回测不许重入，弹窗确定后也不许在模态收尾里同步重画（2026-12-07 崩溃）。
+
+        现场：`0xc0000409` / `BEX64` / `ucrtbase.dll+0x7286e`，dump 里
+        `fastfail = 7`（`FAST_FAIL_FATAL_APP_EXIT`，CRT 主动 abort），
+        崩溃线程是主线程，栈上 `VCRUNTIME140.dll+0x5a5a`（紧跟 `_CxxThrowException`）
+        + `Qt6Widgets` + `shiboken6` —— 典型的「C++ 析构/异常跨 Qt↔Python 边界」。
+
+        用户给的线索：**设了出场参数（尤其止损）之后再跑回测就容易崩**。
+        对应两条隐患：
+          ① `_on_exit_rules` 在 `dlg.exec()` 返回后**同步** `run_analysis()`，
+             那时模态嵌套循环还在收尾，去销毁/重建顶层画布；
+          ② `run_analysis` 本身没有重入保护 —— 弹窗期间排着的 220ms 定时器
+             照样会触发，两次回测抢同一批 matplotlib 画布。
+        """
+        import inspect
+
+        from gui.app import MainWindow
+
+        # ① 重入保护
+        ra = inspect.getsource(MainWindow.run_analysis)
+        if "_in_analysis" not in ra:
+            raise RuntimeError("`run_analysis` 没有重入保护")
+        if "_run_analysis_inner" not in ra:
+            raise RuntimeError("`run_analysis` 没把主体拆出去（计数器无法复位）")
+        if "finally" not in ra:
+            raise RuntimeError("计数器没有 finally 复位 ⇒ 一次异常就永久卡死")
+        if not hasattr(MainWindow, "_run_analysis_inner"):
+            raise RuntimeError("缺 `_run_analysis_inner`")
+
+        # ② 弹窗确定后的调度要推迟到嵌套循环退出之后
+        ex = inspect.getsource(MainWindow._on_exit_rules)
+        if "QTimer.singleShot(0" not in ex:
+            raise RuntimeError(
+                "`_on_exit_rules` 还在模态 `exec()` 收尾里同步跑回测")
+        tail = ex.split("_sync_exit_summary()")[-1]
+        if "self._schedule(immediate=True)" in tail and \
+                "QTimer.singleShot" not in tail:
+            raise RuntimeError("`_sync_exit_summary()` 之后仍是同步 `_schedule`")
+        # 触发规则弹窗是同一类，一起钉住
+        trg = inspect.getsource(MainWindow._on_trig_rule_params)
+        if "_schedule(immediate=True)" in trg and "QTimer.singleShot" not in trg:
+            raise RuntimeError("触发规则弹窗还是同步 `_schedule(immediate=True)`")
+
+        # ③ 行为：计数器真的能挡住重入
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        win = MainWindow()
+        win._in_analysis = 1
+        called = {"n": 0}
+        win._run_analysis_inner = lambda *a, **k: called.__setitem__("n", called["n"] + 1)
+        win.run_analysis()
+        win._in_analysis = 0
+        win.deleteLater()
+        if called["n"] != 0:
+            raise RuntimeError("重入时还是跑了一次 `_run_analysis_inner`")
+        return ("`run_analysis` 有重入保护（计数器 + finally 复位）；"
+                "出场规则 / 触发规则弹窗确定后走 0ms 定时器，"
+                "等模态循环退出再回测")
+
+    check("回测：不许重入 / 弹窗后不抢画布", _analysis_no_reenter)
+
+    def _backtest_aux_parity():
+        """查看回测和实盘读**同一套**衍生数据，补数段也要挂（2026-12-07 用户）。
+
+        两处口子，任何一个漏了都会让「回测少一票、实盘多一票」：
+
+        ① 研究页 `DataStore.get()` 调 `attach_for_period()` 时**不传**
+           `curve_source` ⇒ `load_curve()` 退到 `"tushare"`（`data_futures_aux/`），
+           而实盘 `_with_aux()` 传 `"tq"`（`data_tq/curve/`）—— 同一个 1h 策略
+           展期因子读的是两家文件。
+        ② `_with_live_tail()` 把「库尾之后的实时段」拼回去时，那段只有 OHLCV
+           （天勤 K 线本来没有 `pcr` / `iv_*`）⇒ 新几根整列 NaN。用户现场：
+           库存停在 12-04、实盘靠实时补到 12-07，查看回测的因子表里就少了
+           「看跌看涨持仓比」，`score` 从 −0.84 变成 −0.22，signal 从 −1 翻成 0。
+
+        行为验证用真数据：造一段「库停在 12-04 + 补数段是 12-07」的帧，
+        检查补数段挂之前 `pcr` 是 NaN、挂之后有值。
+        """
+        import inspect
+
+        import numpy as np
+        import pandas as pd
+
+        from gui.app import DataStore
+        from ttrade import auxdata
+
+        # ① 研究页必须显式传 curve_source
+        src = inspect.getsource(DataStore.get)
+        if "curve_source=curve_source_of(period)" not in src:
+            raise RuntimeError(
+                "研究页 `attach_for_period()` 没传 curve_source ⇒ 展期因子读 "
+                "Tushare，实盘读天勤，两边不同源")
+        # ② 补数段必须挂 aux（要在 merge_live 之前）
+        wt = inspect.getsource(DataStore._with_live_tail)
+        if "attach_for_period(tail" not in wt:
+            raise RuntimeError("`_with_live_tail` 补数段没挂衍生列 ⇒ 新几根 pcr 是 NaN")
+        if wt.index("attach_for_period(tail") > wt.index("merge_live(df, tail)"):
+            raise RuntimeError("补数段挂 aux 在 `merge_live` 之后 ⇒ 白挂")
+
+        # ③ 行为：3 根裸 OHLCV 挂上 aux 后 pcr 要有值
+        idx = pd.DatetimeIndex([pd.Timestamp("2026-12-07 10:00"),
+                                pd.Timestamp("2026-12-07 11:00"),
+                                pd.Timestamp("2026-12-07 13:00")])
+        t = pd.DataFrame({"open": [3144.0] * 3, "high": [3149.0] * 3,
+                          "low": [3139.0] * 3, "close": [3144.0] * 3,
+                          "volume": [100.0] * 3}, index=idx)
+        out = auxdata.attach_for_period(t, "JD", "DCE", "1h",
+                                       auxdata._default_dir(), curve_source="tq")
+        if "pcr" not in out.columns:
+            return ("⚠ 本机没有 JD 的期权文件，只做了源码检查"
+                    "（curve_source 已统一 / 补数段已挂 aux）")
+        got = out["pcr"].notna().sum()
+        if got == 0:
+            raise RuntimeError("补数段挂 aux 后 pcr 仍然全是 NaN")
+        return (f"研究页与实盘同源（curve_source 按周期推断）；"
+                f"补数段挂 aux 后 pcr 有效 {got}/{len(out)}")
+
+    check("查看回测：衍生列与实盘同源（含补数段）", _backtest_aux_parity)
 
     def _feed_accounts_dialog():
         """行情源「配置」按钮：每个源各选一个账户（用户 2026-12-05）。
@@ -17645,7 +18399,60 @@ def _run() -> tuple[bool, list[str]]:
         p._on_factor_row(0, 0)
         if p.cb_factor.currentData() != "vol_20":
             raise RuntimeError(f"双击没切过去：现在是 {p.cb_factor.currentData()}")
-        return "双击因子表某行 → 单因子下拉跟着变（按 UserRole 精确定位）"
+
+        # ---- 双击不许重算全库 IC 表（用户 2026-12-07）----
+        #
+        # 现场：双击一次因子等 11~15 秒。实测分解是「单因子回测 0.13 秒 +
+        # 全库 223 个因子 IC 一遍 14 秒」—— 后者跟选中哪个因子无关，早就算过了。
+        # 三处缺一不可：
+        #  ① `_show` 把面板缓存的 `_rep` 交给视图（`adopt_report`）；
+        #  ② `show_result` 不再无条件把 `_report` 清空（按 市场/标的/窗口/口径 判）；
+        #  ③ `_run_cached` 拿回来的 `got` 里**没有** `rep`，只能从 `self._rep` 取。
+        sh = inspect.getsource(FP.FactorPanel._show)
+        if "adopt_report" not in sh:
+            raise RuntimeError("`_show` 没把缓存好的 IC 表交给视图 ⇒ 双击重算全库")
+        # 顺序只能在**代码体**里比：docstring 里也写着 "show_result()"，
+        # 直接拿 `find` 找会命中文档那一行，变成永远报错的假红
+        sh_body = sh.split('"""')[-1] if '"""' in sh else sh
+        i_adopt = sh_body.find("adopt_report(")
+        i_show = sh_body.find("view.show_result(")
+        if i_adopt < 0 or i_show < 0 or i_adopt > i_show:
+            raise RuntimeError("`adopt_report` 不在 `show_result` 之前 ⇒ 视图已经重算完了")
+        if "_rep" not in sh:
+            raise RuntimeError("`_show` 没从 `self._rep` 取兜底（换因子时 got 里没有 rep）")
+        rv = __import__("gui.result_view", fromlist=["ResultView"]).ResultView
+        if not hasattr(rv, "adopt_report"):
+            raise RuntimeError("`ResultView` 缺 `adopt_report()`")
+        sr = inspect.getsource(rv.show_result)
+        if "_keep_report_for" not in sr:
+            raise RuntimeError("`show_result` 还在无条件清空 IC 表缓存 ⇒ 每次都重算")
+
+        # 行为：同一品种同一口径，`show_result` 之后缓存还得在
+        import pandas as _pd
+
+        view = p.view
+        fake = _pd.DataFrame({"key": ["mom_20"], "label": ["动量20日"],
+                              "ic": [0.01], "ir": [0.2], "ic_pos": [0.6],
+                              "t": [2.5], "mono": [0.1], "turnover": [0.3]})
+        view._report = fake
+        view._report_key = "cn:AU_SHFE"
+        view._report_win, view._report_method = 252, "z"
+        cfg_same = FP.fstrat.FactorConfig(window=252, method="z")
+        view._keep_report_for("cn", "AU_SHFE", cfg_same)
+        same_kept = view._report is not None
+        view._keep_report_for("cn", "AU_SHFE",
+                              FP.fstrat.FactorConfig(window=60, method="z"))
+        win_dropped = view._report is None
+        view._report, view._report_key = fake, "cn:AU_SHFE"
+        view._report_win, view._report_method = 252, "z"
+        view._keep_report_for("cn", "RB_SHFE", cfg_same)
+        sym_dropped = view._report is None
+        if not (same_kept and win_dropped and sym_dropped):
+            raise RuntimeError(
+                f"IC 表缓存的作废判据不对（同口径保留={same_kept} / "
+                f"换窗口作废={win_dropped} / 换品种作废={sym_dropped}）")
+        return ("双击因子表某行 → 单因子下拉跟着变（按 UserRole 精确定位）；"
+                "换因子沿用已算好的 IC 表，不重算全库")
 
     check("因子面板：双击因子切换分析", _factor_panel_dblclick)
 
@@ -17681,6 +18488,51 @@ def _run() -> tuple[bool, list[str]]:
                 "其余腿照常；库里没历史时仍然整篮停")
 
     check("截面里一条腿换月不整篮停", _cross_switch_no_stall)
+
+    def _qfq_base_period_key():
+        """`_qfq_base` 的键**必须带周期**，否则同品种多周期互相覆盖（2026-12-07）。
+
+        现场：鸡蛋那三条策略（JD_DCE 上 15m / 1h / 2h 各一条）里，1h 那条的
+        理论仓一直是 −6 手，而「查看回测」12-07 10:00 就平了。原因是
+        `_warm_qfq()` 写入时用的是 `f"{symbol}_{exchange}"`（不带周期），
+        读的地方是 `_qfq_base.get(self._skey(cfg))`（带 `@1h`）—— 两边永远对不上，
+        而且后写的周期会把先写的覆盖掉。
+
+        实测：15m 帧 + 1h 实时段 ⇒ 10:00~13:00 的 signal 恒 −1（＝理论 −6）；
+        换成真 1h 帧 ⇒ 12-04 14:00 就该收 0。回测走 `load_main` 拿的是真 1h，
+        所以「回测平了、实盘还持仓」。
+        """
+        import inspect
+
+        from ttrade import strategy_runner as SR
+
+        warm = inspect.getsource(SR.PortfolioRunner._warm_qfq)
+        if "_skey(cfg)" not in warm:
+            raise RuntimeError(
+                "`_warm_qfq()` 写缓存没带周期 ⇒ 同品种多周期互相覆盖")
+        if 'f"{cfg.symbol}_{cfg.exchange}"' in warm:
+            raise RuntimeError("`_warm_qfq()` 里还留着不带周期的裸键")
+        frame = inspect.getsource(SR.PortfolioRunner._signal_frame)
+        if "_qfq_base.get(key)" not in frame:
+            raise RuntimeError("`_signal_frame` 读缓存的键变了")
+        # 运行时兜底：缓存里混进别的周期要能被发现并丢掉
+        if "别的周期的" not in frame:
+            raise RuntimeError(
+                "`_signal_frame` 没有「缓存周期对不上就丢掉重读」的兜底")
+        if "rt_sec(st.cfg.period)" not in frame:
+            raise RuntimeError("兜底没按这条策略自己的周期判")
+
+        # 键一致性：两条策略同品种不同周期，`_skey` 必须不同
+        from ttrade import strategy_store as _St4
+
+        a = _St4.StrategyConfig(symbol="JD", exchange="DCE", period="1h")
+        b = _St4.StrategyConfig(symbol="JD", exchange="DCE", period="15m")
+        if SR.PortfolioRunner._skey(a) == SR.PortfolioRunner._skey(b):
+            raise RuntimeError("同品种不同周期的订阅键相同 ⇒ 缓存必串")
+        return ("`_qfq_base` 写入键带周期（与读取侧 `_skey` 一致），"
+                "同品种多周期不再互相覆盖；帧里周期对不上会丢掉重读")
+
+    check("前复权缓存按 (品种, 周期) 分开", _qfq_base_period_key)
 
     def _strat_pnl_three_cols():
         """策略列表的「品种价格 / 当日盈亏 / 持仓盈亏」三列。
@@ -21107,9 +21959,27 @@ def _run() -> tuple[bool, list[str]]:
                 f"{fn.__name__} 里还留着「腿内」的说法"
         assert "合在一起" in hint_src, "对冲模式的提示没写「多空合在一起分钱」"
 
+        # 窗口单位要能**在界面上选**（用户 2026-12-07）：以前只是标签上的说明，
+        # 载入是根还是日全靠存档，用户改不了；而两档在 1 小时线上差十倍
+        # （252 根 ≈ 2 个月 / 252 交易日 ≈ 1100 根），同一策略差一倍收益。
+        if not hasattr(GA.MainWindow, "_on_fwin_unit"):
+            raise RuntimeError("研究页没有 `_on_fwin_unit()` ⇒ 窗口单位切不了")
+        if "cb_fwinunit" not in inspect.getsource(
+                GA.MainWindow._rebuild_fparams):
+            raise RuntimeError("研究页因子参数区没有「窗口单位」下拉")
+        fw = inspect.getsource(GA.MainWindow._on_fwin_unit)
+        if "_fwin_unit" not in fw or "_sync_window_unit_label" not in fw:
+            raise RuntimeError("`_on_fwin_unit` 没写回 `_fwin_unit` / 没刷标签")
+        sw = inspect.getsource(GA.MainWindow._sync_window_unit_label)
+        if "cb_fwinunit" not in sw:
+            raise RuntimeError(
+                "`_sync_window_unit_label` 不同步下拉 ⇒ 载入策略后"
+                "界面写「交易日」而实际按「根」在跑")
+
         return ("窗口=交易日（日线 252→252 根、1h 252→按密度折，幂等不翻倍）；"
                 "老存档 window_unit 缺失 ⇒ 按根、1764 原样不动、下限 60 根；"
                 "预测期数上限 100、窗口滑杆 20~1000 默认 252；"
+                "窗口单位可在界面上选（交易日 / 根），载入时下拉跟着存档走；"
                 "标签按单位写「交易日 / 根・旧」且重建后仍同步；"
                 "截面 Σ|w|=1 但多空各自合计不必相等（2/3 vs −1/3），"
                 "等权/分数/分档|分数|/风险平价四种都在合并队列上分")

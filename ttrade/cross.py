@@ -1473,6 +1473,11 @@ class CrossReport:
     horizon: int = 5
     n_bars: int = 0
     error: str = ""
+    #: 每个因子**各自**的逐期截面 IC（键同 `table.index`，含 `__score__`）。
+    #: 给「双击因子表某一行看它自己的 IC 曲线」用（用户 2026-12-07）。
+    #: 算 `table` 的时候本来就逐因子算过一遍 `_row_ic`，这里一并留下来 ——
+    #: 不留的话界面要为了画一条线把整个截面再算一遍。
+    ic_series: dict = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -1550,6 +1555,9 @@ def factor_report(frames: dict[str, pd.DataFrame], keys: list[str],
 
     rows = []
     panels: dict[str, pd.DataFrame] = {}
+    #: 逐因子的截面 IC 序列（`table` 的每一行都留一份，含 `__score__`）。
+    #: 算 `table` 时本来就调过 `_row_ic`，顺手存下来给界面画曲线用
+    ics: dict = {}
     for spec in keys or []:
         if not factors.is_factor(spec):
             continue
@@ -1589,6 +1597,7 @@ def factor_report(frames: dict[str, pd.DataFrame], keys: list[str],
     table = []
     for key, label, panel in rows:
         ic = _row_ic(panel, fwd)
+        ics[key] = ic
         valid = ic.dropna()
         n = int(panel.notna().sum().sum())
         tot = int(panel.shape[0] * max(1, panel.shape[1]))
@@ -1626,7 +1635,8 @@ def factor_report(frames: dict[str, pd.DataFrame], keys: list[str],
         spread = (1.0 + (top - bot).fillna(0.0)).cumprod()
 
     return CrossReport(table=rep, ic=ic_score, quantile=qret, spread=spread,
-                       horizon=horizon, n_bars=int(len(score)))
+                       horizon=horizon, n_bars=int(len(score)),
+                       ic_series=ics)
 
 
 def vol_panel(frames: dict[str, pd.DataFrame], index) -> pd.DataFrame:

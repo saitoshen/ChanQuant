@@ -2585,6 +2585,42 @@ def run_rule_with_filter(
 
 
 # ---------------------------------------------------------------- 评估
+def combo_ic(df: pd.DataFrame, pack: ScorePack,
+             cfg: FactorConfig) -> dict:
+    """**这条策略总体**的 IC / ICIR —— 拿综合分数（`pack.score`）当唯一因子算。
+
+    和逐因子那张表的关键区别：逐因子表回答「每个因子单独有没有用」，
+    这里回答「把它们按策略的权重 / 定向 / 合成方式合起来之后，整体有没有用」。
+    多因子组合里单因子 IC 都不高、合起来却很像样（或反过来）时，
+    只有这一行能看出来。
+
+    口径和逐因子完全一致（`forward_return` + `ic_stats` + `bind_window`），
+    所以两边的 IC / ICIR 可以直接比大小，不会是两套尺子。
+
+    返回 `ic_stats()` 的字典，另加 `label`（给界面写行名用）。
+    """
+    fwd = M.forward_return(df, cfg.horizon)
+    c = bind_window(cfg, df.index)
+    score = getattr(pack, "score", None)
+    if score is None or not len(score):
+        return {}
+    s = pd.Series(score).astype(float)
+    # 分数可能带着 `fmat` 的索引（同一份 `df`），按索引对齐最稳
+    s = s.reindex(df.index)
+    st = dict(M.ic_stats(s, fwd, c.window))
+    # `ic_stats()` 不含单调性（它要分位收益作中间量），这里补一步，
+    # 好让「总览」那一行和其他因子的列**一一对上**，不是缺口
+    try:
+        q = M.quantile_returns(s, fwd, 5, c.window)
+        st["mono"] = M.monotonicity(q)
+    except Exception:                        # noqa: BLE001
+        st["mono"] = float("nan")
+    rows = len(pack.fmat.columns) if getattr(pack, "fmat", None) is not None else 0
+    st["label"] = f"总体组合（{rows} 个因子合成）" if rows else "总体组合"
+    st["n_factors"] = rows
+    return st
+
+
 def outcome_report(df: pd.DataFrame, pack: ScorePack, cfg: FactorConfig) -> pd.DataFrame:
     """对参与合成的因子出 IC/IR 表（与「因子分析」页同一套口径）。
 

@@ -119,6 +119,9 @@ from ttrade import (barclock, costs, factors, live_data, mlmodels, symbols_info,
 from ttrade import cross as cross_engine
 from ttrade import factor_strategy as fstrat
 from ttrade import replay
+# 崩溃取证：主线程「现在在干什么」。心跳栈平时只到 `exec()`，看不出死在
+# 回测的哪一步（2026-12-07 那次 0xc0000409 就卡在这儿）。只做一次字符串赋值
+from ttrade.crashlog import stage as _stage
 from ttrade import strategy_store as SStore
 from ttrade.tqsdk_symbols import contract_key
 from ttrade import strategy_templates as TPL
@@ -937,9 +940,19 @@ class DataStore:
                 # 判据只在 `auxdata.attach_for_period` 里有一份** —— 实盘的
                 # `_with_aux` 也走它，两边再也不会各挑一种对齐方式。
                 try:
-                    from ttrade.auxdata import attach_for_period
+                    from ttrade.auxdata import attach_for_period, curve_source_of
 
-                    df = attach_for_period(df, sym, ex, period, AUX_DIR)
+                    # 🔴 `curve_source` 必须显式传（2026-12-07）。
+                    #
+                    # 不传时 `load_curve()` 退到 `"tushare"`（`data_futures_aux/`），
+                    # 而实盘 `_with_aux()` 传的是 `"tq"`（`data_tq/curve/`）——
+                    # 同一个 1h 策略，研究页读一家、实盘读另一家，展期那十几个
+                    # 因子两边算出来的值根本不是一回事。
+                    #
+                    # 按周期推断（`curve_source_of`）本来就是「分钟周期走天勤」
+                    # 的既定口径，这里把它显式写出来，就和实盘同源了。
+                    df = attach_for_period(df, sym, ex, period, AUX_DIR,
+                                           curve_source=curve_source_of(period))
                 except Exception:
                     pass
         except Exception as exc:  # noqa: BLE001
@@ -969,6 +982,16 @@ class DataStore:
             return fn()
         except Exception:                              # noqa: BLE001
             return None
+
+    def fetch_tail(self, key: str, period: str, df):
+        """公开入口：借已有会话补「库尾 → 现在」那一段。
+
+        组合页的「查看回测」也要补（多品种 / 截面的每一腿都要），但那边不该
+        复制一份「取天勤主连符号 → `get_kline_serial` → 对齐列」的逻辑：两处
+        各写一遍，口径迟早分叉（一边补 `volume` 一边忘了 `close_oi`）。
+        这里只是 `_fetch_tail` 的转发，补不到返回 None，调用方保留本地帧。
+        """
+        return self._fetch_tail(key, period, df)
 
     def _fetch_tail(self, key: str, period: str, df):
         """第 ② 层：借已有会话补「库尾 → 现在」那一段（结果缓存 60 秒）。
@@ -1030,6 +1053,25 @@ class DataStore:
                 tail = self._fetch_tail(key, period, df)
             if tail is None or not len(tail) or tail.index[-1] <= df.index[-1]:
                 return df
+            # 🔴 补数段也必须挂衍生列（2026-12-07 用户）。
+            #
+            # `_fetch_tail()` 只取 OHLCV（天勤 K 线本来就没有 `pcr` / `iv_*`），
+            # 拼上去之后新那几根**整列 NaN** ⇒ `filter_available(min_obs=60)`
+            # 把它当「这个数据上没有该因子」直接剔除 ⇒ 回测少一票，和实盘算的
+            # 不是同一条策略。用户现场：库里停在 12-04、实盘靠实时补到 12-07，
+            # 查看回测的因子表里就少了「看跌看涨持仓比」。
+            #
+            # 补数段只有库尾之后几根，挂 aux 很便宜；挂不上就原样拼（宁可少一票
+            # 也不让页面打不开），但绝不把补数段单独丢掉 —— 那样又回到「回测
+            # 停在旧库尾」的老问题。
+            sym, _, ex = str(key).rpartition("_")
+            try:
+                from ttrade.auxdata import attach_for_period, curve_source_of
+
+                tail = attach_for_period(tail, sym, ex, period, AUX_DIR,
+                                         curve_source=curve_source_of(period))
+            except Exception:                    # noqa: BLE001
+                pass
             out = tqlive.merge_live(df, tail)
             return out if out is not None and len(out) else df
         except Exception:                        # noqa: BLE001
@@ -1550,6 +1592,9 @@ class MainWindow(QMainWindow):
         self.fparam_widgets: dict[str, QWidget] = {}
         self.fparam_scales: dict[str, int] = {}
         self._pending = False
+        # `run_analysis` 的重入计数（0 = 没在算）。见那个函数开头的注释：
+        # 定时器会在弹窗的嵌套事件循环里触发，两次回测抢同一批画布会崩在 C 层
+        self._in_analysis = 0
         # 灌配置期间掐掉回测调度。「加载策略」和启动恢复都走它 —— 有些策略
         # 跑一遍要几分钟，用户只是想把参数摆到界面上改一改
         self._quiet_load = False
@@ -1641,6 +1686,8 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.trade_page)
         self.portfolio_page = PortfolioPage(
             loader=self._load_bars,
+            # 「查看回测」多品种 / 截面逐腿补「库尾 → 现在」用（和单品种同一条路）
+            tail=self._load_tail,
             # 组合页的「设置参数」要能改品种，得知道每个市场有哪些标的。
             # 递函数而不是快照：切页 / 补数据之后清单会变
             universe=lambda mk: [it for it in self.stores[mk].items]
@@ -1856,6 +1903,19 @@ class MainWindow(QMainWindow):
         if store is None:
             return None
         return store.get(key, period or PERIOD_1D)
+
+    def _load_tail(self, market: str, key: str, period: str, df):
+        """给「策略交易和组合」补「库尾 → 现在」：和单品种同一条路。
+
+        🔴 单品种的「查看回测」一直有补数（`DataStore.get` 里就接了
+        `_with_live_tail` / `_fetch_tail`），多品种和截面没有 —— 于是同一页上
+        净值跑到了今天、K 线却停在库里最后一根（用户 2026-12-07）。
+        这里把同一个 `fetch_tail` 递给组合页，让它逐腿补，口径不另开一套。
+        """
+        store = self.stores.get(market)
+        if store is None or not hasattr(store, "fetch_tail"):
+            return None
+        return store.fetch_tail(key, period or PERIOD_1D, df)
 
     def _agent_config(self, p: dict, note: str = ""):
         """把 Agent 的动作块翻成一份配置。翻不出来返回 `(None, 原因)`。
@@ -4959,7 +5019,19 @@ class MainWindow(QMainWindow):
                 == [[2.0, 2.0], [4.0, 1.2], [6.0, 0.8]])
         self.exit_cfg = {} if dflt else dict(vals)
         self._sync_exit_summary()
-        self._schedule(immediate=True)
+        # 🔴 不能在这里同步 `_schedule(immediate=True)`（2026-12-07 崩溃）。
+        #
+        # 此刻还在 `dlg.exec()` 的**模态嵌套事件循环**里：`accept()` 只是标记退出，
+        # 对话框的窗口还没销毁、Qt 的内部状态还没回到外层循环。这时候直接
+        # 跑一遍回测 + 重画 matplotlib，等于「在模态收尾途中销毁/重建顶层控件」——
+        # 现场 dump 是 `fastfail=7`（CRT 主动 abort），栈上
+        # `VCRUNTIME140.dll+0x5a5a`（紧跟 `_CxxThrowException`）+ `Qt6Widgets` +
+        # `shiboken6`，正是「C++ 析构/异常跨 Qt↔Python 边界」那一类。
+        #
+        # 改成一个**0ms 单次定时器**：它排在当前这一轮事件的末尾，等这次
+        # `exec()` 彻底返回、模态循环退出之后才跑。用户感知不出差别（本来就是
+        # 关掉窗口才看到图），但崩溃窗口没了。
+        QTimer.singleShot(0, lambda: self._schedule(immediate=True))
 
     def _sync_exit_summary(self) -> None:
         from gui.exit_dialog import summarize
@@ -5056,7 +5128,8 @@ class MainWindow(QMainWindow):
         else:
             self.trig_rule_params[key] = vals
         self._sync_trigger_src()
-        self._schedule(immediate=True)
+        # 同 `_on_exit_rules`：别在模态 `exec()` 的收尾里同步跑回测 + 重画图
+        QTimer.singleShot(0, lambda: self._schedule(immediate=True))
 
     def _on_model_changed(self) -> None:
         self._schedule(immediate=True)
@@ -5111,6 +5184,12 @@ class MainWindow(QMainWindow):
         self.chk_ml_pool.setVisible(is_ml)
         # 方向口径对 ML 没意义：模型自己学方向和权重，orient 根本不参与
         self.cb_forient.setVisible(not is_ml)
+        # 标准化口径对「因子过滤」同样管用：过滤也是拿因子分数去否决 / 延后
+        # 规则信号，分数按 z 还是按分位算，直接决定门槛有多难触发。以前只在
+        # 因子策略下摆着，规则 + 过滤时因子块都出来了、唯独口径藏着，配置里
+        # 存的 `method` 载回来也看不见 —— 用户只能以为「过滤没读出来」。
+        # ML 不看它（模型自己标准化，见 `factor_strategy`）
+        self.cb_fmethod.setVisible(not is_ml)
         if hasattr(self, "box_sparse"):
             self.box_sparse.setVisible(is_ml and self.family == FAMILY_FACTOR)
             # 参数区的显隐跟着勾选框走。恢复配置时是 blockSignals 之后 setChecked
@@ -5390,6 +5469,28 @@ class MainWindow(QMainWindow):
                 self.fparam_box, self.fparam_widgets, self.fparam_scales,
                 pname, label, lo, hi, step, default,
             )
+        # 🔴 窗口单位**做成一档可选的下拉**（用户 2026-12-07）：
+        #
+        # 以前它只是标签上的说明 —— 从策略库载入是「根」还是「交易日」全靠
+        # `_apply_factor_cfg` 认存档，界面上**改不了**。可同一个 `window=252`
+        # 在两档下差十倍（1 小时：252 根≈2 个月 / 252 交易日≈1100 根），
+        # 实测同一份因子策略：根 → +105.62% / 324 笔；交易日 → +205.78% / 298 笔。
+        # 而因子面板那边是按交易日算的，两边对不上就是这个字段。
+        self.cb_fwinunit = QComboBox()
+        self.cb_fwinunit.addItem("交易日", "day")
+        self.cb_fwinunit.addItem("根（旧口径）", "bar")
+        self.cb_fwinunit.setToolTip(
+            "「标准化窗口」那个数的单位。\n\n"
+            "交易日：252 = 一年。换到分钟周期会自动折算根数。\n"
+            "根：252 = 最近 252 根 bar（1 小时上约 2 个月）。\n\n"
+            "🔴 两档在分钟周期上差十几倍。3.9.12 之前存的策略是「根」——\n"
+            "载入时会自动落到这一档，数字原样不动；新建的默认「交易日」。\n"
+            "改这一档等于换了一条策略（同一个 252 表示的时长完全不同）。")
+        self.cb_fwinunit.setCurrentIndex(
+            0 if str(getattr(self, "_fwin_unit", "day")) != "bar" else 1)
+        self._fwin_sel = self.cb_fwinunit
+        self.cb_fwinunit.currentIndexChanged.connect(self._on_fwin_unit)
+        self.fparam_box.addWidget(self.cb_fwinunit)
         # 重建会把标签换成 `FACTOR_PARAMS` 里那句默认文案，这里补一次：
         # 载入的是老策略就得立刻显示「（根・旧）」，不能等下一次载入
         self._sync_window_unit_label()
@@ -5535,9 +5636,19 @@ class MainWindow(QMainWindow):
             cost_profile=(self.cb_cost.currentData() or "") if self.market == "cn" else "",
             # 多品种勾选：不管当前是哪个策略族都要存。以前只有截面存了
             # （`cross_symbols`），规则 / 因子族的多品种清单存盘后直接丢了，
-            # 重开一份 78 个品种的策略只剩 1 个品种
-            multi_symbols=list(self.sym_pick.selected()) if hasattr(self, "sym_pick") else [],
-            cross_symbols=list(self.sym_pick.selected()) if hasattr(self, "sym_pick") else [],
+            # 重开一份 78 个品种的策略只剩 1 个品种。
+            #
+            # 🔴 **只勾 1 个不算多品种**（用户 2026-12-07）：勾选面板里留着一个
+            # 品种时，回测走的是「单品种」那条路、用的是上面 `cb_symbol` 那个
+            # 标的；但存盘如果把它写进 `multi_symbols`，`StrategyConfig.symbols`
+            # 属性**优先返回 multi_symbols** ⇒ 存进库的品种和界面上正在跑的不是
+            # 同一个。用户原话：「存入策略库的品种和在策略研究页的品种会不一致」。
+            # 判据和 `_multi_symbols()` 完全一致（<2 就当单品种），两边必须同一套，
+            # 否则「存的」和「跑回测的」又会分叉。
+            multi_symbols=self._multi_symbols(),
+            # 截面族的池子是另一件事：它在研究页按勾选算腿数，1 个也照存
+            cross_symbols=(list(self.sym_pick.selected())
+                           if hasattr(self, "sym_pick") else []),
             cross_mode=self._cross_mode(),
             cross_rebalance=int(self.sp_cross_reb.value()),
             cross_rebalance_unit=self._cross_reb_unit(),
@@ -5833,6 +5944,20 @@ class MainWindow(QMainWindow):
             self.tbl_fmulti.blockSignals(False)
         self._sync_single_period()
 
+    def _on_fwin_unit(self, _i: int = 0) -> None:
+        """用户手动换窗口单位。
+
+        **数字不动，只换解释**：252 根 ↔ 252 交易日是两条完全不同的策略，
+        悄悄乘 24 等于替用户改参数。想「同一段时长」的人自己改数字，
+        标签会立刻跟着说实话（见 `_sync_window_unit_label`）。
+        """
+        cb = getattr(self, "cb_fwinunit", None)
+        if cb is None:
+            return
+        self._fwin_unit = "bar" if str(cb.currentData() or "day") == "bar" else "day"
+        self._sync_window_unit_label()
+        self._schedule()
+
     def _sync_window_unit_label(self) -> None:
         """把「标准化窗口」那一行的单位写清楚：交易日 / 根（旧口径）。
 
@@ -5841,6 +5966,16 @@ class MainWindow(QMainWindow):
         """
         sld = (getattr(self, "fparam_widgets", {}) or {}).get("window")
         lbl = getattr(sld, "_label", None) if sld is not None else None
+        # 下拉框也跟着存档走：载入策略时 `_fwin_unit` 已被 `_apply_factor_cfg`
+        # 改掉，不同步的话界面上写着「交易日」而实际按「根」在跑
+        cb = getattr(self, "cb_fwinunit", None)
+        if cb is not None:
+            want = "bar" if str(getattr(self, "_fwin_unit", "day")) == "bar" else "day"
+            j = cb.findData(want)
+            if j >= 0 and cb.currentIndex() != j:
+                cb.blockSignals(True)
+                cb.setCurrentIndex(j)
+                cb.blockSignals(False)
         if lbl is None:
             return
         if str(getattr(self, "_fwin_unit", "day")) == "bar":
@@ -6429,6 +6564,29 @@ class MainWindow(QMainWindow):
         )
 
     def run_analysis(self, df_override: pd.DataFrame | None = None) -> None:
+        # 🔴 重入保护（2026-12-07）。`run_analysis` 有三条进入口：
+        # `_deferred_run` 的 220ms 定时器、`_schedule(immediate=True)`、
+        # 以及实时推送。其中定时器是在 Qt 事件循环里跑的，而弹窗的
+        # `exec()` 会开**嵌套循环** —— 那期间排着的定时器照样会触发。
+        # 两次回测同时操作同一批 matplotlib 画布 / 同一个 `ResultView`，
+        # 就是「C++ 层崩、Python 抓不到」那种现场（dump: fastfail=7）。
+        #
+        # 用**计数器**而不是布尔：`_finish` 里还会同步回调一次（规则策略那条
+        # 路），布尔会在自己内部把自己挡掉。
+        if getattr(self, "_in_analysis", 0):
+            # 正在算就只记一笔，等这次算完由 `_pending` 那一轮接手
+            self._pending = True
+            return
+        self._in_analysis = 1
+        try:
+            self._run_analysis_inner(df_override)
+        finally:
+            self._in_analysis = 0
+
+    def _run_analysis_inner(self, df_override: pd.DataFrame | None = None) -> None:
+        # 崩溃取证：进来先记一笔，崩在取数 / 算信号 / 画图哪一段都能看出来
+        _stage(f"回测-准备（{self.cb_symbol.currentData() or '-'} "
+               f"{self._period()} {self.family}）")
         # 上一批多品种还在后台跑的话先叫停：新一轮一起手它就过时了，
         # 不叫停的话它跑完还会把图抢回去
         self._drop_stale_multi()
@@ -6454,10 +6612,12 @@ class MainWindow(QMainWindow):
         # 截面策略和多品种回测都是「一批品种 → 一条组合净值」，和单品种那条
         # K 线路径完全不是一回事，先分出去
         if self.family == FAMILY_CROSS:
+            _stage("回测-截面策略")
             self._run_cross()
             return
         syms = self._multi_symbols()
         if syms:
+            _stage(f"回测-多品种（{len(syms)} 个）")
             self._run_multi(syms)
             return
         self._show_single_view()
@@ -6467,6 +6627,7 @@ class MainWindow(QMainWindow):
         period = self._period()
         # 实时推送时由调用方把「本地历史 + 实时段」拼好的表递进来，
         # 否则从本地仓库读。
+        _stage(f"回测-读行情（{skey} {period}）")
         df = df_override if df_override is not None else self.store.get(skey, period)
         if df is None or df.empty:
             why = getattr(self.store, "last_error", "")
@@ -6531,9 +6692,11 @@ class MainWindow(QMainWindow):
 
         need_factor = (self.family == FAMILY_FACTOR) or self._filter_active()
         if not need_factor:
+            _stage(f"回测-规则策略出结果（{self.cb_strategy.currentData() or '-'}）")
             self._finish(rule_signal_df=base_df,
                          label=STRATEGIES[self.cb_strategy.currentData()].label
                          + ("（反向）" if self._rule_reverse() else ""))
+            _stage("")
             return
 
         keys = self._selected_factor_keys()
@@ -7309,6 +7472,8 @@ class MainWindow(QMainWindow):
         self._cancel_factor_worker()
         self._f_seq += 1
         seq = self._f_seq
+        # 崩在这里时能从心跳看出「在等因子计算」，而不是只看到 `exec()`
+        _stage(f"回测-因子计算中（{len(keys)} 因子 / {self.factor_mode}）")
 
         worker = FactorWorker(df, self.factor_mode, keys, cfg, rule_signal,
                               extra=extra, base_period=base_period)
@@ -7370,7 +7535,11 @@ class MainWindow(QMainWindow):
         if self._closing or seq != self._f_seq or seq == self._f_applied:
             return              # 关窗中 / 过期 / 已落地
         self._f_applied = seq
-        self._apply_outcome(out, None)
+        _stage("回测-因子结果落地画图")
+        try:
+            self._apply_outcome(out, None)
+        finally:
+            _stage("")
 
     def _on_factor_failed(self, msg: str) -> None:
         seq = int(getattr(self.sender(), "seq", -1))
@@ -7440,11 +7609,14 @@ class MainWindow(QMainWindow):
         self.factor_outcome = None
         self.df_sig = rule_signal_df
         self._strategy_label = label
+        _stage("回测-规则策略跑净值")
         self.res = run_backtest(rule_signal_df, self.cfg, label=label)
         self.bh = buy_and_hold(self.df_raw, self.cfg)
+        _stage("回测-规则策略画图")
         self.view.show_result(self.df_sig, self.df_raw, self.res, self.bh,
                               self._view_ctx(label))
         self._publish_result()
+        _stage("")
 
     def _apply_outcome(self, out: fstrat.FactorOutcome, rule_signal) -> None:
         """因子计算完成后的统一收尾。"""
@@ -7458,8 +7630,10 @@ class MainWindow(QMainWindow):
             rlabel = STRATEGIES[self.cb_strategy.currentData()].label
             label = f"{rlabel} + 因子过滤（{out.pack.label}）"
         self._strategy_label = label
+        _stage("回测-因子策略跑净值")
         self.res = run_backtest(out.df, self.cfg, label=label)
         self.bh = buy_and_hold(self.df_raw, self.cfg)
+        _stage("回测-因子策略画图")
         self.view.show_result(self.df_sig, self.df_raw, self.res, self.bh,
                               self._view_ctx(label))
 
@@ -7473,6 +7647,7 @@ class MainWindow(QMainWindow):
                 f"所选因子在当前标的没有任何可用值（{why}），因此不会产生信号"
             )
         self._publish_result()
+        _stage("")
 
     # ---------------------------------------------------------- 实时行情
     def _wire_live(self) -> None:

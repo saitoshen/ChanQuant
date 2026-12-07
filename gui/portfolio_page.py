@@ -1665,10 +1665,16 @@ class EditDialog(QDialog):
                 self.sp_params[name] = sp
                 form.addRow(param_label(spec, name), sp)
         elif cfg.family == "factor":
-            form.addRow(_hint(
-                "因子策略的参数（窗口 / 阈值 / 因子）请在「策略研究」页调好，"
-                "再存入策略库、重新加入组合"
-            ))
+            # 因子策略以前这里只有一句「去研究页调」—— 于是「标准化口径」
+            # （z-score / 分位）和进场阈值在实盘这一侧**完全没有入口**：
+            # 实盘引擎按 `factor_cfg` 里的 `method` / `entry_z` 出信号，用户在
+            # 这一页看不到也改不了，只能回研究页重调、存库、再整条重加。
+            # 窗口和因子清单仍然留在研究页（那边要看因子表才选得准）
+            self._build_factor_params(cfg, form)
+        else:
+            # 非因子族：明确清空，`getattr` 兜不住上一个框残留的属性
+            self.cb_method = None
+        self._build_timing_factor_params(cfg, form)
 
         # ---- 截面策略参数（两步）----
         # 2026-11-24 用户报「同一份配置，组合页和研究页两个结果」之后补的。
@@ -2193,6 +2199,9 @@ class EditDialog(QDialog):
         # 截面两步的专科参数（筛池 / 跨周期 / 腿数 / 分配范围）。不在这一页的
         # 策略没有这些控件，`_apply_cross` 自己会跳过
         self._apply_cross(cfg)
+        # 因子那一侧的标准化口径 / 进场阈值（因子族 + 截面时序腿）
+        self._apply_factor_params(cfg)
+        self._apply_timing_factor_params(cfg)
 
         if self.pick is not None:
             picked = [k for k in self.pick.selected() if k]
@@ -2205,6 +2214,174 @@ class EditDialog(QDialog):
                 # 会一直返回它，之后改了 `symbol` 也不生效
                 cfg.multi_symbols = list(picked) if len(picked) >= 2 else []
 
+    # ---- 因子口径（z-score / 分位）与阈值 ------------------------------
+    #
+    # 实盘引擎出信号读的是 `factor_cfg` 里的 `method` / `entry_z` / `exit_z`
+    # （见 `ttrade/replay.factor_config`）。这一页以前一个入口都没有：
+    # 用户要看「这条策略到底按 z 还是按分位算分」，只能回研究页翻。
+    #
+    # 控件只在需要时存在（`cb_method is None` = 这条策略没有这一组），
+    # `_apply_*` 见 None 就跳过 —— 截面 / 规则族不该被写进一份空配置。
+
+    @staticmethod
+    def _cfg_num(fc: dict, key: str, default: float) -> float:
+        try:
+            v = float((fc or {}).get(key, default))
+        except (TypeError, ValueError):
+            return float(default)
+        return float(default) if v != v else v          # NaN 也回默认
+
+    def _build_factor_common(self, fc: dict, form, p: str = "") -> None:
+        """口径 + 进场 / 离场阈值。因子族和截面时序腿共用。
+
+        `p` 是属性名前缀：因子族用空串（`cb_method` / `sp_entry_z`），截面
+        时序腿用 `"t"`（`cb_tmethod` / `sp_tentry_z`）。两套控件同时可能出现在
+        同一张表里，共用 `self.` 上的同名槽位会互相覆盖。
+        """
+        from gui.app import FACTOR_PARAMS
+
+        cb = QComboBox()
+        # 文案和研究页**逐字一致**：两边说的不是一回事的话，用户会以为自己
+        # 切错了版本。`rank` 那一档在引擎里叫分位
+        for text, val, tip in (
+            ("z-score（±4 截断）", "z",
+             "减去窗口均值、除以标准差，再按 ±4 截断。动量 / 波动这类接近正态"
+             "的因子用它。"),
+            ("分位（±4 映射）", "rank",
+             "同一窗口内的排名映射到 ±4（中位 0、最高 +4、最低 −4）。\n"
+             "对极端值免疫，代价是丢掉幅度（涨 2% 和涨 20% 可能同一档）。\n\n"
+             "⚠ 阈值不等价：z 的 1.0 ≈ 84 分位，分位的 1.0 只有 62.5 分位。\n"
+             "想保持同样的交易频率，切到分位后阈值要放大到 2~2.5 倍。"),
+        ):
+            cb.addItem(text, val)
+            cb.setItemData(cb.count() - 1, tip, Qt.ToolTipRole)
+        cb.setToolTip(
+            "分数怎么标准化 —— 直接决定「同一个进场阈值有多难触发」。\n"
+            "改它等于换了一套阈值语义，进场 / 离场阈值要跟着看一遍。")
+        i = cb.findData(str(fc.get("method") or "z"))
+        cb.setCurrentIndex(max(0, i))
+        setattr(self, f"cb_{p}method", cb)
+        form.addRow("标准化口径", cb)
+
+        # 窗口单位：**实盘出信号也读它**（`FactorConfig.window_unit` 决定
+        # `window=252` 是 252 根还是 252 个交易日）。两档在 1 小时线上差十倍：
+        # 252 根 ≈ 2 个月、252 交易日 ≈ 1100 根。实测同一份因子策略
+        # 根 → +105.62% / 324 笔、交易日 → +205.78% / 298 笔。
+        # 以前这一页也没有入口，实盘跑的和研究页看到的可能根本不是一条策略。
+        wu = QComboBox()
+        for text, val, tip in (
+            ("交易日", "day", "252 = 一年。换到分钟周期会自动折算根数。"),
+            ("根（旧口径）", "bar",
+             "252 = 最近 252 根 bar（1 小时上约 2 个月）。\n"
+             "3.9.12 之前存的策略是这一档。"),
+        ):
+            wu.addItem(text, val)
+            wu.setItemData(wu.count() - 1, tip, Qt.ToolTipRole)
+        wu.setToolTip(
+            "「标准化窗口」那个数的单位 —— 实盘信号按它折算，改了下一根就生效。\n"
+            "和研究页是同一个字段（`factor_cfg.window_unit`），存库 / 导入导出都跟着走。")
+        j = wu.findData("bar" if str(fc.get("window_unit") or "day") == "bar" else "day")
+        wu.setCurrentIndex(max(0, j))
+        setattr(self, f"cb_{p}wunit", wu)
+        form.addRow("窗口单位", wu)
+
+        spins: dict[str, QDoubleSpinBox] = {}
+        # 键必须是 `factor_cfg` 里的字段名（`FACTOR_PARAMS` 按它取量程），
+        # 括号里那句只是标签。写成 `("entry_z", "进场阈值")` 这种反过来的顺序，
+        # `FACTOR_PARAMS.get` 取不到就一路落到默认 1.0，而控件照样摆在界面上
+        # —— 看起来完全正常，存盘时把用户调过的 2.2 换成 1.0（自检踩到过）。
+        for key, tip in (
+            ("entry_z",
+             "分数越过它才开仓：> 阈值开多，< −阈值开空。"),
+            ("exit_z",
+             "分数回落到它以内就平仓。可以取负：−1 = 要反向跌到 −1 才平，"
+             "中间那段「方向已不对但还没坐实」照样拿着。"),
+        ):
+            label, lo, hi, step, default = FACTOR_PARAMS.get(
+                key, (key, 0.1, 3.0, 0.1, 1.0))
+            sp = QDoubleSpinBox()
+            sp.setDecimals(2)
+            sp.setRange(float(lo), float(hi))
+            sp.setSingleStep(float(step))
+            sp.setValue(self._cfg_num(fc, key, default))
+            sp.setToolTip(tip)
+            setattr(self, f"sp_{p}{key}", sp)
+            spins[key] = sp
+            form.addRow(label, sp)
+        # 迟滞：离场阈值高过进场阈值的话，分数刚过线就同时满足出场条件，
+        # 每根 bar 都在开平之间抖。研究页是拿滑杆上限堵死的，这里同理
+        se, sx = spins["entry_z"], spins["exit_z"]
+
+        def _tie(v, _sx=sx):
+            cap = min(float(_sx.maximum()), float(v) - 0.05)
+            _sx.setMaximum(max(float(_sx.minimum()), cap))
+
+        se.valueChanged.connect(_tie)
+        _tie(se.value())
+        form.addRow(_hint(
+            "这两个阈值和「策略研究」页是同一份参数，实盘 / 回测同时生效。"
+            "窗口和因子清单仍在研究页（那边要看因子表才选得准）。"))
+
+    def _build_factor_params(self, cfg, form) -> None:
+        fc = dict(getattr(cfg, "factor_cfg", None) or {})
+        form.addRow(_hint("因子参数（实盘与回测同时生效）"))
+        self._build_factor_common(fc, form, "")
+
+    def _apply_factor_params(self, cfg) -> None:
+        """口径 / 窗口单位 / 阈值写回 `factor_cfg`。
+
+        **只改这几项**，其余字段原样保留 —— 整份盖掉会把窗口数值、因子周期、
+        出场规则一起冲了（那些还在研究页管）。
+        """
+        cb = getattr(self, "cb_method", None)
+        if cb is None or str(getattr(cfg, "family", "")) != "factor":
+            return
+        fc = dict(getattr(cfg, "factor_cfg", None) or {})
+        fc["method"] = cb.currentData() or "z"
+        wu = getattr(self, "cb_wunit", None)
+        if wu is not None:
+            fc["window_unit"] = "bar" if str(wu.currentData()) == "bar" else "day"
+        fc["entry_z"] = float(self.sp_entry_z.value())
+        fc["exit_z"] = float(self.sp_exit_z.value())
+        cfg.factor_cfg = fc
+
+    def _timing_fc(self, cfg) -> dict | None:
+        """截面「选品种」模式下时序腿的因子配置；用不着就 None。
+
+        对冲模式没有单腿进出场（研究页 `_rebuild_fparams` 是同一判据），摆上去
+        只会让人以为调了有用。
+        """
+        if str(getattr(cfg, "family", "")) != "cross":
+            return None
+        if str(getattr(cfg, "cross_mode", "hedge") or "hedge") != "select":
+            return None
+        if str(getattr(cfg, "timing_family", "rule") or "rule") != "factor":
+            return None
+        return dict(getattr(cfg, "timing_factor_cfg", None) or {})
+
+    def _build_timing_factor_params(self, cfg, form) -> None:
+        fc = self._timing_fc(cfg)
+        self.cb_tmethod = None
+        self.sp_tentry_z = None
+        self.sp_texit_z = None
+        if fc is None:
+            return
+        form.addRow(_hint("时序腿因子参数（选品种后按它进场 / 离场）"))
+        self._build_factor_common(fc, form, "t")
+
+    def _apply_timing_factor_params(self, cfg) -> None:
+        cb = getattr(self, "cb_tmethod", None)
+        if cb is None or self._timing_fc(cfg) is None:
+            return
+        fc = dict(getattr(cfg, "timing_factor_cfg", None) or {})
+        fc["method"] = cb.currentData() or "z"
+        wu = getattr(self, "cb_twunit", None)
+        if wu is not None:
+            fc["window_unit"] = "bar" if str(wu.currentData()) == "bar" else "day"
+        fc["entry_z"] = float(self.sp_tentry_z.value())
+        fc["exit_z"] = float(self.sp_texit_z.value())
+        cfg.timing_factor_cfg = fc
+
 
 # ------------------------------------------------------------------ 页面
 
@@ -2215,11 +2392,15 @@ class PortfolioPage(QWidget):
     # 补完数据要让主窗口把 DataStore 的缓存丢掉，否则这一页还在用补之前那份
     data_updated = Signal()
 
-    def __init__(self, loader=None, parent=None, universe=None) -> None:
+    def __init__(self, loader=None, parent=None, universe=None, tail=None) -> None:
         super().__init__(parent)
         # loader(market, key, period) -> DataFrame | None。主窗口把它的 DataStore
         # 递进来 —— 这一页自己不该再扫一遍数据目录（那是几秒钟的事）。
         self._loader = loader
+        # tail(market, key, period, df) -> DataFrame | None。「库尾 → 现在」那段：
+        # 借已有会话补最新 K 线，和单品种回测用的是同一个 `DataStore.fetch_tail`。
+        # 没接（脚本 / 自检）就只拼引擎推过的实时段，图停在库尾，不报错。
+        self._tail = tail
         # universe(market) -> list[dict]。改品种要用：设置参数里那个勾选面板得知道
         # 这个市场有哪些品种。和 loader 一样由主窗口递进来，这一页不自己扫盘
         self._universe = universe
@@ -4105,6 +4286,15 @@ class PortfolioPage(QWidget):
         单品种：`base` 是一份 DataFrame，沿用 `_live_sid` 那条老路。
         多品种 / 截面：`base` 是 `{品种: 行情}`（`payload[0]`），逐品种找正在
         跑的子策略 sid 要 K 线；没启动时也不报错，图就停在库里最后一根。
+
+        🔴 **没启动也必须把历史补到最新**（用户 2026-12-07：「多品种和截面对冲
+        的 K 线与信号不见了，交易记录和 K 线也没有补历史到最新；单品种有」）。
+
+        原来这里只在 `ctl.running` 时才去要 K 线 —— 而策略没启动时，多品种 /
+        截面的图就停在**库里最后一根**上（分钟库经常是几天前的），单品种却还有
+        `_poll_live` 之外的那条补数路。同一个页面上「净值更新到最新、K 线停在
+        上周」，看起来就像 K 线页坏了。所以启动计时器前先主动补一次；补不到
+        （没登录 / 没库尾）就安静留着，和以前一样。
         """
         self._live_timer.stop()
         self._live_cfg = cfg
@@ -4130,7 +4320,83 @@ class PortfolioPage(QWidget):
                 self._live_syms[key] = sid
                 self._live_sid_sym[sid] = key
             self._live_sid = parent
+            self._catch_up_frames()
         self._live_timer.start()
+
+    def _catch_up_frames(self) -> None:
+        """多品种 / 截面：把每一腿的行情补到**当下**，并重算那一腿的信号。
+
+        两条来源，谁给得长用谁：
+          ① `self._tail`（`DataStore.fetch_tail`，借已有会话取最新 K 线）——
+             和单品种回测同一条路，走 `_merge_seg` 的「缺交易日就不拼」判据；
+          ② 引擎已经推过的实时段（`_live_seg(子sid)`）。
+        都拿不到就保留本地历史，图停在库尾，不报错。
+        """
+        cfg = self._live_cfg
+        if cfg is None or not isinstance(self._live_base, dict) or not self._live_base:
+            return
+        mk = replay.market_of(cfg)
+        period = cfg.period or "1d"
+        moved, tail_ok = 0, False
+        for key, base in list(self._live_base.items()):
+            live = None
+            if callable(self._tail):
+                try:
+                    live = self._tail(mk, key, period, base)
+                except Exception:              # noqa: BLE001
+                    live = None
+            if live is not None and len(live):
+                tail_ok = True
+            if live is None or not len(live):
+                live = self._live_seg((self._live_syms or {}).get(key, ""))
+            merged = self._merge_seg(base, live, f"{cfg.title()} {key}")
+            if merged is not base and len(merged) > len(base):
+                self._live_base[key] = merged
+                moved += 1
+        if moved:
+            last = max(v.index[-1] for v in self._live_base.values())
+            self._on_log(
+                f"{cfg.title()}：{moved} 个品种的 K 线已补到 {last:%m-%d %H:%M}"
+                + ("（借用已有会话的实时 K 线）" if tail_ok else "（来自引擎已推的实时段）"))
+        self._redraw_legs()
+
+    def _redraw_legs(self) -> None:
+        """把（补过历史的）每一腿重新算一遍信号并画出来。
+
+        多品种逐腿跑一遍单品种回放（和 `_apply_live_multi` 同一个口径，`_leg_cfg`
+        负责把父配置拆成单品种）；截面腿不自己算信号 —— 净值由父级一篮子权重给，
+        拿腿自己的规则算会画出另一个信号，标在 K 线上就是误导。
+        """
+        cfg = self._live_cfg
+        base = self._live_base
+        if cfg is None or not isinstance(base, dict) or not base:
+            return
+        _tabs, view = self._ensure_view("portfolio")
+        fresh: dict = {}
+        for key, merged in base.items():
+            if merged is None or not len(merged):
+                continue
+            try:
+                if self._live_kind == "cross":
+                    df_show = merged
+                else:
+                    rp = replay.run(self._leg_cfg(cfg, key), merged, with_bh=False)
+                    df_show = rp.df if rp.ok else merged
+                    if rp.ok:
+                        fresh[key] = rp
+                view.update_leg_kline(key, df_show)
+            except Exception as exc:           # noqa: BLE001
+                self._on_log(f"{key} K 线重算失败：{type(exc).__name__}: {exc}")
+        # 交易记录跟着那一腿的新信号重建（多品种）：只换 K 线的话，补到最新之后
+        # 图上已经平仓、表里最后一笔还停在几天前。截面腿不算自己的信号
+        # （净值由父级一篮子权重给），没有「逐腿交易」可换
+        view.update_leg_trades(fresh)
+        # 补过之后确定有行情了，**再把「K线与信号」页签摆出来**：
+        # `show_result()` 里 `_hide_chart_if_no_frames()` 是按「当时有没有
+        # leg_frames」判的，多品种 / 截面在补数之前可能是空的；不补这一下，
+        # 页签就一直藏着，用户看到的是「这一页不见了」。
+        if any(v is not None and len(v) for v in base.values()):
+            set_tab_visible(_tabs, "K线与信号", True)
 
     def _leg_cfg(self, cfg, key: str):
         """多品种里单独一条腿的配置，口径与 `replay.run_multi` 一致。"""

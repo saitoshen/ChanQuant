@@ -1599,7 +1599,19 @@ class PortfolioRunner:
                 cfg = getattr(st, "cfg", None)
                 if cfg is None:
                     continue
-                key = f"{cfg.symbol}_{cfg.exchange}"
+                # 🔴 缓存键**必须带周期**，和读那一侧 `self._skey(st.cfg)` 一致。
+                #
+                # 这里原来是 `f"{symbol}_{exchange}"`（不带周期），而读的地方是
+                # `_qfq_base.get(self._skey(st.cfg))`（带 `@1h`）—— 两边永远对不上，
+                # 预读白做、每次都在 `_signal_frame` 里现读一遍。
+                #
+                # 更要命的是**同一品种挂了多个周期**时（JD_DCE 上有 15m / 1h / 2h
+                # 三条鸡蛋策略）：不带周期的键会让后写的那份覆盖前一份，1h 策略
+                # 拿到 15m 的历史帧。2026-12-07 用户现场就是它 —— 鸡蛋那三条
+                # 1h 策略的理论仓一直是 −6，而回测（走 `load_main` 拿的是真 1h）
+                # 12-07 10:00 就平了。实测：15m 帧 + 1h 实时段 ⇒ 10:00~13:00
+                # signal 恒 −1（＝理论 −6）；换成真 1h 帧 ⇒ 12-04 14:00 就该收 0。
+                key = self._skey(cfg)
                 if key in self._qfq_base:
                     continue
                 jobs.append((key, str(cfg.symbol), str(cfg.exchange),
@@ -3902,6 +3914,30 @@ class PortfolioRunner:
             return live if out is None else out
 
         base = self._qfq_base.get(key)
+        if base is not None and len(base) > 1:
+            # 🔴 兜底：缓存里那一份的**周期**必须和这条策略对得上。
+            #
+            # 2026-12-07 现场：`_qfq_base` 的写入键原先不带周期，`JD_DCE` 上
+            # 15m / 1h / 2h 三条策略互相覆盖，1h 那条拿到了 15m 的帧 —— 索引
+            # 间隔是 15 分钟，信号在 10:00~13:00 恒 −1，理论仓一直是 −6，
+            # 而回测（`load_main` 拿真 1h）12-04 14:00 就该收 0。
+            #
+            # 写入侧已经改成带周期了；这里再判一次是因为**缓存是进程级**的，
+            # 老进程、热重载、别的调用点写进来的都有可能。判据只看「中位间隔」：
+            # 分钟级周期的间隔是 15/60/120 分钟，差一个数量级，不会误伤。
+            try:
+                step = pd.Series(base.index).diff().dropna().median()
+                want = pd.Timedelta(seconds=barclock.rt_sec(st.cfg.period))
+                # 容差 0.5 倍：夜盘 / 午休会让个别间隔变大，但中位数是准的
+                if step.total_seconds() > 0 and step < want * 0.5:
+                    self._log(
+                        f"{st.title()}：缓存里的前复权历史是别的周期的"
+                        f"（{step} 一根，这条策略是 {want}）—— 丢掉重读，"
+                        "否则信号和回测对不上")
+                    self._qfq_base.pop(key, None)
+                    base = None
+            except Exception:                    # noqa: BLE001
+                pass
         if base is None:
             try:
                 base = tqdata.load_main(

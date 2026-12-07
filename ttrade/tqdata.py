@@ -266,6 +266,26 @@ def load_main(
     """
     if is_multiday(period):
         return _load_multiday(symbol, exchange, period, adjust, start, end)
+    if period == "1d":
+        # Tushare 日线**也走这个入口**：因子面板 / 截面第一步要拿它当跨周期底料，
+        # 每条路各自去 `futures.load_local` 拼一遍的话，衍生列（期限结构 / 期权 IV）
+        # 挂没挂、挂成什么口径就又漂了。合成周期（2d/1w）那边已经在用它，这里补上。
+        #
+        # 只补 OHLCV + 复权：`load_local` 返回的就是复权后的帧，`adj_factor`
+        # 不是它的产物，下游也不按这一列再算一遍（`_load_multiday` 同样不补）。
+        # 不传 start/end：CSV 一次全读，这里再切 —— 半根 bar 的判定要看全量尾部
+        from .futures import load_local as _load_daily
+
+        df = _load_daily(symbol, exchange, data_dir("cn"))
+        if df is None or df.empty:
+            raise FileNotFoundError(
+                f"没有 {symbol}_{exchange} 的 Tushare 日线，先跑 download.py")
+        if start is not None:
+            df = df[df.index >= pd.Timestamp(start)]
+        if end is not None:
+            df = df[df.index <= pd.Timestamp(end)]
+        df.attrs["symbol"] = symbol
+        return df
     src, n = PERIODS.get(period, (period, 1))
     df = tqstore.load_bars(symbol, exchange, src, start, end) if tqstore.exists() else pd.DataFrame()
 

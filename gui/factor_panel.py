@@ -31,8 +31,8 @@ import traceback
 import pandas as pd
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDoubleSpinBox,
-                               QFormLayout, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog,
+                               QDoubleSpinBox, QFormLayout, QFrame,
                                QHBoxLayout, QLabel, QPushButton, QSpinBox,
                                QSplitter, QVBoxLayout, QWidget)
 
@@ -47,13 +47,29 @@ from .result_view import ResultView, ViewCtx
 C_TEXT = "#0f172a"
 C_MUTED = "#64748b"
 
-#: 左栏能选的周期。用 `tqdata.PERIODS` 里的**源周期**键（合成周期在上面做，
-#: 因子窗口按交易日折算，所以这里不需要列出 2d/1w 那种多日线）
-PERIOD_CHOICES = ("1d_tq", "1h", "30m", "15m", "5m")
+#: 左栏能选的周期。
+#:
+#: - `1d_tq` / `1d`：天勤日线 / Tushare 日线。两家的主力换月口径不同，同一因子
+#:   在两条线上的 IC 会差一截（数据源差异，不是 bug），所以要能分别看；
+#: - `1h` / `2h` / `4h`：2h = 1h × 2、4h = 1h × 4，**本地合成**（`tqdata.PERIODS`），
+#:   不单独下载。合成按交易日内 cumcount 切，不是 `resample("4h")` —— 夜盘 21:00
+#:   起的 4 小时和自然时钟的 00/04/08 点完全不是一回事；
+#: - 更粗的 2 日 / 周线不在这一页：因子窗口按交易日折算，粗化后的「252 个交易日
+#:   窗口」要从 `merge_days` 的两套底料里各判一遍，这一页不做跨底料的对比。
+PERIOD_CHOICES = ("1d_tq", "1d", "1h", "2h", "4h", "30m", "15m", "5m")
 
 #: 本金 / 资金比例：和「策略研究」页的默认值一致，只为了让绩效对比有同一把尺子
 PRINCIPAL = 1_000_000.0
 CAPITAL_PCT = 20.0
+
+
+#: 面板里两档日线的名字。**和「策略研究」页逐字一致**（`PERIOD_LABEL`）：
+#: 两边叫法不同的话，用户会以为这是两个不同的周期
+_EXTRA_LABEL = {"1d": "日线Tushare"}
+
+
+def _period_label(p: str) -> str:
+    return _EXTRA_LABEL.get(p) or tqdata.PERIOD_LABEL.get(p, p)
 
 
 def _settings_path() -> str:
@@ -120,7 +136,17 @@ def clip_range(df, rng, warm: int = 0):
 
 
 def bt_for(market: str, key: str):
-    """成本 / 乘数 / 保证金：按品种查，和回测页同一个入口。"""
+    """成本 / 乘数 / 保证金：按品种查，和回测页同一个入口。
+
+    🔴 **必须走 `symbols_info`，不能用 `specs` 的兜底值**（用户 2026-12-07
+    第三次对账时抓到的）：研究页和实盘的手数都从「品种信息」表取乘数 / 保证金 /
+    tick / 手续费口径（见 `replay.make_bt(cfg=...)` 和 `strategy_runner._terms`），
+    而这张表里有**用户覆盖**——本机 SN 存的是 `margin=0.1378`，`specs` 的兜底
+    却只会给 0.10。同一个因子、同样「资金 20%」，这一页下 14 手、研究页下 10 手：
+    收益差 35%（+275% vs +205%），而且两页都「看起来没错」。
+
+    `specs.multiplier` 只剩兜底作用（品种信息表里没维护时用）。
+    """
     sym, _, ex = key.rpartition("_")
     # 🔴 **多空都做**（用户 2026-12-05）：这一页是「这个因子有没有效」的体检，
     # 因子本来就按滚动 IC 定向（能翻空），只做多等于把一半信号砍掉，
@@ -129,15 +155,17 @@ def bt_for(market: str, key: str):
     bt.sizing = "capital"
     bt.capital = PRINCIPAL * CAPITAL_PCT / 100.0
     bt.initial_cash = PRINCIPAL
-    try:
-        bt.multiplier = specs.multiplier(sym)
-    except Exception:                            # noqa: BLE001
-        pass
-    try:
-        bt.margin_rate = specs.margin_rate(sym)
-    except Exception:                            # noqa: BLE001
-        pass
     if market == "cn":
+        # 和研究页、实盘同一张表：乘数 / 保证金 / tick / 手续费口径
+        from ttrade import symbols_info as _SI
+
+        try:
+            si = _SI.info(sym, ex)
+        except Exception:                        # noqa: BLE001
+            si = {}
+        bt.multiplier = float(si.get("mult") or 0) or _safe_mult(sym, ex)
+        bt.margin_rate = (float(si.get("margin") or 0)
+                          or _safe_margin(sym))
         try:
             from ttrade import costs
 
@@ -147,17 +175,54 @@ def bt_for(market: str, key: str):
     return bt
 
 
+def _safe_mult(sym: str, ex: str) -> float:
+    """品种信息表里没维护时的乘数兜底。查不到给 1.0（和 `specs` 一致）。"""
+    try:
+        return float(specs.multiplier(sym, ex) or 1.0)
+    except Exception:                            # noqa: BLE001
+        return 1.0
+
+
+def _safe_margin(sym: str) -> float:
+    """品种信息表里没维护时的保证金率兜底。"""
+    try:
+        return float(specs.margin_rate(sym) or 0.1)
+    except Exception:                            # noqa: BLE001
+        return 0.1
+
+
 def run_single(raw_all, market: str, key: str, factor_key: str, window: int,
                entry_z: float, exit_z: float, rng=(0, "", ""),
-               method: str = "z", orient: str = "auto") -> dict:
+               method: str = "z", orient: str = "auto",
+               horizon: int = 5, exit_cfg: dict | None = None,
+               window_unit: str = "day") -> dict:
     """跑一个因子：裁区间 → 算信号 → 回测 → 买入持有基准。
 
     **后台「分析」和界面里换因子/换区间走的是同一个函数** —— 两处各写一遍，
     换因子看到的曲线和首次分析出来的必然会有细微差别，而且没人会去比。
+
+    🔴 `horizon` 和 `exit_cfg` 以前是写死 / 缺席的（用户 2026-12-07 发现两页
+    绩效差一倍）：
+
+    - `horizon` 钉在 5：研究页能设「预测期数」，它不只决定 IC 的滞后阶数，
+      还进 `pit_orientation` 的滚动 IC 定向 —— 自动定向时会改信号方向；
+    - `exit_cfg` 根本没有：研究页有整套「出场规则」（分档浮盈回撤 / 绝对回撤 /
+      反向箱体 / 独立止损），因子面板只有「出场阈值」。
+      实测 SN 1h `dev_z_120`：只用分数出场 +272.67%，加 2 ATR 独立止损后
+      +101.49%，和研究页的 +103.20% 对上 —— 同一份策略差一倍就是这一条。
     """
     cfg = fstrat.FactorConfig(
         window=int(window), method=str(method or "z"), entry_z=float(entry_z),
-        exit_z=float(exit_z), horizon=5, orient=str(orient or "auto"))
+        exit_z=float(exit_z), horizon=int(max(1, int(horizon or 5))),
+        orient=str(orient or "auto"),
+        # 🔴 单位决定 `window` 是「根」还是「交易日」，见 `cb_wunit` 的注释
+        window_unit=("bar" if str(window_unit or "day").lower() == "bar"
+                     else "day"))
+    # 出场规则：只认 `FactorConfig` 里真有的键 —— 界面上那套传给
+    # `ExitRuleDialog` 的临时字段（`exit_sl` 之类）不一定都是配置字段
+    for _k, _v in dict(exit_cfg or {}).items():
+        if _k in fstrat.FactorConfig.__dataclass_fields__:
+            setattr(cfg, _k, _v)
     run_df, cut = clip_range(raw_all, rng, warm=int(window))
     if run_df is None or len(run_df) < 60:
         raise RuntimeError("回测区间里没有足够的数据（换一个区间或补一次行情）")
@@ -187,7 +252,8 @@ class _Worker(QObject):
     def __init__(self, store, key: str, period: str, market: str,
                  factor_key: str, window: int, entry_z: float,
                  exit_z: float, rng=(0, "", ""), method: str = "z",
-                 orient: str = "auto") -> None:
+                 orient: str = "auto", horizon: int = 5,
+                 exit_cfg: dict | None = None, window_unit: str = "day") -> None:
         super().__init__()
         self.store = store
         self.key = key
@@ -201,29 +267,42 @@ class _Worker(QObject):
         self.rng = rng or (0, "", "")
         self.method = method
         self.orient = orient
+        #: 预测期数：进 IC 的滞后阶数，也进自动定向的滚动 IC（见 `run_single`）
+        self.horizon = horizon
+        #: 出场规则（`gui.exit_dialog` 那套），空 dict = 只用分数出场
+        self.exit_cfg = dict(exit_cfg or {})
+        #: 窗口单位：bar / day。决定 `window` 是根数还是交易日数
+        self.window_unit = str(window_unit or "day")
 
     def run(self) -> None:
         try:
             df = self.store.get(self.key, self.period)
             if df is None or len(df) < 300:
                 raise RuntimeError(
-                    f"{self.key} 的{tqdata.PERIOD_LABEL.get(self.period, self.period)}"
+                    f"{self.key} 的{_period_label(self.period)}"
                     "只有 %d 根，算不出因子（至少 300 根）"
                     % (0 if df is None else len(df)))
             raw = df.copy()
             cfg = fstrat.FactorConfig(
                 window=int(self.window), method="z",
                 entry_z=float(self.entry_z), exit_z=float(self.exit_z),
-                horizon=5)
+                horizon=int(max(1, int(self.horizon or 5))),
+                window_unit=("bar" if str(self.window_unit).lower() == "bar"
+                             else "day"))
             # ① 全因子一览：这一张表**不随选中因子变**（用户明确要求）
             keys = F.filter_by_market(self.market)
             rep = factor_metrics.factor_report(
-                raw, keys, horizon=cfg.horizon, window=cfg.window,
+                raw, keys, horizon=cfg.horizon,
+                # 统计口径同样要折成**根数**：`factor_report` 收的是根数，
+                # 直接把 252（交易日）喂进去在 1 小时线上等于只回看 10 天
+                window=int(fstrat.bind_window(cfg, raw.index).window),
                 method=cfg.method)
             # ② 选中因子单独当策略跑一遍 → 绩效对比曲线（和界面里换因子同一段代码）
             got = run_single(raw, self.market, self.key, self.factor_key,
                              self.window, self.entry_z, self.exit_z, self.rng,
-                             method=self.method, orient=self.orient)
+                             method=self.method, orient=self.orient,
+                             horizon=self.horizon, exit_cfg=self.exit_cfg,
+                             window_unit=self.window_unit)
             got["rep"] = rep
             got["raw_all"] = raw
             self.done.emit(got)
@@ -313,7 +392,17 @@ class FactorPanel(QWidget):
 
         self.cb_period = QComboBox()
         for p in PERIOD_CHOICES:
-            self.cb_period.addItem(tqdata.PERIOD_LABEL.get(p, p), p)
+            self.cb_period.addItem(_period_label(p), p)
+        self.cb_period.setToolTip(
+            "在哪个周期上算因子和 IC。\n\n"
+            "日线两档分别对应两家数据源：\n"
+            "· 日线 —— 天勤（十年出头）\n"
+            "· 日线Tushare —— Tushare（十七年，覆盖全品种）\n"
+            "两家的主力换月口径不同，同一因子在两条线上 IC 会差一截，这是数据源\n"
+            "差异而不是算错；比历史长度时用它，比跨源稳定性时两档各看一遍。\n\n"
+            "2 小时 / 4 小时由 1 小时**本地合成**（1h×2 / 1h×4），按交易日内第几根\n"
+            "切，不是按自然时钟 resample —— 夜盘 21:00 开盘那一段归到哪一根，两边\n"
+            "完全不是一回事。")
         self.cb_period.currentIndexChanged.connect(self._on_ui)
         form.addRow("周期", self.cb_period)
 
@@ -323,11 +412,50 @@ class FactorPanel(QWidget):
         form.addRow("单因子", self.cb_factor)
 
         self.sp_window = QSpinBox()
-        self.sp_window.setRange(20, 1000)
+        self.sp_window.setRange(20, 6000)
         self.sp_window.setValue(252)
-        self.sp_window.setToolTip("因子标准化窗口，也是 IC 的统计窗口（交易日）")
+        self.sp_window.setToolTip(
+            "因子标准化窗口，也是 IC 的统计窗口。\n"
+            "单位见下面「窗口单位」—— 老策略存的是「根」，新建的默认「交易日」。")
         self.sp_window.valueChanged.connect(self._on_ui)
         form.addRow("因子窗口", self.sp_window)
+
+        # 🔴 窗口单位（用户 2026-12-07 第三次对账时找到的真凶）：
+        #
+        # `StrategyConfig.factor_cfg["window_unit"]` 决定 `window=252` 是
+        # 「252 根 bar」还是「252 个交易日」。1 小时线上差 10 倍：
+        #   bar → 252 根（约 2 个月）：+105.62% / 324 笔 / 胜率 64.81%
+        #   day → 252 个交易日 ≈ 1100 根：+205.78% / 298 笔 / 胜率 71.48%
+        # 两页其他地方（数据、成本、乘数、保证金、信号状态机）全部一致时，
+        # 差的就是这一个字段 —— 而这一页原来**根本不读也不写它**，永远按
+        # 「交易日」算，于是策略库那条「sn单因子」怎么也对不上。
+        self.cb_wunit = QComboBox()
+        self.cb_wunit.addItem("交易日", "day")
+        self.cb_wunit.addItem("根（老口径）", "bar")
+        self.cb_wunit.setToolTip(
+            "窗口的单位。\n\n"
+            "交易日：252 = 最近 252 个交易日的 bar（1 小时上约 1100 根）。\n"
+            "根：252 = 最近 252 根 bar（1 小时上约 2 个月）。\n\n"
+            "🔴 同一份策略在两边必须选同一档：3.9.12 之前存的策略是「根」，\n"
+            "载入策略库时这里会自动切成「根」—— 当时这个数是按根调的，\n"
+            "按交易日读会放大十倍。")
+        self.cb_wunit.currentIndexChanged.connect(self._on_param)
+        form.addRow("窗口单位", self.cb_wunit)
+        self._sync_window_label()
+
+        # 预测期数：**和策略研究页同一个字段**（`FactorConfig.horizon`）。
+        # 它不只是「IC 统计用几天」，还进 `pit_orientation` 的滚动 IC 定向 ——
+        # 选「自动」方向时它直接改变信号方向。以前这一页钉死 5，
+        # 研究页设 10 就变成两条不同的策略（用户 2026-12-07 对出来差一倍）
+        self.sp_horizon = QSpinBox()
+        self.sp_horizon.setRange(1, 100)
+        self.sp_horizon.setValue(5)
+        self.sp_horizon.setToolTip(
+            "前向收益的期数：IC / IC 衰减 / 自动定向的滚动 IC 都按它算。\n"
+            "和「策略研究」页的「预测期数」是同一个参数 —— 两边设不同，\n"
+            "同一个因子会跑出两条不同的曲线。")
+        self.sp_horizon.valueChanged.connect(self._on_ui)
+        form.addRow("预测期数", self.sp_horizon)
 
         self.sp_entry = QDoubleSpinBox()
         self.sp_entry.setRange(0.1, 3.0)
@@ -344,6 +472,24 @@ class FactorPanel(QWidget):
         self.sp_exit.setToolTip("分数回落到它就平仓；负值表示「反向到足够强才平」")
         self.sp_exit.valueChanged.connect(self._on_ui)
         form.addRow("出场阈值", self.sp_exit)
+
+        # 出场规则：和研究页同一个弹框（`gui/exit_dialog.py`）。
+        # 以前这一页**没有入口**，`run_single` 也不带这几个字段 ⇒ 研究页里配了
+        # 「2 ATR 独立止损」的策略，在这页看起来是另一条曲线（实测 +103% vs +272%）。
+        # 侧边栏只留按钮 + 一行摘要，参数收进弹框，免得左栏再长十行。
+        self.exit_cfg: dict = {}
+        self.btn_exit = QPushButton("出场规则…")
+        self.btn_exit.setToolTip(
+            "分档浮盈回撤 / 绝对回撤 / 反向箱体突破 / 独立止损 —— 和\n"
+            "「策略研究」页的「出场规则」是同一套参数、同一个弹框。"
+            "\n\n不设（默认）就是「只用分数出场」：分数回落到出场阈值就平。")
+        self.btn_exit.clicked.connect(self._on_exit_rules)
+        form.addRow("出场规则", self.btn_exit)
+        self.lbl_exit = QLabel("")
+        self.lbl_exit.setObjectName("Hint")
+        self.lbl_exit.setWordWrap(True)
+        form.addRow("", self.lbl_exit)
+        self._sync_exit_hint()
 
         # 因子参数：标准化口径 + 定向。和研究页那两组是同一批取值
         # （`FactorConfig.method` / `FactorConfig.orient`）——
@@ -416,12 +562,62 @@ class FactorPanel(QWidget):
         if getattr(self, "_raw_all", None) is not None:
             self._run_cached()
 
+    def _window_unit(self) -> str:
+        """窗口单位：`bar`（根）/ `day`（交易日）。见 `cb_wunit` 的注释。"""
+        cb = getattr(self, "cb_wunit", None)
+        return str(cb.currentData() or "day") if cb is not None else "day"
+
+    def _sync_window_label(self) -> None:
+        """窗口那个数字的单位跟着下拉走，标签上写清楚，别让人猜。"""
+        if not hasattr(self, "sp_window"):
+            return
+        u = self._window_unit()
+        self.sp_window.setSuffix(" 根" if u == "bar" else " 交易日")
+
     def _on_param(self) -> None:
-        """换标准化口径 / 定向：同样只重跑当前因子。"""
+        """换标准化口径 / 定向 / 窗口单位：同样只重跑当前因子。"""
+        self._save()
+        self._sync_window_label()
+        if self._busy or getattr(self, "_raw_all", None) is None:
+            return
+        self._run_cached()
+
+    def _on_exit_rules(self) -> None:
+        """出场规则弹框。和研究页共用 `ExitRuleDialog`，参数各存各的。"""
+        from gui.exit_dialog import ExitRuleDialog
+
+        dlg = ExitRuleDialog(self.exit_cfg, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        vals = dlg.values()
+        # 全默认（分数出场、没止损、没勾那两项）就清空，不存一份快照 ——
+        # 存下来之后升级改了默认档位，它不会跟着走（研究页同一个处理）
+        dflt = (vals.get("exit_mode") == "score"
+                and not vals.get("exit_sl")
+                and not vals.get("exit_no_score")
+                and not vals.get("exit_no_flip")
+                and abs(float(vals.get("exit_abs_atr", 2.0)) - 2.0) < 1e-9
+                and int(vals.get("exit_box_bars", 20)) == 20
+                and abs(float(vals.get("exit_box_buf", 0.0))) < 1e-9
+                and int(vals.get("exit_atr_n", 14)) == 14
+                and [[float(a), float(b)] for a, b in vals.get("exit_tiers") or []]
+                == [[2.0, 2.0], [4.0, 1.2], [6.0, 0.8]])
+        self.exit_cfg = {} if dflt else dict(vals)
+        self._sync_exit_hint()
         self._save()
         if self._busy or getattr(self, "_raw_all", None) is None:
             return
         self._run_cached()
+
+    def _sync_exit_hint(self) -> None:
+        """按钮下面那行摘要。改了就在按钮上也留个记号。"""
+        from gui.exit_dialog import summarize
+
+        if not hasattr(self, "lbl_exit"):
+            return
+        self.lbl_exit.setText(summarize(self.exit_cfg))
+        # 「我明明设过」这件事要一眼看得出来：摘要要读一行才知道
+        self.btn_exit.setText("出场规则…" + (" ✓" if self.exit_cfg else ""))
 
     def _on_range(self) -> None:
         """换回测区间：同样只重跑当前这一个因子。"""
@@ -439,10 +635,15 @@ class FactorPanel(QWidget):
             "period": self.cb_period.currentData() or "1d_tq",
             "factor": self.cb_factor.currentData() or "",
             "window": int(self.sp_window.value()),
+            "window_unit": self._window_unit(),
+            "horizon": int(self.sp_horizon.value()),
             "entry": float(self.sp_entry.value()),
             "exit": float(self.sp_exit.value()),
             "method": self.cb_method.currentData() or "z",
             "orient": self.cb_orient.currentData() or "auto",
+            # 出场规则整份存下来（空 dict = 只用分数出场）。不存的话，
+            # 配了独立止损的策略切页回来又变回「只看分数」，绩效对不上
+            "exit_cfg": dict(self.exit_cfg or {}),
             "range_years": int(rng[0] or 0),
             "bt_start": str(rng[1] or ""),
             "bt_end": str(rng[2] or ""),
@@ -482,11 +683,25 @@ class FactorPanel(QWidget):
                 j = cb.findData(str(v))
                 if j >= 0:
                     cb.setCurrentIndex(j)
-            for sp, key in ((self.sp_window, "window"), (self.sp_entry, "entry"),
-                            (self.sp_exit, "exit")):
+            for sp, key in ((self.sp_window, "window"),
+                            (self.sp_horizon, "horizon"),
+                            (self.sp_entry, "entry"), (self.sp_exit, "exit")):
                 v = cfg.get(key)
                 if isinstance(v, (int, float)):
                     sp.setValue(type(sp.value())(v))
+            # 窗口单位：老存档没有这一项 ⇒ 落到「交易日」（新建策略的默认）。
+            # 老策略（3.9.12 之前）存的是根，载入策略库那条路会显式写进来
+            wu = str(cfg.get("window_unit") or "day")
+            j = self.cb_wunit.findData(wu)
+            if j >= 0:
+                self.cb_wunit.blockSignals(True)
+                self.cb_wunit.setCurrentIndex(j)
+                self.cb_wunit.blockSignals(False)
+            self._sync_window_label()
+            # 出场规则：老存档没有这一项 ⇒ 保持空 = 只用分数出场
+            ec = cfg.get("exit_cfg")
+            self.exit_cfg = dict(ec) if isinstance(ec, dict) else {}
+            self._sync_exit_hint()
             years = int(cfg.get("range_years") or 0)
             start = str(cfg.get("bt_start") or "")
             end = str(cfg.get("bt_end") or "")
@@ -532,7 +747,10 @@ class FactorPanel(QWidget):
                              self.sp_window.value(), self.sp_entry.value(),
                              self.sp_exit.value(), self.cb_range.value(),
                              method=self.cb_method.currentData(),
-                             orient=self.cb_orient.currentData())
+                             orient=self.cb_orient.currentData(),
+                             horizon=self.sp_horizon.value(),
+                             exit_cfg=self.exit_cfg,
+                             window_unit=self._window_unit())
         except Exception as exc:                 # noqa: BLE001
             self.lbl_state.setText(f"这个因子算不出来：{type(exc).__name__}: {exc}")
             return
@@ -592,7 +810,10 @@ class FactorPanel(QWidget):
                                self.sp_entry.value(), self.sp_exit.value(),
                                self.cb_range.value(),
                                method=self.cb_method.currentData(),
-                               orient=self.cb_orient.currentData())
+                               orient=self.cb_orient.currentData(),
+                               horizon=self.sp_horizon.value(),
+                               exit_cfg=self.exit_cfg,
+                               window_unit=self._window_unit())
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.done.connect(self._on_done)
@@ -605,6 +826,9 @@ class FactorPanel(QWidget):
     def _on_done(self, got: dict) -> None:
         # 缓存下来给「换因子 / 换区间」复用：行情只读一次、IC 表只算一次
         self._raw_all = got.pop("raw_all", None)
+        # 🔴 `got` 里带着 `rep`（全库 IC 表），但 `_run_cached` 换来的 `got`
+        # **没有**它 —— 那张表跟选中哪个因子无关，只跟品种 / 周期 / 窗口 / 口径
+        # 有关。所以缓存在 `self._rep` 上，`_show` 从那里取来交给视图。
         self._rep = got.get("rep")
         self._show(got)
 
@@ -623,9 +847,27 @@ class FactorPanel(QWidget):
             factor_cfg=cfg,
             selected_keys=[self.cb_factor.currentData()],
         )
+        rep = got.get("rep") if got.get("rep") is not None else getattr(self, "_rep", None)
+        # 🔴 先把这张表**交给视图**，再让它画。
+        #
+        # `show_result()` 会刷新「因子分析」页，那一页的 `_ensure_report()` 见缓存
+        # 是空的就给 223 个因子各算一遍 IC —— 1 小时线上实测 14~17 秒。而换因子
+        # 时这张表根本没变（它跟选中哪个因子无关），用户等的全是重复计算。
+        # 单因子回测本身只要 0.13 秒，这一交接就是「双击一下等十几秒」的根治。
+        if rep is not None and not getattr(rep, "empty", True):
+            try:
+                # `all_market=True`：这一页的用途是「一眼看遍所有因子、发掘特性」，
+                # 和「策略研究 / 查看回测」那边（只看某条策略用了哪几个）**不是
+                # 一回事**。不声明的话，`_ensure_report` 会按策略因子判它不一致、
+                # 重算出只剩一行（2026-12-07 用户报的就是这个）。
+                self.view.adopt_report(rep, self.market, ctx.symbol,
+                                       window=getattr(cfg, "window", None),
+                                       method=getattr(cfg, "method", ""),
+                                       all_market=True)
+            except Exception:                    # noqa: BLE001
+                pass
         self.view.show_result(got["df"], got["raw"], got["res"], got["bh"], ctx)
         self._rep_done = True
-        rep = got.get("rep") if got.get("rep") is not None else getattr(self, "_rep", None)
         self.lbl_state.setText(self._summary(rep, self.cb_factor.currentData()))
 
     @staticmethod
