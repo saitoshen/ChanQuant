@@ -34,6 +34,11 @@
 - **`DumpType=1`（mini）读不出调用栈**：WER 的 mini dump 不带线程上下文流，
   `threads_ex` 是空的，栈内容也不在 memory_segments 里。实测只有 `DumpType=2`
   才能回溯。代价是一次 1.5~2GB（界面进程的常驻内存那么大）。
+- 🔴 2026-12-08 之前，这个脚本**每份完整 dump 都报「栈内存不在 dump 里」**：
+  读栈那段写的是 `st.StartOfMemoryRange`（`st` 从未赋值）和
+  `reader.get_memory(addr, size)`（那个方法不收参数，是取 segments 的 getter）。
+  两个错误都被 `except Exception` 吞掉，于是「读不到」被当成「dump 是 mini 的」。
+  现在按 `th.Stack` + `reader.read(vaddr, size)` 读，2GB 的 dump 能正常回溯。
 - 崩溃线程靠 `ExceptionStream.ExceptionAddress` 认，不用猜。
 """
 
@@ -137,10 +142,18 @@ def analyze(path: str) -> int:
         return 3
     rd = f.get_reader()
     raw = b""
-    try:
-        raw = rd.get_memory(st.StartOfMemoryRange, st.DataSize) or b""
-    except Exception:                        # noqa: BLE001
-        raw = b""
+    # 🔴 两个坑（2026-12-08 才修好，之前每份完整 dump 都被误判成 DumpType=1）：
+    #   1. 栈区间在 `th.Stack` 上（MINIDUMP_MEMORY_DESCRIPTOR），线程记录本身没有；
+    #   2. 读内存的接口是 `reader.read(vaddr, size)`，`get_memory()` 只是
+    #      「把 memory_segments 列表吐出来」的 getter，带参数调会 TypeError，
+    #      而 TypeError 正好被 `except Exception` 吃掉 ⇒ 永远读到空字节。
+    st = getattr(th, "Stack", None)
+    if st is not None:
+        try:
+            raw = rd.read(st.StartOfMemoryRange, st.DataSize) or b""
+        except Exception as exc:                 # noqa: BLE001
+            print(f"  （读栈失败：{type(exc).__name__}: {exc}）")
+            raw = b""
     if not raw:
         print("\n⚠ 栈内存不在 dump 里（又是 DumpType=1）。没有调用栈可回溯。")
         return 4

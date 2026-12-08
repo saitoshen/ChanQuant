@@ -24287,6 +24287,53 @@ def _run() -> tuple[bool, list[str]]:
 
     check("补历史只认天勤（CTP / 融航只供实时）", _hist_topup_only_tq)
 
+    def _modal_guard_blocks():
+        """弹窗开着（`exec()` 的嵌套事件循环）时不许重算。
+
+        2026-12-08 三次崩溃的现场：主线程停在 `ExitRuleDialog.exec()`，
+        dump 是 `_purecall`（纯虚函数 —— vptr 已被回退到基类）→
+        `ucrtbase!_invoke_watson` → fastfail=7。成因是 `exec()` 期间排着的
+        220/600ms 定时器照常 fire，`run_analysis` 边重画边 `deleteLater()`
+        旧控件，布局再算 sizeHint 就撞上一个已析构的 QWidget。
+
+        这里不建真窗口，只 `object.__new__` 借 `_schedule` / `_modal_guard`
+        两个方法验证门闩：模态里一次都不许跑，只记 `_pending_modal`。
+        """
+        import types as _t
+
+        from gui.app import MainWindow
+
+        w = MainWindow.__new__(MainWindow)     # 不跑 __init__，只借两个方法
+        w._modal_depth = 0
+        w._pending_modal = False
+        w._pending = False
+        w._quiet_load = False
+        w._booting = False
+        w.family = "rule"
+        w.factor_mode = "single"
+        w.store = _t.SimpleNamespace(symbols=["X"])
+        runs: list[int] = []
+        w.run_analysis = lambda *a, **k: runs.append(1)
+
+        # 没弹窗：立刻算
+        w._schedule(immediate=True)
+        n0 = len(runs)
+        # 弹窗里：immediate 和防抖都不许跑，只记 pending
+        with w._modal_guard(reschedule=False):
+            w._schedule(immediate=True)
+            w._schedule()
+            blocked = len(runs) == n0
+            marked = w._pending_modal is True and w._pending is False
+        cleared = w._pending_modal is False
+        if not (n0 == 1 and blocked and marked and cleared):
+            raise RuntimeError(
+                f"首次={n0} 弹窗内被挡={blocked} 记 pending={marked} "
+                f"退出清标记={cleared}")
+        return ("弹窗里 `_schedule(immediate=True)` / 防抖都不触发回测，"
+                "只记 `_pending_modal`；关掉后补一次（`reschedule=False` 交给调用方）")
+
+    check("弹窗开着时不重算（`_purecall` 崩溃的根因）", _modal_guard_blocks)
+
     # 跑完就把进度文件收掉：留着会让下一轮的诊断以为"上次崩过"。
     # 崩溃时走不到这里，文件正好留下最后一项的名字。
     if _prog is not None:

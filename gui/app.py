@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 # 直接运行 gui/app.py 时，sys.path[0] 是 gui/ 目录，需要把项目根目录补进去，
@@ -1595,6 +1596,12 @@ class MainWindow(QMainWindow):
         # `run_analysis` 的重入计数（0 = 没在算）。见那个函数开头的注释：
         # 定时器会在弹窗的嵌套事件循环里触发，两次回测抢同一批画布会崩在 C 层
         self._in_analysis = 0
+        # 模态对话框嵌套层数（0 = 没有弹窗）。见 `_modal_guard`：
+        # `dlg.exec()` 开的是**嵌套事件循环**，那期间排着的定时器照常触发、
+        # `deleteLater()` 也会被立刻执行 —— 边重画边删控件树会崩在 C 层
+        self._modal_depth = 0
+        #: 模态期间被挡下的重算。弹窗关掉后补跑一次
+        self._pending_modal = False
         # 灌配置期间掐掉回测调度。「加载策略」和启动恢复都走它 —— 有些策略
         # 跑一遍要几分钟，用户只是想把参数摆到界面上改一改
         self._quiet_load = False
@@ -4387,9 +4394,10 @@ class MainWindow(QMainWindow):
         from gui.stock_picker import StockPickDialog
 
         dlg = StockPickDialog(self.sym_pick.selected(), self)
-        if dlg.exec() != dlg.Accepted:
-            return
-        keys = dlg.selected()
+        with self._modal_guard(dlg):
+            if dlg.exec() != dlg.Accepted:
+                return
+            keys = dlg.selected()
         if not keys:
             self.lbl_status.setText("没选中任何股票")
             return
@@ -4418,7 +4426,8 @@ class MainWindow(QMainWindow):
         sym, _ex = self._key_parts(self.cb_symbol.currentData() or "")
         dlg = OptionQuoteDialog(self, variety=sym)
         dlg.picked.connect(self._on_option_picked)
-        dlg.exec()
+        with self._modal_guard(dlg):
+            dlg.exec()
 
     def _on_option_picked(self, contract: str) -> None:
         pick = getattr(self, "contract_pick", None)
@@ -5001,9 +5010,15 @@ class MainWindow(QMainWindow):
         from gui.exit_dialog import ExitRuleDialog
 
         dlg = ExitRuleDialog(self.exit_cfg, self)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        vals = dlg.values()
+        # 关掉弹窗后这段代码自己会补一次重算，所以这里 `reschedule=False`
+        with self._modal_guard(dlg, reschedule=False):
+            if dlg.exec() != QDialog.Accepted:
+                # 取消也要补：模态期间用户可能刚改过因子，那次重算被挡掉了
+                if self._pending_modal:
+                    self._pending_modal = False
+                    QTimer.singleShot(0, lambda: self._schedule(immediate=True))
+                return
+            vals = dlg.values()
         # 全都回到默认（分数出场 + 没开止损 + 各参数默认值）就**清空**，
         # 而不是存一份快照 —— 存下来之后升级改了默认档位，它不会跟着走
         # （品种信息那边同一个道理）
@@ -5117,9 +5132,10 @@ class MainWindow(QMainWindow):
             rows.append((name, param_label(spec, name), lo, hi, step, dflt,
                          cur.get(name, dflt)))
         dlg = RuleParamsDialog(spec.label, rows, self)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        vals = dlg.values()
+        with self._modal_guard(dlg):
+            if dlg.exec() != QDialog.Accepted:
+                return
+            vals = dlg.values()
         # 全都改回默认值：把这一项删掉，而不是存一份「和默认一样」的快照 ——
         # 存下来之后升级改了默认值，它不会跟着走（品种信息那边同一个道理）
         if all(abs(float(vals[k]) - float(v)) < 1e-9
@@ -6177,9 +6193,10 @@ class MainWindow(QMainWindow):
                  "［内置］那批是随版本发布的教学范例，载入只是填界面，"
                  "不会改动它们，也不会自动保存。",
         )
-        if dlg.exec() != QDialog.Accepted:
-            return
-        sid = dlg.sid()
+        with self._modal_guard(dlg):
+            if dlg.exec() != QDialog.Accepted:
+                return
+            sid = dlg.sid()
         cfg = next((c for c in lib if c.sid == sid), None)
         if cfg is None:
             return
@@ -6275,8 +6292,9 @@ class MainWindow(QMainWindow):
         yes = box.addButton("覆盖", QMessageBox.AcceptRole)
         no = box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(no)
-        box.exec()
-        return box.clickedButton() is yes
+        with self._modal_guard(box):
+            box.exec()
+            return box.clickedButton() is yes
 
     def _restore_last_config(self) -> None:
         """启动时恢复上次保存的配置。
@@ -6382,8 +6400,9 @@ class MainWindow(QMainWindow):
         yes = box.addButton("开启自动回测", QMessageBox.AcceptRole)
         box.addButton("还是手动", QMessageBox.RejectRole)
         box.setDefaultButton(yes)
-        box.exec()
-        return box.clickedButton() is yes
+        with self._modal_guard(box):
+            box.exec()
+            return box.clickedButton() is yes
 
     @property
     def _auto_run(self) -> bool:
@@ -6419,7 +6438,50 @@ class MainWindow(QMainWindow):
         if hasattr(self, "lbl_status"):
             self.lbl_status.setText("参数已改 —— 点「策略回测」重算")
 
+    @contextmanager
+    def _modal_guard(self, dlg=None, reschedule: bool = True):
+        """跑模态对话框的上下文：期间冻结重算，退出时把弹窗交给 Qt 删。
+
+        两件事（都是 2026-12-08 三次 `_purecall` 崩溃的修复）：
+
+        1. **冻结 `_schedule`**：`exec()` 的嵌套循环会让 220/600ms 的定时器
+           照常触发，`run_analysis` 于是边重画边 `deleteLater()` 旧控件 ——
+           布局重算撞上死掉的 QWidget，就是 dump 里那条
+           `_purecall` → `ucrtbase!abort` → fastfail=7。
+        2. **`deleteLater()` 显式收尾**：对话框是每次新建的局部变量，
+           交给 Python GC 删会和 Qt 的父子析构抢同一个 QObject（dump 栈上正
+           是 shiboken 的 `runDeletionInMainThread` 在删一个半死的 QDialog）。
+           交给 Qt 自己排删除，Python 侧只留一个失效包装器。
+
+        用法：`with self._modal_guard(dlg): rc = dlg.exec()`
+        注意 `dlg.values()` 要在这个 with **里面**读（外面已经被标删了）。
+        调用方自己会补一次重算时传 `reschedule=False`，免得算两遍。
+        """
+        self._modal_depth = getattr(self, "_modal_depth", 0) + 1
+        try:
+            yield
+        finally:
+            self._modal_depth -= 1
+            if dlg is not None:
+                dlg.deleteLater()
+            if not self._modal_depth:
+                had = getattr(self, "_pending_modal", False)
+                self._pending_modal = False
+                # 弹窗期间攒下的那一次重算，等这一轮事件处理完再补
+                if had and reschedule:
+                    QTimer.singleShot(0, lambda: self._schedule(immediate=True))
+
     def _schedule(self, *_, immediate: bool = False, force: bool = False) -> None:
+        if getattr(self, "_modal_depth", 0):
+            # 🔴 弹窗的 `exec()` 是**嵌套事件循环**（2026-12-08 三次崩溃）：
+            # 那期间排着的 220/600ms 定时器照常 fire，`deleteLater()` 也会被
+            # 立刻执行。于是「重建参数滑杆 → 旧滑杆 deleteLater → 布局还在算
+            # sizeHint」会撞到一个已经析构的 QWidget：dump 里是
+            # `_purecall`（纯虚函数，vptr 已被回退到基类）→ `_invoke_watson`
+            # → fastfail=7，进程直接消失，Python 抓不到。
+            # 所以模态期间只记账，等弹窗彻底关掉再补跑一次（见 `_modal_guard`）。
+            self._pending_modal = True
+            return
         if not self.store.symbols:
             return
         if getattr(self, "_quiet_load", False):
@@ -6576,6 +6638,13 @@ class MainWindow(QMainWindow):
         if getattr(self, "_in_analysis", 0):
             # 正在算就只记一笔，等这次算完由 `_pending` 那一轮接手
             self._pending = True
+            return
+        if getattr(self, "_modal_depth", 0):
+            # 🔴 模态弹窗的嵌套事件循环里一律不算（2026-12-08 三次 `_purecall`）。
+            # `_schedule` 那道门闩管的是定时器入口，这里再拦一道：实时推送、
+            # 后台线程 `finished` 回调也是投递到主线程的，`exec()` 期间照样
+            # 会被处理，同样是「边重画边删控件树」。
+            self._pending_modal = True
             return
         self._in_analysis = 1
         try:
