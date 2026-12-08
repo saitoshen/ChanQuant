@@ -129,30 +129,75 @@ def fetch_basic(pro=None, cache_path: str | None = None, refresh: bool = False) 
     return b
 
 
+#: `trading_days()` 的结果缓存：目录路径 → (目录指纹, 全量日期表)。
+#:
+#: 为什么要缓存：这个函数要把 `data_futures/` 下**每一个** CSV 都读一遍只为凑
+#: 日历（实测 96 个文件 / 21MB ⇒ **1.64 秒**），而 `update_aux()` 每次进来都要
+#: 问一遍 —— 实盘补数线程是**按品种**排队的，几十个品种就是几十遍
+#: （2026-12-08 py-spy：26% 采样都耗在 `DatetimeIndex.strftime` 上）。
+#:
+#: 指纹用「csv 个数 + 总字节数 + 最新 mtime」，`os.scandir` 一遍 ~1ms。
+#: 不用目录 mtime：往已有 CSV 里追加行不会改目录时间，日历却变了。
+_DAY_CACHE: dict[str, tuple[tuple, list[str]]] = {}
+
+
+def _days_stamp(data_dir: str) -> tuple:
+    """目录指纹：csv 个数 + 总字节 + 最新 mtime(ns)。"""
+    n, size, newest = 0, 0, 0
+    try:
+        with os.scandir(data_dir) as it:
+            for e in it:
+                if not e.name.endswith(".csv") or e.name.startswith("_"):
+                    continue
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                n += 1
+                size += st.st_size
+                if st.st_mtime_ns > newest:
+                    newest = st.st_mtime_ns
+    except OSError:
+        return (0, 0, 0)
+    return (n, size, newest)
+
+
 def trading_days(data_dir: str, start: str = "", end: str = "") -> list[str]:
     """交易日历，直接取本地主力连续数据里出现过的日期。
 
     不调 `trade_cal` 是为了保证**衍生数据和行情数据严格同日**：如果日历多出
     一天而行情表没有，算出来的因子会多一行对不上 K 线；少一天则出现空洞。
     行情表就是唯一真相。
+
+    结果按目录指纹缓存（见 `_DAY_CACHE`）：目录没变就直接返回，一个文件都不读。
     """
-    dates: set[str] = set()
-    if not os.path.isdir(data_dir):
-        return []
-    for fn in os.listdir(data_dir):
-        if not fn.endswith(".csv") or fn.startswith("_"):
-            continue
-        try:
-            col = pd.read_csv(os.path.join(data_dir, fn), usecols=["date"])["date"]
-        except Exception:
-            continue
-        dates.update(pd.to_datetime(col, errors="coerce").dropna().dt.strftime("%Y%m%d"))
-    out = sorted(d for d in dates if d)
+    stamp = _days_stamp(data_dir)
+    hit = _DAY_CACHE.get(data_dir)
+    if hit is not None and hit[0] == stamp:
+        out = hit[1]
+    else:
+        dates: set[str] = set()
+        if not os.path.isdir(data_dir):
+            return []
+        for fn in os.listdir(data_dir):
+            if not fn.endswith(".csv") or fn.startswith("_"):
+                continue
+            try:
+                col = pd.read_csv(os.path.join(data_dir, fn), usecols=["date"])["date"]
+            except Exception:
+                continue
+            dates.update(pd.to_datetime(col, errors="coerce").dropna().dt.strftime("%Y%m%d"))
+        out = sorted(d for d in dates if d)
+        # 只留最近用到的几个目录：正常就一个 data_futures，多留几条是给
+        # 自检的临时目录用的，别让它变成无上限的增长
+        if len(_DAY_CACHE) > 8:
+            _DAY_CACHE.clear()
+        _DAY_CACHE[data_dir] = (stamp, out)
     if start:
         out = [d for d in out if d >= start]
     if end:
         out = [d for d in out if d <= end]
-    return out
+    return list(out)
 
 
 # ------------------------------------------------------------------ 单日取数
@@ -236,24 +281,6 @@ def build_curve(day_df: pd.DataFrame, basic: pd.DataFrame) -> pd.DataFrame:
     if m.empty:
         return pd.DataFrame(columns=CURVE_COLS)
 
-    def _fill(rec: dict, pre: str, sub: pd.DataFrame, with_code: bool) -> None:
-        # 用数组遍历而不是 iterrows()：离线重算一个品种要写三万多行，
-        # iterrows 每次都要现造一个 Series，光这一项就能占到总耗时的一大半。
-        n = len(sub)
-        codes = sub["ts_code"].to_numpy() if with_code else None
-        close = sub["close"].to_numpy(dtype=float)
-        dte = sub["dte"].to_numpy(dtype=float)
-        oi = sub["oi"].to_numpy(dtype=float)
-        for i in range(n):
-            j = i + 1
-            if with_code:
-                rec[f"{pre}{j}_code"] = codes[i]
-            # 价格保留 2 位、持仓量取整：aux 文件要随包分发，
-            # 全精度浮点会让 CSV 体积翻一倍而信息量几乎不变
-            rec[f"{pre}{j}_close"] = round(float(close[i]), 2)
-            rec[f"{pre}{j}_dte"] = int(dte[i])
-            rec[f"{pre}{j}_oi"] = int(round(float(oi[i])))
-
     keys = ["date", "fut_code", "exchange"]
 
     def _top(cols: list[str], asc: list[bool], n: int) -> pd.DataFrame:
@@ -274,30 +301,62 @@ def build_curve(day_df: pd.DataFrame, basic: pd.DataFrame) -> pd.DataFrame:
     counts = m.groupby(keys, sort=False).size()
     keep = set(counts[counts >= 2].index)
 
-    recs: dict[tuple, dict] = {}
+    def _put_wide(pre: str, d: pd.DataFrame, with_code: bool) -> pd.DataFrame:
+        """把「每组前 3 行」直接摊成宽表（2026-12-08 替换逐组迭代的旧 `_put`）。
 
-    def _put(pre: str, d: pd.DataFrame, with_code: bool) -> None:
-        for (day, fc, ex), g in d.groupby(keys, sort=False):
-            key = (day, fc, ex)
-            if key not in keep:
-                continue
-            rec = recs.get(key)
-            if rec is None:
-                rec = recs[key] = {"date": day, "symbol": fc, "exchange": ex}
-            _fill(rec, pre, g, with_code)
+        原来 `for (day, fc, ex), g in d.groupby(keys)` 逐组迭代 —— 一个品种
+        4800 个交易日、四套口径就是近两万个组对象，每次都要现切一个子表
+        （py-spy 20 秒采样里 `GroupBy.__iter__` + `_chop` 占掉一大块，实盘时
+        一个线程就吃掉 25% 的核）。这里改成「`cumcount` 定位第几腿」+ 布尔掩码
+        取值，全程不建子表；口径逐字不变：第 j 腿仍然是组内第 j 行
+        （`_top` 已按到期日排好序）。
+        """
+        if d.empty:
+            return pd.DataFrame()
+        if keep:
+            # 只留「当天至少两个合约」的组（单合约算不出价差）
+            d = d.merge(pd.DataFrame(list(keep), columns=keys), on=keys, how="inner")
+        if d.empty:
+            return pd.DataFrame()
+        # 组内序号：`d` 已按 (date, fut_code, exchange) 排好，所以 0/1/2 就是三条腿
+        leg = d.groupby(keys, sort=False).cumcount().to_numpy()
+        cols: dict = {}
+        for j in range(3):
+            m = leg == j
+            if not m.any():
+                break
+            sub = d[m]
+            ij = pd.MultiIndex.from_frame(sub[keys])
+            if with_code:
+                cols[f"{pre}{j + 1}_code"] = pd.Series(
+                    sub["ts_code"].to_numpy(), index=ij)
+            # 逐元素走 Python 的 round/int 而不是 np.round：两者虽然都是银行家
+            # 舍入，浮点路径不同，aux 文件要和历史版本逐位一致，这里不图那点速度
+            cols[f"{pre}{j + 1}_close"] = pd.Series(
+                [round(float(x), 2) for x in sub["close"].to_numpy()], index=ij)
+            cols[f"{pre}{j + 1}_dte"] = pd.Series(
+                [int(x) for x in sub["dte"].to_numpy()], index=ij)
+            cols[f"{pre}{j + 1}_oi"] = pd.Series(
+                [int(round(float(x))) for x in sub["oi"].to_numpy()], index=ij)
+        if not cols:
+            return pd.DataFrame()
+        return pd.DataFrame(cols)
 
-    # 原口径：纯按到期日。c*_code 留着 —— 排查「选进来的是哪张合约」时要用。
-    _put("c", _top(["dte", "close"], [True, True], 3), True)
+    parts = [
+        # 原口径：纯按到期日。c*_code 留着 —— 排查「选进来的是哪张合约」时要用。
+        _put_wide("c", _top(["dte", "close"], [True, True], 3), True),
+    ]
     # 筛活跃口径：先按持仓量降序取前 N（同量时近月优先），再按到期日排。
     # 这里不写 code 列：两组各三腿，省下 6 列能让随包分发的 aux 小一圈，
     # 真要查是哪张合约，用日期去 data_contracts 明细里对即可。
     for n in N_ACTIVE:
-        _put(f"o{n}_", _top(["oi", "dte"], [False, True], n), False)
-
-    rows = list(recs.values())
-    if not rows:
+        parts.append(_put_wide(f"o{n}_", _top(["oi", "dte"], [False, True], n), False))
+    parts = [p for p in parts if not p.empty]
+    if not parts:
         return pd.DataFrame(columns=CURVE_COLS)
-    out = pd.DataFrame(rows)
+    # 三套口径按 (date, fut_code, exchange) 对齐后横向拼起来
+    out = pd.concat(parts, axis=1).reset_index()
+    out = out.rename(columns={"fut_code": "symbol"})
     for c in CURVE_COLS:
         if c not in out.columns:
             out[c] = np.nan

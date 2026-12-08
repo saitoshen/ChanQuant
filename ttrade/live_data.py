@@ -150,12 +150,18 @@ def freshness(sym: str, ex: str, need: dict[str, bool],
     return out
 
 
-def supplement(sym: str, ex: str, need: dict[str, bool], progress=None) -> dict:
+def supplement(sym: str, ex: str, need: dict[str, bool], progress=None,
+               global_aux: bool = True) -> dict:
     """联网补齐日线与衍生数据。慢，必须放后台线程调用。
 
     `updater.update_futures` 只补这一条品种（新增 `symbols` 过滤），随后用天勤
     真实合约重算展期、用期权库重算 IV。某一步失败不阻断后面的步骤，结果里逐项
     写明原因，由调用方打日志。
+
+    `global_aux=False` 只跳**Tushare 那条全市场 aux**（`update_aux` 扫的是全市场
+    的交易日，一次就把所有品种都补了），天勤那条按品种的展期 / 期权照样跑。
+    补数线程按品种排队，几十个品种各跑一遍全市场 aux 纯属白烧 —— 见
+    `SupplementThread.submit`（2026-12-08）。默认 True 保持老调用 / 自检的口径。
     """
     # 🔴 按数据源分流（2026-11-25）：tushare 那条链写 data_futures_aux/，天勤那条
     # 写 data_tq/（curve + 期权库）。两套严格分开，不传 source 时两套都补（兼容
@@ -186,16 +192,25 @@ def supplement(sym: str, ex: str, need: dict[str, bool], progress=None) -> dict:
         except Exception as exc:                        # noqa: BLE001
             out["price"] = f"失败：{type(exc).__name__}: {str(exc)[:100]}"
     # Tushare 那条链：update_aux 写 data_futures_aux 的展期 CSV + opt_*.csv
+    #
+    # 🔴 这是**全市场**操作（`update_aux` 一次把所有品种、所有缺的交易日都补掉），
+    # 不是「补这一个品种」。补数线程按品种排队，几十个品种各来一遍 = 几十遍全市场
+    # 扫描（2026-12-08 实测：每遍光凑交易日历就 1.64s，还带 CSV 重写）。
+    # 所以由调用方按**批**决定跑不跑：`global_aux=False` 时直接跳过，天勤那条
+    # 按品种的展期 / 期权不受影响。
     try:
         if src in ("tushare", "both") and (need.get("curve") or need.get("opt")):
-            from ttrade import updater
+            if not global_aux:
+                out["aux"] = "本批已补过（全市场操作，按批跑一次）"
+            else:
+                from ttrade import updater
 
-            res = updater.update_aux(
-                None, range_key="1y",
-                want_contracts=bool(need.get("curve")),
-                want_options=bool(need.get("opt")),
-                progress=progress)
-            out["aux"] = f"补了 {getattr(res, 'days', 0)} 个交易日"
+                res = updater.update_aux(
+                    None, range_key="1y",
+                    want_contracts=bool(need.get("curve")),
+                    want_options=bool(need.get("opt")),
+                    progress=progress)
+                out["aux"] = f"补了 {getattr(res, 'days', 0)} 个交易日"
     except Exception as exc:                            # noqa: BLE001
         out["aux"] = f"失败：{type(exc).__name__}: {str(exc)[:100]}"
     sess = None
@@ -255,10 +270,12 @@ class SupplementThread:
             return cls._inst
 
     def __init__(self) -> None:
-        self._q: list[tuple[str, str, dict]] = []
+        self._q: list[tuple[str, str, dict, bool]] = []
         self._busy = False
         self._last: dict[str, float] = {}
         self._log = None
+        #: 上一次跑「全市场 aux」的时刻（monotonic）。见 `submit` 里的说明。
+        self._aux_at = 0.0
 
     def submit(self, sym: str, ex: str, need: dict[str, bool], log=None) -> bool:
         # key 带上 source：同一品种 Tushare / 天勤是两条独立链路，各自节流，
@@ -272,7 +289,18 @@ class SupplementThread:
         self._last[key] = now
         if log is not None:
             self._log = log
-        self._q.append((sym, ex, dict(need)))
+        # 🔴 「全市场 aux」按**批**跑一次（2026-12-08）：`update_aux` 一次就把
+        # 所有品种、所有缺的交易日都补了，跟具体是哪个品种无关。原来每个品种
+        # 各跑一遍，几十个品种就是几十遍全市场扫描（每遍 1.64s 起步，还带 CSV
+        # 重写）。这里给排队项打个标记，只有「距上次 ≥10 分钟」的那一条才做；
+        # 天勤那条按品种的展期 / 期权仍然每条都做（它真的只补这一个品种）。
+        want_global = bool(need.get("curve") or need.get("opt")) \
+            and need.get("source") in (None, "tushare", "both")
+        batch_aux = False
+        if want_global and now - self._aux_at >= 600:
+            self._aux_at = now
+            batch_aux = True
+        self._q.append((sym, ex, dict(need), batch_aux))
         if not self._busy:
             self._busy = True
             threading.Thread(target=self._run, daemon=True,
@@ -284,10 +312,10 @@ class SupplementThread:
             if not self._q:
                 self._busy = False
                 return
-            sym, ex, need = self._q.pop(0)
+            sym, ex, need, batch_aux = self._q.pop(0)
             log = self._log
             try:
-                r = supplement(sym, ex, need)
+                r = supplement(sym, ex, need, global_aux=batch_aux)
                 if log is not None:
                     log(f"{sym}_{ex}：数据补齐 {r}")
             except Exception as exc:                    # noqa: BLE001
