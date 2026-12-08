@@ -4272,6 +4272,10 @@ class PortfolioPage(QWidget):
 
     def _stop_live(self) -> None:
         self._live_timer.stop()
+        # 作废还没跑完的「逐腿补数」时间片：换了策略 / 关了页面还接着跑旧的那份，
+        # 会往新视图里塞旧品种的 K 线
+        self._catch_seq = int(getattr(self, "_catch_seq", 0)) + 1
+        self._catch_job = None
         self._live_cfg = self._live_base = None
         self._live_sid = ""
         self._live_busy = False
@@ -4323,6 +4327,13 @@ class PortfolioPage(QWidget):
             self._catch_up_frames()
         self._live_timer.start()
 
+    #: 逐腿补数 / 重算的**时间片**（秒）。见 `_catch_up_frames` 的注释：
+    #: 几十条腿一口气跑完，主线程会僵住几十秒（2026-12-08 用户「点查看回测像卡死」）。
+    CATCH_SLICE = 0.12
+    #: 腿数不超过这个数就一次做完 —— 两三条腿切成片只是徒增复杂度，
+    #: 自检也是走这个分支（`processEvents()` 一次就得看到终态）。
+    CATCH_INLINE_MAX = 3
+
     def _catch_up_frames(self) -> None:
         """多品种 / 截面：把每一腿的行情补到**当下**，并重算那一腿的信号。
 
@@ -4331,49 +4342,61 @@ class PortfolioPage(QWidget):
              和单品种回测同一条路，走 `_merge_seg` 的「缺交易日就不拼」判据；
           ② 引擎已经推过的实时段（`_live_seg(子sid)`）。
         都拿不到就保留本地历史，图停在库尾，不报错。
+
+        🔴 **切成时间片**（2026-12-08）：一条腿要「补数 + 重放一遍单品种回测 +
+        重画 K 线」，几十条腿就是几十秒。原来这里是一条 `for` 跑到底，主线程
+        被占满 —— 界面上就是「点了查看回测，整个窗口卡死，几十秒后才一起出来」。
+        现在每片最多 `CATCH_SLICE` 秒，做完一片就用 0ms 定时器把控制权交回
+        事件循环：图一片一片地出来，还能中途切页 / 再点一次（新的一轮会作废旧
+        的那一轮，见 `_catch_seq`）。
         """
         cfg = self._live_cfg
         if cfg is None or not isinstance(self._live_base, dict) or not self._live_base:
             return
-        mk = replay.market_of(cfg)
-        period = cfg.period or "1d"
-        moved, tail_ok = 0, False
-        for key, base in list(self._live_base.items()):
+        self._catch_seq = int(getattr(self, "_catch_seq", 0)) + 1
+        job = {
+            "seq": self._catch_seq,
+            "mk": replay.market_of(cfg),
+            "period": cfg.period or "1d",
+            "queue": list(self._live_base.items()),
+            "moved": 0,
+            "tail_ok": False,
+            "fresh": {},
+            "budget": (1e9 if len(self._live_base) <= self.CATCH_INLINE_MAX
+                       else self.CATCH_SLICE),
+        }
+        self._catch_job = job
+        self._catch_step()
+
+    def _catch_step(self) -> None:
+        """跑一片；没跑完就 `QTimer.singleShot(0, ...)` 接着跑。"""
+        job = getattr(self, "_catch_job", None)
+        cfg = self._live_cfg
+        if job is None or job["seq"] != getattr(self, "_catch_seq", 0) \
+                or cfg is None or not isinstance(self._live_base, dict):
+            # 被新的一轮 / `_stop_live` 作废了：安静退出，别再碰视图
+            if job is not None and job["seq"] != getattr(self, "_catch_seq", 0):
+                self._catch_job = None
+            return
+        _tabs, view = self._ensure_view("portfolio")
+        t0 = time.monotonic()
+        while job["queue"] and time.monotonic() - t0 < job["budget"]:
+            key, base = job["queue"].pop(0)
             live = None
             if callable(self._tail):
                 try:
-                    live = self._tail(mk, key, period, base)
+                    live = self._tail(job["mk"], key, job["period"], base)
                 except Exception:              # noqa: BLE001
                     live = None
             if live is not None and len(live):
-                tail_ok = True
+                job["tail_ok"] = True
             if live is None or not len(live):
                 live = self._live_seg((self._live_syms or {}).get(key, ""))
             merged = self._merge_seg(base, live, f"{cfg.title()} {key}")
             if merged is not base and len(merged) > len(base):
                 self._live_base[key] = merged
-                moved += 1
-        if moved:
-            last = max(v.index[-1] for v in self._live_base.values())
-            self._on_log(
-                f"{cfg.title()}：{moved} 个品种的 K 线已补到 {last:%m-%d %H:%M}"
-                + ("（借用已有会话的实时 K 线）" if tail_ok else "（来自引擎已推的实时段）"))
-        self._redraw_legs()
-
-    def _redraw_legs(self) -> None:
-        """把（补过历史的）每一腿重新算一遍信号并画出来。
-
-        多品种逐腿跑一遍单品种回放（和 `_apply_live_multi` 同一个口径，`_leg_cfg`
-        负责把父配置拆成单品种）；截面腿不自己算信号 —— 净值由父级一篮子权重给，
-        拿腿自己的规则算会画出另一个信号，标在 K 线上就是误导。
-        """
-        cfg = self._live_cfg
-        base = self._live_base
-        if cfg is None or not isinstance(base, dict) or not base:
-            return
-        _tabs, view = self._ensure_view("portfolio")
-        fresh: dict = {}
-        for key, merged in base.items():
+                job["moved"] += 1
+            # 逐腿重算信号（截面腿不自己算：净值由父级一篮子权重给）
             if merged is None or not len(merged):
                 continue
             try:
@@ -4383,19 +4406,29 @@ class PortfolioPage(QWidget):
                     rp = replay.run(self._leg_cfg(cfg, key), merged, with_bh=False)
                     df_show = rp.df if rp.ok else merged
                     if rp.ok:
-                        fresh[key] = rp
+                        job["fresh"][key] = rp
                 view.update_leg_kline(key, df_show)
             except Exception as exc:           # noqa: BLE001
                 self._on_log(f"{key} K 线重算失败：{type(exc).__name__}: {exc}")
+        if job["queue"]:
+            QTimer.singleShot(0, self._catch_step)
+            return
+        self._catch_job = None
+        if job["moved"]:
+            last = max(v.index[-1] for v in self._live_base.values()
+                       if v is not None and len(v))
+            self._on_log(
+                f"{cfg.title()}：{job['moved']} 个品种的 K 线已补到 {last:%m-%d %H:%M}"
+                + ("（借用已有会话的实时 K 线）" if job["tail_ok"] else "（来自引擎已推的实时段）"))
         # 交易记录跟着那一腿的新信号重建（多品种）：只换 K 线的话，补到最新之后
         # 图上已经平仓、表里最后一笔还停在几天前。截面腿不算自己的信号
         # （净值由父级一篮子权重给），没有「逐腿交易」可换
-        view.update_leg_trades(fresh)
+        view.update_leg_trades(job["fresh"])
         # 补过之后确定有行情了，**再把「K线与信号」页签摆出来**：
         # `show_result()` 里 `_hide_chart_if_no_frames()` 是按「当时有没有
         # leg_frames」判的，多品种 / 截面在补数之前可能是空的；不补这一下，
         # 页签就一直藏着，用户看到的是「这一页不见了」。
-        if any(v is not None and len(v) for v in base.values()):
+        if any(v is not None and len(v) for v in self._live_base.values()):
             set_tab_visible(_tabs, "K线与信号", True)
 
     def _leg_cfg(self, cfg, key: str):

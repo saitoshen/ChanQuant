@@ -534,6 +534,12 @@ def _last_daily_close(symbol: str, exchange: str = "") -> float:
 #: 时每秒醒 10 次 —— 有消息时 `wait_update` 会立刻返回，不受这个数影响。
 PUMP_SEC = 0.1
 
+#: `LiveHub.bars()` 的结果复用窗口（秒）。
+#:
+#: 见那个方法的注释：一次 10~35ms，一秒被叫几十次 ⇒ 一个核就没了。
+#: 150ms 对 bar 级信号无影响，又足以把「同一轮里五六个订阅各要一次」合成一次。
+BARS_TTL = 0.15
+
 
 def _serial(fn):
     """把这个方法的**整段**包进会话锁（`LiveHub._lock`）。
@@ -1379,14 +1385,31 @@ class LiveHub:
         落在时段外的那些 —— 只砍尾，因为 bar 是按时间排的，中间不会冒出一根
         「时段外」的（真冒出来说明这张表本身配错了，那是另一件事）。
         只砍尾还有个好：通常是 0 根，`while` 一次就退出，不拖慢刷新。
+
+        🔴 **同一份结果在 150ms 内复用**（2026-12-08）：这条链
+        `bars_from_serial → resample` 一次要 10~35ms（合成周期还要多），而
+        5 个账户 worker 每个 tick 都会给每条订阅各要一次 —— 一秒几十次，
+        光这一项就把一个核吃满、跟主线程抢 GIL（研究页/回测「卡住」的来源）。
+        150ms 的滞后对**bar 级信号**没有影响（信号本来就按 bar 收盘算，
+        tick 级的实时价走 `state()` 里的 quote，不走这里）。
         """
-        df = resample(bars_from_serial(self._klines, self.period), self._n)
+        now = time.monotonic()
+        hit = getattr(self, "_bars_hit", None)
+        # 键里带 `_n` 和序列对象身份：换周期 / 换订阅必然重算，别串到别人的数据
+        if (hit is not None and hit[0] == (self._n, id(self._klines))
+                and now - hit[1] < BARS_TTL):
+            df = hit[2]
+        else:
+            df = resample(bars_from_serial(self._klines, self.period), self._n)
+            self._bars_hit = ((self._n, id(self._klines)), now, df)
         if df.empty or symbols_info.in_session(self._sym, self._ex):
-            return df
+            # 浅拷贝：调用方往上面加列 / 改 attrs 不该污染缓存（pandas 3 的 CoW
+            # 保证「写入即分裂」，所以这一下几乎不花钱）
+            return df.copy(deep=False)
         j = len(df) - 1
         while j >= 0 and not symbols_info.in_session(self._sym, self._ex, df.index[j]):
             j -= 1
-        return df.iloc[: j + 1]
+        return df.iloc[: j + 1].copy(deep=False)
 
     @_serial
     def state(self) -> LiveState:

@@ -504,8 +504,28 @@ def merge_bars(df: pd.DataFrame, n: int, mode: str | None = None) -> pd.DataFram
     agg = {k: v for k, v in agg.items() if k in d.columns}
     g = d.groupby(gk, sort=True)
     out = g.agg(agg)
-    idx = g.apply(lambda x: x.index[-1], include_groups=False)
-    out.index = pd.DatetimeIndex(idx.to_numpy())
+    # bar 的时间取**每组最后一根**（收盘时刻口径）。
+    #
+    # 🔴 这里原来是 `g.apply(lambda x: x.index[-1], include_groups=False)`。
+    # pandas 3.0 下「groupby + Python lambda」是整条实时链路最大的热点：
+    # 8000 根 118ms、24000 根 353ms，而这个函数在实盘 worker 里**每轮 tick
+    # 每个订阅（品种×周期）**都要跑一遍 ⇒ 空闲就吃掉一个核、反复抢 GIL，
+    # 主线程（研究页回测 / 查看回测 / 画图）被饿到几十秒不响应
+    # （2026-12-08 py-spy 20 秒采样：60% 自耗时都在这行）。
+    #
+    # `g.tail(1)` 是同一语义的向量化写法（每组留最后一行），实测 0.9ms / 2.4ms
+    #（131×/147×），索引逐位一致（含重复时间戳、session 档）。
+    # 排序要跟着 `g.agg(sort=True)` 走：分组键排一遍，否则输入不是按时间排的时候
+    # 两边的行序会错开（agg 是按键排的，tail 是按原始行序给的）。
+    last_rows = g.tail(1)
+    order = [c for c in ("trading_day", "_run", "_g") if c in last_rows.columns]
+    if order:
+        last_rows = last_rows.sort_values(order, kind="stable")
+    if len(last_rows) == len(out):
+        out.index = pd.DatetimeIndex(last_rows.index)
+    else:                                  # 兜底：真对不上就退回慢的那条，别出错数
+        idx = g.apply(lambda x: x.index[-1], include_groups=False)
+        out.index = pd.DatetimeIndex(idx.to_numpy())
     out.index.name = "datetime"
     return out
 

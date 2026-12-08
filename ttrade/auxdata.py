@@ -49,6 +49,44 @@ _cache: dict[str, tuple[float, pd.DataFrame]] = {}
 # IV 档位解析结果（品种 + bar 档 → `1d`/`1h`/`5m`），键里带期权库 mtime
 _ivp_cache: dict[str, tuple[float, str]] = {}
 
+#: `attach_for_period()` 的结果 LRU（2026-12-08）。
+#:
+#: 键里带「这份行情是谁」：品种 / 交易所 / 周期 / 曲线源 / aux 目录，再加帧指纹
+#: （行数 + 首末时间戳 + 列名）。同一份行情重复挂同一批衍生列时直接命中。
+#:
+#: 为什么值得缓存：走天勤源时一次要 1.5~2.4 秒（每档 IV 覆盖原来各开一次 DuckDB
+#: 连接，见 `optstore.iv_spans`），而研究页每换一个参数、组合页每一条腿都会把
+#: 同一份行情重新挂一遍 —— 纯属白烧。
+#:
+#: 只留 16 条、总量 40 万行：一屏看不过来那么多品种，多留只是占内存
+#: （5m 全帧 22 万根 × 47 列 ≈ 80MB，按「条数」限制会让内存爆掉，
+#: 所以再压一条**行数总量**的线，超了就从最旧的开始丢）。
+_attach_cache: "dict[tuple, pd.DataFrame]" = {}
+_attach_order: "list[tuple]" = []
+_attach_rows = [0]
+_ATTACH_MAX = 16
+_ATTACH_ROWS_MAX = 400_000
+
+
+def _attach_drop(key: tuple) -> None:
+    df = _attach_cache.pop(key, None)
+    if df is not None:
+        _attach_rows[0] -= len(df)
+    try:
+        _attach_order.remove(key)
+    except ValueError:
+        pass
+
+
+def _frame_stamp(df: pd.DataFrame) -> tuple:
+    """帧指纹：行数 + 首末时间戳（纳秒）+ 列名。O(1)，不扫数据。"""
+    idx = df.index
+    try:
+        first, last = int(idx[0].value), int(idx[-1].value)
+    except Exception:                          # noqa: BLE001 - 非时间索引
+        first = last = 0
+    return (len(df), first, last, tuple(map(str, df.columns)))
+
 
 def curve_path(aux_dir: str, symbol: str, exchange: str) -> str:
     return os.path.join(aux_dir, f"{symbol}_{exchange}.csv")
@@ -251,8 +289,10 @@ def _iv_period_for(df: pd.DataFrame, symbol: str) -> str:
         slot = 0
     # 同档 → 比它粗的。粗档覆盖更长，退档时不会突然只剩几个月有数
     cands = [own] + list(_IV_PERIODS[slot + 1:])
-    day_span = OS.iv_span(symbol, "1d")
-    spans = {p: OS.iv_span(symbol, p) for p in cands}
+    # 一次连接把「日频 + 所有候选档」一起问掉：原来 7 个 `iv_span()` 各开一次
+    # DuckDB 连接，光连接就 1.5 秒（2026-12-08 剖析），组合页几十个品种直接几十秒
+    spans = OS.iv_spans(symbol, ["1d"] + cands)
+    day_span = spans.get("1d")
     picked = _pick_iv_tier(cands, spans, day_span)
     _ivp_cache[key] = (stamp, picked)
     return picked
@@ -446,8 +486,34 @@ def attach_for_period(
 
     if curve_source is None:
         curve_source = curve_source_of(period)
+    # 结果 LRU（2026-12-08）：同一份行情反复挂同一批衍生列时直接命中。
+    # 键里的帧指纹含行数与首末时间戳 —— 库尾一更新、区间一换就是新键，
+    # 不会把旧衍生列当成新的用。返回**浅拷贝**：调用方拿到的是自己的表，
+    # 往上面加列 / 改 attrs 都不会污染缓存（pandas 3 的 CoW 保证写入即分裂）。
+    key = (str(symbol), str(exchange), str(period), str(curve_source),
+           str(aux_dir), _frame_stamp(df))
+    hit = _attach_cache.get(key)
+    if hit is not None:
+        # 命中也算一次使用：挪到队尾，别让热的那份被冷品种挤掉
+        try:
+            _attach_order.remove(key)
+        except ValueError:
+            pass
+        _attach_order.append(key)
+        return hit.copy(deep=False)
     fn = attach if is_daily(period) else attach_intraday
-    return fn(df, symbol, exchange, aux_dir, curve_source)
+    out = fn(df, symbol, exchange, aux_dir, curve_source)
+    # 单张表就超过总量上限的（全历史 5m）不缓存：存它会把别的全挤掉，
+    # 而且这种帧一换周期就整份重算，命中率本来就低
+    if len(out) <= _ATTACH_ROWS_MAX:
+        _attach_cache[key] = out
+        _attach_order.append(key)
+        _attach_rows[0] += len(out)
+        while (_attach_order and
+               (len(_attach_order) > _ATTACH_MAX
+                or _attach_rows[0] > _ATTACH_ROWS_MAX)):
+            _attach_drop(_attach_order[0])
+    return out
 
 
 def _use_iv_period(aux_dir: str, symbol: str, exchange: str,

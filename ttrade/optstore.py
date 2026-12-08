@@ -170,23 +170,44 @@ def iv_span(symbol: str, period: str = "1d"):
       只有 40 来天。只判新旧的闸门会放它进来，于是前面两个月 5m、后面四年日频，
       精度前后不一致 —— 这正是 `_iv_period_for` 要拦的东西
     """
-    if not exists():
-        return None
-    for v in iv_candidates(symbol):
-        try:
-            with connect(read_only=True) as con:
-                row = con.execute(
-                    "SELECT count(*), min(dt), max(dt),"
-                    " count(DISTINCT CAST(dt AS DATE)) FROM option_iv"
-                    " WHERE variety = ? AND period = ?",
-                    [v, period],
-                ).fetchone()
-        except Exception:      # noqa: BLE001 - 库正被写、文件不在，都当「没有」
-            return None
-        if row and row[0]:
-            return (int(row[0]), pd.Timestamp(row[1]), pd.Timestamp(row[2]),
-                    int(row[3]))
-    return None
+    return iv_spans(symbol, [period]).get(period)
+
+
+def iv_spans(symbol: str, periods) -> dict:
+    """**一次连接**问多档覆盖，返回 `{period: span 或 None}`（2026-12-08）。
+
+    ## 为什么要批量
+
+    `_iv_period_for()` 判一档要问「本档 + 所有更粗的档 + 日频」，5m 上就是 7 个
+    查询。原来每个查询各开一次 `duckdb.connect()` —— 单次连接 ~54ms，7 次就是
+    **1.5 秒**，占了整个 `attach_for_period()` 的 65%（2026-12-08 剖析）。
+    组合页一次「查看回测」有几十个品种，等于几十秒纯在开连接。
+
+    合成一次连接之后同样的 7 个查询只要 ~0.2 秒。口径没变：仍然按
+    `iv_candidates()` 的顺序逐个写法试，某个写法没有数据才换下一个。
+    """
+    want = list(dict.fromkeys(str(p) for p in (periods or [])))
+    out: dict = {p: None for p in want}
+    if not want or not exists():
+        return out
+    cands = iv_candidates(symbol)
+    try:
+        with connect(read_only=True) as con:
+            for p in want:
+                for v in cands:
+                    row = con.execute(
+                        "SELECT count(*), min(dt), max(dt),"
+                        " count(DISTINCT CAST(dt AS DATE)) FROM option_iv"
+                        " WHERE variety = ? AND period = ?",
+                        [v, p],
+                    ).fetchone()
+                    if row and row[0]:
+                        out[p] = (int(row[0]), pd.Timestamp(row[1]),
+                                  pd.Timestamp(row[2]), int(row[3]))
+                        break
+    except Exception:          # noqa: BLE001 - 库正被写、文件不在，都当「没有」
+        return {p: None for p in want}
+    return out
 
 
 def has_iv(symbol: str, period: str = "1d") -> bool:
