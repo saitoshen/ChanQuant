@@ -24334,6 +24334,43 @@ def _run() -> tuple[bool, list[str]]:
 
     check("弹窗开着时不重算（`_purecall` 崩溃的根因）", _modal_guard_blocks)
 
+    def _frame_gap_guard():
+        """帧**内部**缺 bar 就不算信号（2026-12-09 SBBox 重复开仓）。
+
+        现场：本地库止于 12-08 22:00（盘中不写库），天勤那段只回填到 12-08
+        13:00，中间的 10:00 / 11:00 谁都没有。`hole_days()` 按交易日判，抓不到
+        这种「同一天内部的洞」；拼出来的帧索引看着连续，就拿去算波段突破了 ——
+        CF 理论被算成 0（账户实际空 21 手），SA 重启后又按 0 的基线补开，
+        账户变 -88、理论 -44。
+        """
+        import pandas as _pd
+
+        from ttrade.strategy_runner import PortfolioRunner
+
+        r = PortfolioRunner.__new__(PortfolioRunner)      # 只借这个纯函数
+        idx = []
+        for d in ("2026-12-04", "2026-12-07", "2026-12-08", "2026-12-09"):
+            for h in (9, 10, 11, 13, 14, 21, 22):
+                idx.append(_pd.Timestamp(f"{d} {h:02d}:00"))
+        full = _pd.DataFrame({"close": 1.0}, index=_pd.DatetimeIndex(idx))
+        exp = full.index[-1]
+        if r._missing_today(full, exp):
+            raise RuntimeError("完整帧被判成缺根")
+        cut = full.drop(index=[_pd.Timestamp("2026-12-09 10:00"),
+                               _pd.Timestamp("2026-12-09 11:00")])
+        got = {f"{t:%m-%d %H:%M}" for t in r._missing_today(cut, exp)}
+        if got != {"12-09 10:00", "12-09 11:00"}:
+            raise RuntimeError(f"缺根没抓全：{sorted(got)}")
+        # 半天市：当天只到 11:00，后面几根本来就不开市 ⇒ 不许误判
+        half = full[full.index <= _pd.Timestamp("2026-12-09 11:00")]
+        bad = r._missing_today(half, _pd.Timestamp("2026-12-09 11:00"))
+        if bad:
+            raise RuntimeError(f"半天市被误判成缺根：{[str(t)[5:16] for t in bad]}")
+        return ("帧内部缺 bar 能抓到（10:00/11:00）；完整帧和半天市都不误判 —— "
+                "残帧上不再播种理论仓")
+
+    check("帧内部缺 bar 时不算信号（SBBox 重复开仓的根因）", _frame_gap_guard)
+
     # 跑完就把进度文件收掉：留着会让下一轮的诊断以为"上次崩过"。
     # 崩溃时走不到这里，文件正好留下最后一项的名字。
     if _prog is not None:

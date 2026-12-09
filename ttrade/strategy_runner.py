@@ -3601,6 +3601,50 @@ class PortfolioRunner:
         """这段 K 线里缺掉的交易日。判据见模块级 `hole_days()`。"""
         return hole_days(df)
 
+    def _missing_today(self, df: pd.DataFrame, exp) -> list:
+        """最近三个自然日里**帧内部**缺掉的 bar —— 拿前几天的时刻并集当模板。
+
+        为什么 `hole_days()` 抓不到：它按**交易日**判，同一天内部缺几根在它眼里
+        就是连续的。2026-12-09 SBBox 现场正是这种：本地库止于 12-08 22:00
+        （盘中不写库），天勤那段只回填到 12-08 13:00 —— 中间的 10:00 / 11:00
+        两根谁都没有，拼出来的帧索引看着完全连续，拿去算波段突破就是另一个
+        结果（CF 理论被算成 0，账户里其实空着 21 手）。帧尾那道闸（`exp`）只
+        管「最后一根够不够新」，管不了中间的洞。
+
+        模板取**最近 6 个自然日的时刻并集**，不能只取上一个自然日：它自己可能
+        就是残缺的那一天（库里一段 + 补数段一段），拿残缺模板去比残缺帧，缺口
+        会被比对成「本来就没有这根」。并集就不一样了 —— 只要前几天里出现过
+        10:00，今天少了它就算缺。
+
+        只认「位于当天最后一根**之前**的缺失」：节前半天市那种「后半段本来
+        就不开市」不算缺，否则那天整日降级、白白不交易。帧尾够不够新交给
+        `expected_last_bar()` 那道闸，两边分工不重叠。
+        """
+        if exp is None or df is None or df.empty:
+            return []
+        days = df.index.normalize().unique()
+        if len(days) < 2:
+            return []
+        idx = df.index
+        norm = idx.normalize()
+        want: set = set()
+        for d in days[-6:-1]:
+            for t in idx[norm == d]:
+                want.add(t.time())
+        if not want:
+            return []
+        out = []
+        for d in days[-3:]:
+            have = set(idx[norm == d])
+            if not have:
+                continue
+            last = max(have)
+            for tm in sorted(want):
+                t2 = pd.Timestamp.combine(pd.Timestamp(d).date(), tm)
+                if t2 <= exp and t2 <= last and t2 not in have:
+                    out.append(t2)
+        return out
+
     def _note_own_write(self) -> None:
         """记下「库刚刚被我写过」，避免把自己写的那一次当成「用户补了数据」。
 
@@ -4028,10 +4072,30 @@ class PortfolioRunner:
         # 实时序列也还没回补完。在这上面算出的 signal 和回测是两码事，不能拿去下单。
         exp = expected_last_bar(st.cfg.symbol, st.cfg.exchange, st.cfg.period)
         step = pd.Timedelta(seconds=barclock.rt_sec(st.cfg.period))
-        if exp is not None and merged.index[-1] < exp - step:
+        # 🔴 判据是「帧尾必须 >= exp」，**不许再减一根**（2026-12-09 SBBox 现场）。
+        # `expected_last_bar` 回的是「已经走完的最后一根的起点」，帧尾比它旧就是
+        # 落后。原来写成 `< exp - step`，等于放行「只差一根」—— 中午重启那天
+        # 帧尾停在 10:00、exp 是 11:00，`10:00 < 11:00 - 1h` 为假，残帧照样算信号，
+        # 冷启动把 target 播成 0；等 13:31 真信号上来，按 0 的基线去"补开"，
+        # SA 就开了两遍 44 手（账户 -88、理论 -44）。
+        if exp is not None and merged.index[-1] < exp:
             note = (f"行情帧停在 {merged.index[-1]:%m-%d %H:%M}，"
                     f"按交易时段此刻该到 {exp:%m-%d %H:%M}（本地库没补上/实时未回补完），"
                     "本根不算信号")
+            if self._gap_note.get(key) != note:
+                self._gap_note[key] = note
+                st.last_action = note
+                self._log(f"{st.title()}：{note}")
+            return _degrade(note, pd.DataFrame())
+        # 🔴 同一天内部的缺口：`hole_days()` 按交易日判，抓不到这种「库里一段 +
+        # 补数段一段、中间空几根」的缝。残帧上算出来的 signal 和回测（库补齐后）
+        # 不是一回事，拿它播种理论仓就是「重启一次盘面全错」（2026-12-09）。
+        miss_today = self._missing_today(merged, exp)
+        if miss_today:
+            note = ("最近一个交易日缺 " + str(len(miss_today)) + " 根（"
+                    + "、".join(f"{t:%m-%d %H:%M}" for t in miss_today[:4])
+                    + ("…" if len(miss_today) > 4 else "")
+                    + "），本地库与补数段中间空了一段 —— 先补历史再算信号")
             if self._gap_note.get(key) != note:
                 self._gap_note[key] = note
                 st.last_action = note
