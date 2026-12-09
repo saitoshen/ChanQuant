@@ -3838,6 +3838,46 @@ class PortfolioRunner:
                     return pd.DataFrame()
         except Exception:                        # noqa: BLE001
             pass
+
+        # ④ 段尾必须够着「此刻该走完的最后一根」（2026-12-09 SBBox）。
+        #
+        # 🔴 现场：12:52 重启、12:59 首算播种。CF 库里止于 12-08 09:00，天勤段
+        # 本该给 12-08 10:00 → 12-09 11:00 共 9 根，实际切出来只有尾巴几根
+        # —— 序列还在异步回填，`peek()` 拿到的是半截。`merge_live()` 照单全收，
+        # 拼出来的帧**头尾都够着**（`hole_days` 按交易日判，两天各有一根就报不了
+        # 缺），中间那截是空的。回测在一条带洞的 bar 链上算波段突破，结论就是
+        # 「空仓」⇒ target 播成 0；等 13:31 数据补齐、回测算出「11:00 该开 −44」，
+        # 账户里已经空着 44 手，按 0 的基线去"补开"就变成 88 手（实盘 12-09）。
+        #
+        # 判据用 `expected_last_bar()`（和帧尾闸同一个函数），**不许减一根**：
+        # 段尾比它旧 ⇔ 天勤序列没回填完 / length 不够。
+        # 处理：① 加倍 length 重订一次 —— `request_base_kline` 幂等（#285），
+        #       重订只是把这条序列要得更长，不会把已回填的丢掉；
+        #       ② 本轮返回空 ⇒ 上层降级、**不播种**，等序列长齐了下一轮再算。
+        # 只降级不写库：用户定的方案就是「补到内存里拼接」，写库那条路只在换月走。
+        try:
+            exp = expected_last_bar(st.cfg.symbol, st.cfg.exchange, st.cfg.period)
+        except Exception:                        # noqa: BLE001
+            exp = None
+        if exp is not None and seg.index[-1] < exp:
+            want = 0
+            try:
+                src2, _n2 = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))
+                want = int(barclock.live_len(st.cfg.symbol, st.cfg.exchange,
+                                             src2) or 0) * 2
+            except Exception:                    # noqa: BLE001
+                want = 0
+            if want:
+                try:
+                    self.feed.request_base_kline(tq, dur, want)
+                except Exception:                # noqa: BLE001
+                    pass
+            self._base_note(
+                st, f"基础行情（天勤）只补到 {seg.index[-1]:%m-%d %H:%M}，"
+                    f"按交易时段该到 {exp:%m-%d %H:%M}"
+                    f"（本地库止于 {base.index[-1]:%m-%d %H:%M}）—— 序列还没"
+                    f"回填完（{len(seg)} 根），已加倍重订，本根不算信号")
+            return pd.DataFrame()
         self._base_note(st, "")
         return seg
 

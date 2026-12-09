@@ -13069,6 +13069,7 @@ def _run() -> tuple[bool, list[str]]:
 
             def __init__(self, ser, ready=True):
                 self._ser, self._ready = ser, ready
+                self.redo = []           # 守卫 ④ 命中后要加倍 length 重订
 
             def base_ready(self):
                 return self._ready
@@ -13076,8 +13077,17 @@ def _run() -> tuple[bool, list[str]]:
             def peek_base_kline(self, tq, dur):
                 return self._ser
 
+            def request_base_kline(self, tq, dur, length):
+                self.redo.append(int(length))
+
         r = _SR.PortfolioRunner()
         r._log_fn = lambda _m: None
+        # 🔴 `expected_last_bar()` 按**真实时钟**算，而这一项的桩是写死的
+        # 2026-12-01 —— 不打桩的话守卫 ④（「段尾必须够着此刻该走完的最后一根」）
+        # 会把每一段都判成残段：真跑是 12-09，桩才到 12-01。测守卫本身放到 ⑨。
+        _exp = {"v": pd.Timestamp("2026-12-01 00:00")}
+        _real_exp = _SR.expected_last_bar
+        _SR.expected_last_bar = lambda *_a, **_k: _exp["v"]
         st = _SR.SlotState(cfg=SStore.StrategyConfig(
             sid="t-shadow", name="t-shadow", symbol="RB", exchange="SHFE",
             period="1d", family="rule", rule_key="ma_cross"))
@@ -13188,6 +13198,7 @@ def _run() -> tuple[bool, list[str]]:
 
         t5 = pd.date_range("2026-12-01 09:00", "2026-12-01 10:25", freq="5min")
         r.feed = _Feed(_ser([t.strftime("%Y-%m-%d %H:%M") for t in t5], 2999.0))
+        _exp["v"] = pd.Timestamp("2026-12-01 10:25")   # 影子已到「此刻该到的那根」
         r._switch_between = lambda *_a: False
         r._shadow_notes = {}
         st30 = _SR.SlotState(cfg=SStore.StrategyConfig(
@@ -13212,6 +13223,31 @@ def _run() -> tuple[bool, list[str]]:
         # 最后两根必须在（这正是用户「少最后两根 K 线」的现场）
         assert len(got30) >= 2 and idx30[-1] == "10:25", (
             f"30m 帧尾丢了：{idx30}")
+
+        # ⑨ 守卫 ④：影子**只补到 10:25**（此刻该到 11:00）⇒ 不许拿这段算信号。
+        #    2026-12-09 SBBox 现场：12:52 重启、12:59 首算，天勤序列还在异步回填，
+        #    `peek()` 拿到半截；`merge_live()` 照单全收 ⇒ 帧头尾都"够着"、中间空
+        #    一段 ⇒ 波段突破算出「空仓」⇒ target 播成 0 ⇒ 13:31 数据补齐后同一根
+        #    变成"新开仓"，SA 由此开了两遍 44 手（账户 −88 / 理论 −44）。
+        _exp["v"] = pd.Timestamp("2026-12-01 11:00")
+        rf = _Feed(_ser([t.strftime("%Y-%m-%d %H:%M") for t in t5], 2999.0))
+        r.feed = rf
+        logs = []
+        r._log_fn = logs.append
+        r._base_notes = {}
+        assert r._shadow_segment(st30, b30).empty, (
+            "影子只补到 10:25、该到 11:00 还放行 —— 残段上算信号会漏掉开仓那根")
+        assert rf.redo and rf.redo[-1] > 0, (
+            f"段尾不够新时没加倍重订序列：{rf.redo}")
+        assert any("只补到" in m and "该到" in m for m in logs), (
+            f"段尾不够新时没写人话：{logs}")
+        # 段尾正好等于「该到的那根」⇒ 放行（正常收盘那一刻，不许误伤）
+        _exp["v"] = pd.Timestamp("2026-12-01 10:25")
+        r._log_fn = lambda _m: None
+        r._base_notes = {}
+        assert not r._shadow_segment(st30, b30).empty, (
+            "段尾正好等于「该到的那根」却被判残 —— 正常收盘也会被拦")
+        _SR.expected_last_bar = _real_exp
 
         # ⑧ `_top_up()` 不再每轮调：写库和 tick 抢 DuckDB 写锁，交给盘后定时任务
         sub = inspect.getsource(_SR.PortfolioRunner._subscribe)
