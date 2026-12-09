@@ -16868,6 +16868,10 @@ def _run() -> tuple[bool, list[str]]:
         ctl._login_step_done("自检B")
         if starts != ["自检B", "自检A"] or ctl.running_names != {"自检A", "自检B"}:
             raise RuntimeError(f"串行登录没把两户都建起来：{starts}")
+        # A 登录成功（真实链路里 `_on_ready` 会发这一拍），队列排空
+        ctl._login_step_done("自检A")
+        if ctl._login_active or ctl._login_pend:
+            raise RuntimeError("队列排空了还挂着 active / 残留待登项")
         # 再点一次「连接」（只勾了 A）：A 不能被掐掉重开
         starts.clear()
         ctl.start([A], "rb", "SHFE", "5m", need_history=False)
@@ -17488,6 +17492,157 @@ def _run() -> tuple[bool, list[str]]:
                 "切源会通知 K 线会话按新源重连")
 
     check("行情源全系统只有一份（策略 / K 线 / 组合页同源）", _one_feed_source)
+
+    def _acct_rescan_and_gate():
+        """交易页「连接」先把账户文件重扫一遍；柜台不会自己把登录门锁死。
+
+        用户 2026-12-09 两条现场：
+
+        ① 「账户透视和交易页的连接功能，漏了登录新加的天勤 18 开头的这个账户」——
+          账户列表只在 `__init__` 读一次盘，程序开着时新加的账户这一页看不见；
+          而 `LiveController.start()` 又是 `self._login_pend = pend` 直接**覆盖**
+          队列：5 户串行登录时用户等急了点某一行的「登录」，剩下几个当场被丢掉，
+          连日志都没有。
+
+        ② 「CTP 登录不上后，手动点登录也登不上，可别的软件能登」——
+          `_CONNECT_GATE` 无超时地等，上一户的 `Release()` 卡在柜台里就把整扇门
+          永久占死，之后每次点登录都静默卡在 `acquire()`；另外 `trader.start()`
+          半路抛错时那条客户端没人 Release，柜台侧残留一条会话占着账户。
+        """
+        import types
+
+        from gui import live as GL
+        from gui import trade_page as GT
+        from ttrade import ctp_live as CL
+        from ttrade import tqlive as TQ
+
+        old = TQ.AccountSpec(name="老户", kind="kq", user="u1", password="p1")
+        new = TQ.AccountSpec(name="天勤18051802657", kind="kq",
+                             user="18051802657", password="p2")
+
+        # ---- ① 重扫账户文件 ----
+        page = types.SimpleNamespace(
+            _accounts=[old], _checked={"老户"}, _reloads=0,
+            on_log=lambda *_a, **_k: None)
+        page._reload_accounts = lambda: setattr(
+            page, "_reloads", page._reloads + 1)
+        real_load = TQ.load_accounts
+        try:
+            TQ.load_accounts = lambda: [old, new]
+            changed = GT.TradePage._scan_accounts(page)
+        finally:
+            TQ.load_accounts = real_load
+        if [s.name for s in page._accounts] != ["老户", "天勤18051802657"]:
+            raise RuntimeError("重扫没把新加的账户并进列表 —— 「连接」还会漏登它")
+        if "天勤18051802657" not in page._checked:
+            raise RuntimeError("新账户没自动勾上 ⇒ 点「连接」照样跳过它")
+        if changed != ["天勤18051802657"] or page._reloads != 1:
+            raise RuntimeError(f"变化摘要 / 重建次数不对：{changed} {page._reloads}")
+
+        # 没变化 ⇒ 一次都不重建（否则每点一次「连接」就把选中行清一遍）
+        try:
+            TQ.load_accounts = lambda: [old, new]
+            again = GT.TradePage._scan_accounts(page)
+        finally:
+            TQ.load_accounts = real_load
+        if again or page._reloads != 1:
+            raise RuntimeError("没变化也报变化 / 重建了表")
+
+        # 读盘失败（空列表）绝不能反手清空内存里的账户
+        try:
+            TQ.load_accounts = lambda: []
+            GT.TradePage._scan_accounts(page)
+        finally:
+            TQ.load_accounts = real_load
+        if len(page._accounts) != 2:
+            raise RuntimeError("读盘失败把界面上的账户列表清空了")
+
+        # ---- ② 登录队列：追加而不是覆盖 ----
+        c1 = TQ.AccountSpec(name="C1", kind="ctp")
+        t1 = TQ.AccountSpec(name="T1", kind="kq")
+        t2 = TQ.AccountSpec(name="T2", kind="kq")
+        r1 = TQ.AccountSpec(name="R1", kind="rohon")
+        ctx = ("rb", "SHFE", "5m", False)
+        cur = [(t1, "T1", ctx), (r1, "R1", ctx)]
+        merged = GL._merge_pend(cur, [(c1, "C1", ctx), (c1, "C1", ctx)], {"T1"})
+        names = [n for _s, n, _c in merged]
+        if names != ["C1", "T1", "R1"]:
+            raise RuntimeError(f"点「登录」把在排队的账户丢了 / 没排到柜台前：{names}")
+        if len(merged) != 3:
+            raise RuntimeError("同一个账户在队列里出现两次（会起两条登录线程）")
+        again2 = GL._merge_pend(merged, [(t2, "T2", ctx)], {"T1"})
+        if [n for _s, n, _c in again2] != ["C1", "T1", "T2", "R1"]:
+            raise RuntimeError("再追加一个账户会把前面的挤掉 / 排序不按柜台优先")
+        # 源码里也不许再出现「直接赋值覆盖」那一版（注释里提到不算）
+        import inspect
+
+        code = [ln.split("#", 1)[0]
+                for ln in inspect.getsource(GL.LiveController.start).splitlines()]
+        if not any("_merge_pend(" in ln for ln in code):
+            raise RuntimeError("`start()` 没把新的一批并进队列")
+        for ln in code:
+            if "self._login_pend =" in ln and "_merge_pend(" not in ln:
+                raise RuntimeError("`start()` 又在直接覆盖登录队列了"
+                                   "（排队中的账户会静默丢失）")
+
+        # ---- ③ 建连闸门被占着：必须报错，不许静默卡死 ----
+        spec = TQ.AccountSpec(name="柜A", kind="ctp", user="u", password="p",
+                              td_front="tcp://127.0.0.1:1")
+
+        class _Hub(CL.CtpHub):
+            PLATFORM = "测试柜台"
+            GATE_WAIT_SEC = 0.15
+
+            def check_deps(self):
+                pass
+
+        h = _Hub([spec])
+        held = CL.CtpHub._CONNECT_GATE.acquire(timeout=0)
+        try:
+            try:
+                h.start()
+            except CL.CtpError as exc:
+                if "闸门" not in str(exc):
+                    raise RuntimeError(f"闸门占着时该说清是闸门问题，报的是：{exc}")
+            else:
+                raise RuntimeError("闸门被别的账户占着还去建连了（就是那个「门锁死」）")
+        finally:
+            if held:
+                CL.CtpHub._CONNECT_GATE.release()
+
+        # ---- ④ trader.start() 抛错也要把这条会话收掉 ----
+        class _FakeTrader:
+            stopped = 0
+
+            def start(self):
+                raise RuntimeError("Init 失败")
+
+            def stop(self):
+                _FakeTrader.stopped += 1
+
+        class _Hub2(_Hub):
+            def make_trader(self, cfg):
+                self.fake = _FakeTrader()
+                return self.fake
+
+        h2 = _Hub2([spec])
+        try:
+            h2.start()
+        except Exception:                     # noqa: BLE001 - 就是要它炸
+            pass
+        if _FakeTrader.stopped != 1:
+            raise RuntimeError("`trader.start()` 失败后没做 stop ⇒ 柜台侧留一条僵尸"
+                               "会话占着账户，之后怎么点登录都登不上")
+        if not CL.CtpHub._CONNECT_GATE.acquire(timeout=0):
+            raise RuntimeError("login 失败后没释放建连闸门 ⇒ 后续所有账户全堵死")
+        CL.CtpHub._CONNECT_GATE.release()
+
+        return ("重扫账户文件：新账户并进列表 + 自动勾选（没变化不重建表、读盘失败"
+                "不清空）；登录队列追加不覆盖、按柜台→天勤→融航排序去重；"
+                "建连闸门被占着会报「闸门」而不是静默卡死；trader.start() 失败"
+                "会 stop() 掉半截会话并释放闸门")
+
+    check("交易页重扫账户 + 登录队列不丢 + 柜台闸门不锁死", _acct_rescan_and_gate)
 
     def _feed_one_chan_each():
         """每个源**各一条行情会话、全系统共用**，切源不关、不影响账户（12-04）。

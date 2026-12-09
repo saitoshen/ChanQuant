@@ -1340,6 +1340,52 @@ class TradePage(QWidget):
             f"{sym} 最新价 {last:g}" + (f"（{stamp}）" if stamp else ""))
 
     # ---------------------------------------------------------- 账户
+    def _scan_accounts(self) -> list:
+        """从磁盘重扫账户文件，把「程序开着的时候新加的账户」并进列表。
+
+        🔴 2026-12-09 用户：点「连接」漏了刚加的「天勤18051802657」那户。
+        `self._accounts` 原来**只在 `__init__` 读一次盘**，之后只有本页的
+        ＋/✎/－ 会改它。程序开着的时候从别处（导入 .cqa、手改
+        `%LOCALAPPDATA%\\ChanQuant\\accounts.json`、以后别处加的账户对话框）
+        加进来的账户，这一页永远不知道 —— 点「连接」自然漏登，界面上还看不出
+        少了谁。
+
+        合并规则（**不碰正在跑的会话**，只改列表）：
+        - 盘上有、内存里没有 → 追加，并**自动勾选**（新账户默认就该连）；
+        - 内存里有、盘上没有 → 移除；
+        - 同名但配置变了 → 就地换掉（勾选状态保留，连接仍是旧配置）。
+
+        只在真有变化时才 `_reload_accounts()` —— 那个函数重建整张表，
+        每点一次「连接」都白重建一次会清掉选中行。
+        返回变化摘要（空 = 没变）。
+        """
+        disk = tqlive.load_accounts()
+        if not disk:
+            # 文件不存在 / 坏了 / 被清空：一律**不动**界面上的列表。
+            # 读盘失败就当没变化，绝不能反手把用户内存里的账户清空
+            return []
+        now = {s.name: s for s in self._accounts}
+        names = [s.name for s in disk]
+        added = [n for n in names if n not in now]
+        gone = [n for n in now if n not in set(names)]
+        edited = [s.name for s in disk if s.name in now and now[s.name] != s]
+        if not (added or gone or edited):
+            return []
+        self._accounts = list(disk)
+        self._checked.update(added)
+        self._checked.difference_update(gone)
+        self._reload_accounts()
+        bits = []
+        if added:
+            bits.append("新增 " + "、".join(added) + "（已自动勾选）")
+        if gone:
+            bits.append("已移除 " + "、".join(gone))
+        if edited:
+            bits.append("配置有改动 " + "、".join(edited) + "（连接仍用旧配置）")
+        self.on_log("重扫账户文件：" + "；".join(bits)
+                    + f"，现有 {len(self._accounts)} 个账户")
+        return added + gone + edited
+
     def _reload_accounts(self) -> None:
         """按配置重建账户表。**只在配置变了时调用**，不是每个行情 tick。
 
@@ -1490,6 +1536,16 @@ class TradePage(QWidget):
         if self._state is not None:
             self.on_state(self._state, force=True)
 
+    def showEvent(self, ev) -> None:
+        """切到这一页就重扫账户文件：新加的账户立刻出现在表里，不用重启。
+
+        只在真有变化时才会重建表（见 `_scan_accounts`），所以不会每切一次页
+        就把选中行 / 勾选状态清一遍。
+        """
+        super().showEvent(ev)
+        if hasattr(self, "_accounts") and hasattr(self, "_checked"):
+            self._scan_accounts()
+
     def _add_account(self) -> None:
         dlg = AccountDialog(parent=self)
         if dlg.exec() != QDialog.Accepted:
@@ -1619,6 +1675,10 @@ class TradePage(QWidget):
 
     def _toggle_account(self, name: str) -> None:
         """点击某一行前面的按钮：只登录 / 只登出这一个账户。"""
+        # 顺便重扫一次账户文件，但**推迟到本轮信号处理之后**：
+        # `_scan_accounts()` 里可能 `_reload_accounts()` 重建整张表，
+        # 那会当场删掉正在发 `clicked` 的这个按钮
+        QTimer.singleShot(0, self._scan_accounts)
         spec = next((s for s in self._accounts if s.name == name), None)
         if spec is None:
             return
@@ -1675,7 +1735,9 @@ class TradePage(QWidget):
         all_on = bool(specs) and all(self.live.is_running(s.name) for s in specs)
         self.btn_connect.setText("断开" if all_on else "连接")
         self.btn_connect.setToolTip(
-            "断开**勾选的这些**账户" if all_on else "登录勾选的账户（已连着的不会重复登）")
+            ("断开**勾选的这些**账户" if all_on else
+             "登录勾选的账户（已连着的不会重复登）\n"
+             "每次点都会先重扫账户文件 —— 程序开着时新加的账户不会漏"))
 
     def _select_row(self, name: str) -> None:
         for i, s in enumerate(self._accounts):
@@ -1690,10 +1752,20 @@ class TradePage(QWidget):
         —— 单独登了一个账户，顶部按钮就会变成「断开」，一点就把别的户全关了。
         判据改成「勾选的这些是不是都连着」。
         """
+        # 🔴 先扫盘再连（2026-12-09 用户）：账户列表原来只在启动时读一次，
+        # 程序开着时新加的账户这一页看不见，点「连接」就漏登了 ——
+        # 现场是「天勤18051802657」整户没登，界面上还看不出少了谁。
+        self._scan_accounts()
         specs = self._checked_specs()
         if not specs:
             self.on_failed("先勾选至少一个账户；没有账户就点「＋」添加")
             return
+        skip = [s.name for s in self._accounts if s.name not in self._checked]
+        if skip:
+            # 说清楚「哪些没连」：漏登现场最难受的是界面上看不出少了谁
+            self.on_log(f"扫描到 {len(self._accounts)} 个账户，本次连接 "
+                        f"{len(specs)} 个；没勾选的 {len(skip)} 个不连："
+                        + "、".join(skip))
         if all(self.live.is_running(s.name) for s in specs):
             if len(self.live.running_names) > len(specs):
                 # 有勾选外的账户还连着：说清楚断开的是哪些，别说成「全断开」
@@ -1744,6 +1816,9 @@ class TradePage(QWidget):
         self._acc_last = token
         hhmm = token[-5:]
         if kind == "login":
+            # 到点前先重扫一次：定时登录本来就是「整批自动连」，账户列表要是
+            # 还停在启动那一刻，新加的账户这一场也会跟着漏登
+            self._scan_accounts()
             specs = self._checked_specs()
             if not specs:
                 self.on_log(f"账户定时：{label} {hhmm} 到点，但没有勾选账户，跳过")

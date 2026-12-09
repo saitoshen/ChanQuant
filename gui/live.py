@@ -626,6 +626,31 @@ def _login_rank(spec) -> int:
     return LOGIN_ORDER.get(back, len(LOGIN_ORDER))
 
 
+def _merge_pend(cur: list, new: list, busy: set) -> list:
+    """把新点的一批账户并进**还没跑完**的登录队列：去重 + 稳定排序。
+
+    元素是 `(spec, name, ctx)`，`ctx` 是这户要连的 `(品种, 交易所, 周期, 要不要
+    补历史)` —— 每户各带一份，才允许「先点连接连 5 户，中途又单独登录第 6 户」。
+
+    `busy` 是「已经在队列里或正在连」的账户名，新来的同名直接丢掉：同一账户
+    同一刻只允许一条登录线程（两条会各自 `Init()`，柜台按后登的为准，先登那条
+    从此收不到任何回报）。
+
+    排序按 `_login_rank`（柜台 → 天勤 → 融航），同一后端保持点选先后（`sort`
+    是稳定的）。已经在队里的也一起重排 —— 用户的期望始终是「柜台先登」。
+    """
+    out = list(cur)
+    seen = set(busy) | {n for _s, n, _c in out}
+    for item in new:
+        name = item[1]
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append(item)
+    out.sort(key=lambda it: _login_rank(it[0]))
+    return out
+
+
 class LiveController(QObject):
     """主线程这一侧：起停线程、转发信号、排队界面操作。
 
@@ -659,10 +684,9 @@ class LiveController(QObject):
         # 会让上层把 K 线状态重置三遍（每遍都要重读一次本地历史）
         self._emitted_key = ""
         self._stop_notified = False
-        # 串行登录：待登队列、正在登的那个、以及这一批的品种/周期参数
+        # 串行登录：待登队列（每项带自己的品种/周期参数）、正在登的那个
         self._login_pend: list = []
         self._login_one = ""
-        self._login_ctx: tuple = ()
         self._login_active = False
 
     def live_api(self):
@@ -747,7 +771,8 @@ class LiveController(QObject):
         self.spec = spec
         self.period = period
         self.aux_keys = list(aux_keys or [])
-        pend = []
+        ctx = (symbol, exchange, period, need_history)
+        items = []
         for s in _as_list(spec):
             name = _session_key(s)
             old = self._sessions.get(name)
@@ -757,25 +782,41 @@ class LiveController(QObject):
                 if old.symbol == symbol and old.period == period:
                     continue
                 self.stop_one(name, wait=True)
-            pend.append((s, name))
-        # 稳定排序（同后端保持勾选顺序）：柜台在前、天勤居中、融航最后
-        pend.sort(key=lambda x: _login_rank(x[0]))
-        self._login_pend = pend
-        self._login_ctx = (symbol, exchange, period, need_history)
-        self._login_active = bool(pend)
-        self._start_next_login()
+            items.append((s, name, ctx))
+        # 🔴 并进**正在跑的那条队列**，别覆盖（2026-12-09 用户）：
+        # 原来这里是 `self._login_pend = pend`。5 个账户串行登录时，用户等急了
+        # 随手点某一行的「登录」，队列当场被换成那一个 —— 剩下几个（现场正是
+        # 「天勤18051802657」）连一行日志都没有就不再登了，界面上也看不出漏了谁。
+        # 同一个账户已经在队里的直接丢掉：同一刻只许一条登录线程。
+        busy = {n for _s, n, _c in self._login_pend}
+        before = len(self._login_pend)
+        self._login_pend = _merge_pend(self._login_pend, items, busy)
+        added = len(self._login_pend) - before
+        if self._login_pend:
+            if self._login_active:
+                # 已经有一户在登：新来的排到队尾，等它结束自然轮到
+                if added > 0:
+                    self.log.emit(f"登录队列里还有 {before} 个，这次追加 {added} 个"
+                                  "（一次只登一户，排在后面）")
+                else:
+                    self.log.emit("这些账户已经连着、或者在排队 / 正在登录，不重复登录")
+                return
+            self._login_active = True
+            self._start_next_login()
+            return
+        self.log.emit("这些账户已经连着，不重复登录")
 
     def _start_next_login(self) -> None:
         """起待登队列里的下一个账户；队列空了就宣布这一批结束。"""
         while self._login_pend:
-            spec, name = self._login_pend.pop(0)
+            spec, name, ctx = self._login_pend.pop(0)
             if name in self._sessions:
                 continue            # 排队期间被别的路径连上了，跳过
             self._login_one = name
             self.log.emit(f"登录排队：正在连「{name}」"
                           f"（还剩 {len(self._login_pend)} 个）"
                           if self._login_pend else f"登录排队：正在连「{name}」")
-            self._start_one(spec, name, *self._login_ctx)
+            self._start_one(spec, name, *ctx)
             return
         self._login_one = ""
         if self._login_active:
@@ -818,7 +859,7 @@ class LiveController(QObject):
         # worker 循环结束就退线程，再让 Qt 回收
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(lambda n=name: self._on_thread_finished(n))
+        thread.finished.connect(lambda n=name, t=thread: self._on_thread_finished(n, t))
         sess.worker, sess.thread = worker, thread
         self._sessions[name] = sess
         self._stop_notified = False
@@ -892,7 +933,13 @@ class LiveController(QObject):
         # 这一户失败了照样轮到下一户 —— 一个柜台连不上不该把整批登录卡住
         self._login_step_done(name)
 
-    def _on_thread_finished(self, name: str) -> None:
+    def _on_thread_finished(self, name: str, thread=None) -> None:
+        cur = self._sessions.get(name)
+        if thread is not None and cur is not None and cur.thread is not thread:
+            # 这个名字已经换了一条新会话（连点「登录」/ 失败后马上重登）：
+            # 老线程退出时不能把新的那条从表里删掉 —— 删了界面上就变成
+            # 「明明连上了却显示未连接、下单说还没连柜台」
+            return
         self._sessions.pop(name, None)
         # 先轮到下一户（串行登录）。`_start_one` 在返回前就把新会话登记进
         # `_sessions`，这样下面那句「全都断了」不会在「上一户刚退、下一户还没

@@ -560,6 +560,10 @@ class CtpHub:
     #: 回到 20 秒。单户串行建连 20 秒足够，环境变量
     #: `CHANQUANT_CTP_LOGIN_WAIT` 可按机器网络再调，钳在 5~180 秒。
     LOGIN_WAIT_SEC = 20.0
+    #: 建连闸门最多等多久（秒）。0 = 按 `login_wait_sec() * 2 + 10` 算 ——
+    #: 至少要能容下一整户「等登录 + 结算确认」，再多给 10 秒收尾余量。
+    #: 超时**不建连**、直接报「闸门被占着」，见 `start()`。自检里打成 0.15 秒。
+    GATE_WAIT_SEC = 0.0
 
     @classmethod
     def login_wait_sec(cls) -> float:
@@ -708,13 +712,29 @@ class CtpHub:
             # 用类级闸门把整个建连串行：连完一户（成功或超时抛错）再放下一户。
             # 失败冷却检查在闸门**之前**，所以排队不会把 20 秒冷却算进去。
             # 天勤走 LiveHub/tqsdk，不经过这里，仍与柜台并行登录。
-            with self._CONNECT_GATE:
+            #
+            # 🔴 闸门**必须带超时**（2026-12-09 用户：「登录不上后，手动点登录也
+            # 一直登不上，而别的软件同时能登」）：`_start_locked` 里收老会话那句
+            # `Release()` 是等 CTP 自己的工作线程退出，网络半开时会长时间不返回。
+            # 只要有一户卡在那儿，闸门就被永久占着 —— 之后每一次「连接 / 登录」
+            # 都静默卡在 `acquire()` 上，不报错、不超时、界面什么都不显示，看着
+            # 就是「ChanQuant 自己把门锁死了」。现在等不到就说清楚，别装死。
+            gate_wait = self.GATE_WAIT_SEC or (self.login_wait_sec() * 2 + 10.0)
+            if not self._CONNECT_GATE.acquire(timeout=gate_wait):
+                raise CtpError(
+                    f"{self.PLATFORM} 建连闸门被占着：另一户已经占了 "
+                    f"{gate_wait:.0f} 秒还没结束（多半卡在上一户的 Release()）——"
+                    "本次不重复建连，也不会去碰底层 API。别连点；等那一户收完，"
+                    "实在不动就重启程序")
+            try:
                 try:
                     self._start_locked()
                 except Exception as exc:
                     self._fail_at = time.monotonic()
                     self._fail_msg = str(exc)
                     raise
+            finally:
+                self._CONNECT_GATE.release()
             self._fail_at, self._fail_msg = 0.0, ""
 
     def _alive(self) -> bool:
@@ -770,7 +790,20 @@ class CtpHub:
         self.trader = None
 
         trader = self.make_trader(cfg)
-        trader.start()
+        # 🔴 `start()` 半路抛错（dll 没绑上 / Init 失败 / 参数被 SWIG 拒）时也要
+        # 把这条客户端收掉（2026-12-09 用户：「登录不上后，手动点登录也登不上，
+        # 但别的软件能登」）。原来只有「等超时」那条路会 `trader.stop()`，其余
+        # 异常路径下这条会话既没挂到 `self.trader` 上、也没人 Release ⇒ CTP 那边
+        # 残留一条 TCP 会话占着这个账户。之后无论点多少次登录，柜台看到的都是
+        # 「这户还在另一条流上」，而别的软件同时能登 —— 那是我们自己的障碍。
+        try:
+            trader.start()
+        except Exception:
+            try:
+                trader.stop()
+            except Exception:      # noqa: BLE001 - 收尾失败不能盖住原始错误
+                pass
+            raise
         # 🔴 等的是「登录 + 结算确认」，不是「登录」。结算确认在收盘后的结算窗口里
         # 常回「[26] 结算结果未就绪」，等几秒再发就好 —— 所以这里**边等边重发**，
         # 而不是干等然后把整条会话判死。
