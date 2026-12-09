@@ -605,6 +605,9 @@ class TradePage(QWidget):
     # `PortfolioPage._start_all` / `_stop_all`，交易页自己不碰策略状态。
     start_all_requested = Signal()
     stop_all_requested = Signal()
+    #: 一条普通日志（账户重扫、登录结算、断开提示…）。主窗口接到日志面板，
+    #: **不占顶部那个连接状态标签** —— 那里只放「已连接 · N 个账户」。
+    log_line = Signal(str)
 
     def __init__(self, live, parent=None) -> None:
         super().__init__(parent)
@@ -724,6 +727,11 @@ class TradePage(QWidget):
         self.lbl_conn = QLabel("未连接")
         self.lbl_conn.setObjectName("Hint")
         lay.addWidget(self.lbl_conn)
+        # 主状态后面那半句（几户正在登录 / 没连上的是谁）。单独一个标签，
+        # 免得把主状态挤成省略号
+        self.lbl_rest = QLabel("")
+        self.lbl_rest.setObjectName("Hint")
+        lay.addWidget(self.lbl_rest)
 
         lay.addStretch(1)
         # 行情源：**独立于账户**的一条连接（2026-11-20 重构）。以前这个框跟着
@@ -1941,29 +1949,50 @@ class TradePage(QWidget):
         self._sync_conn_label()
 
     def _sync_conn_label(self) -> None:
-        """顶部状态灯和文字。判据是**真连上的会话**，不是「会话对象还在」。"""
+        """顶部状态灯和文字。判据是**真连上的会话**，不是「会话对象还在」。
+
+        顺带把「正在登录 / 还没登上」的户数说一下：用户 2026-12-09 看到
+        「已连接 · 2 个账户」时，另外三户是死是活完全看不到 —— 一句话里带上
+        「3 个未连上」，就不会再以为全都登上了。
+        """
         names = set(self.live.ready_names)
+        total = len(self._accounts)
+        pend = {s.name for s in self._accounts
+                if self.live.is_running(s.name) and s.name not in names}
+        left = [s.name for s in self._accounts
+                if s.name not in names and s.name not in pend]
         if not names:
-            self.lbl_dot.setStyleSheet(f"color: {C_IDLE}; font-size: 15px;")
-            self.lbl_conn.setText("未连接")
+            self.lbl_dot.setStyleSheet(
+                f"color: {C_BAD if pend else C_IDLE}; font-size: 15px;")
+            self.lbl_conn.setText(
+                f"未连接{('（' + str(len(pend)) + ' 户正在登录）') if pend else ''}")
             self.lbl_conn.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
-            return
-        self.lbl_dot.setStyleSheet(f"color: {C_OK}; font-size: 15px;")
-        if len(names) == 1:
-            text = f"已连接 · {next(iter(names))}"
         else:
-            text = f"已连接 · {len(names)} 个账户"
-        # 多柜台时把行情源写在状态里：不然用户看到「K 线不动」会以为断线，
-        # 其实是另一家柜台今天没推
-        backs = []
-        for s in self._checked_specs():
-            b = getattr(s, "backend", "tq")
-            if b not in backs:
-                backs.append(b)
-        if len(backs) > 1:
-            text += f" · 行情 {BACKEND_LABELS.get(self.cb_feed.currentData(), '')}".rstrip()
-        self.lbl_conn.setText(text)
-        self.lbl_conn.setStyleSheet(f"color: {C_OK}; font-size: 11px;")
+            self.lbl_dot.setStyleSheet(f"color: {C_OK}; font-size: 15px;")
+            if len(names) == 1:
+                text = f"已连接 · {next(iter(names))}"
+            else:
+                text = f"已连接 · {len(names)} 个账户"
+            # 多柜台时把行情源写在状态里：不然用户看到「K 线不动」会以为断线，
+            # 其实是另一家柜台今天没推
+            backs = []
+            for s in self._checked_specs():
+                b = getattr(s, "backend", "tq")
+                if b not in backs:
+                    backs.append(b)
+            if len(backs) > 1:
+                text += f" · 行情 {BACKEND_LABELS.get(self.cb_feed.currentData(), '')}".rstrip()
+            self.lbl_conn.setText(text)
+            self.lbl_conn.setStyleSheet(f"color: {C_OK}; font-size: 11px;")
+        # 后半句「还有谁没连上」用灰色接在后面，不抢主状态
+        extra = []
+        if pend:
+            extra.append(f"{len(pend)} 户正在登录")
+        if left:
+            extra.append(f"{len(left)} 个未连上：" + "、".join(left))
+        self.lbl_rest.setText("　·　" + "；".join(extra) if extra and names else "")
+        self.lbl_rest.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
+        self.lbl_rest.setToolTip("总数 %d 户" % total if total else "")
 
     # ---------------------------------------------------------- 渲染
     def latest_state(self):
@@ -2574,11 +2603,22 @@ class TradePage(QWidget):
         # 而用户点的是账户表那一行的「登录」；失败后状态立刻回到「未连接」，
         # 那一行小字根本不会被看到 —— 看起来就像程序默默退出了。
         # 失败是**诊断信息**，必须出现在用户视线所在的位置。
-        if not self.live.running_names:
+        if not self.live.ready_names:
             self.lbl_dot.setStyleSheet(f"color: {C_BAD}; font-size: 15px;")
             self.lbl_conn.setText(f"连接失败：{msg}")
             self.lbl_conn.setStyleSheet(f"color: {C_BAD}; font-size: 11px;")
+        else:
+            # 有别的户连着：主状态保持「已连接」，失败原因放到后面那半句里，
+            # 别把「已连接 · 2 个账户」整句盖掉
+            self.lbl_rest.setText(f"　·　失败：{msg}")
+            self.lbl_rest.setStyleSheet(f"color: {C_BAD}; font-size: 11px;")
 
     def on_log(self, msg: str) -> None:
-        self.lbl_conn.setText(msg)
-        self.lbl_conn.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
+        """一条普通日志。
+
+        🔴 它**不再写顶部那个状态标签**（2026-12-09）：标签只有一格，原来谁最后
+        说话就显示谁 —— 「重扫账户文件…」「本轮登录结束…」这类日志会把
+        「已连接 · 2 个账户」整句盖掉，用户看着就像状态丢了。顶部只反映**连接
+        状态**（`_sync_conn_label` / `on_failed`），日志走下面的日志面板。
+        """
+        self.log_line.emit(msg)

@@ -17592,6 +17592,38 @@ def _run() -> tuple[bool, list[str]]:
         if "柜B" not in ctl2._sessions:
             raise RuntimeError("已连上的会话被 failed 直接摘掉了（该等线程退出）")
 
+        # ---- ①c 顶部状态：主状态说「已连接 N 户」，后半句点名没连上的 ----
+        pg = types.SimpleNamespace(
+            _accounts=[old, new], _checked={"老户", "天勤18051802657"},
+            live=types.SimpleNamespace(
+                ready_names={"老户"},
+                is_running=lambda n: n in ("老户", "天勤18051802657")),
+            cb_feed=types.SimpleNamespace(currentData=lambda: "tq"),
+            _checked_specs=lambda: [old],
+            lbl_dot=types.SimpleNamespace(setStyleSheet=lambda *_a: None),
+            lbl_conn=types.SimpleNamespace(
+                setText=lambda t: setattr(pg, "_main", t),
+                setStyleSheet=lambda *_a: None),
+            lbl_rest=types.SimpleNamespace(
+                setText=lambda t: setattr(pg, "_rest", t),
+                setStyleSheet=lambda *_a: None,
+                setToolTip=lambda *_a: None))
+        GT.TradePage._sync_conn_label(pg)
+        if "1 户正在登录" not in (pg._rest or ""):
+            raise RuntimeError(f"顶部没提「还有谁在登录」：{pg._rest}")
+        if "已连接" not in (pg._main or ""):
+            raise RuntimeError("主状态被日志/附加信息盖掉了")
+
+        # 日志不许再写顶部那个状态标签（原来谁最后说话就显示谁，
+        # 「本轮登录结束…」会把「已连接 · 2 个账户」整句盖掉）
+        logged: list[str] = []
+        pg.log_line = types.SimpleNamespace(emit=logged.append)
+        GT.TradePage.on_log(pg, "本轮登录结束：2/5 户已连接")
+        if not logged or "2/5" not in logged[-1]:
+            raise RuntimeError("普通日志没走 log_line 信号")
+        if "2/5" in (pg._main or ""):
+            raise RuntimeError("普通日志又把顶部连接状态盖掉了")
+
         # ---- ② 登录队列：追加而不是覆盖 ----
         c1 = TQ.AccountSpec(name="C1", kind="ctp")
         t1 = TQ.AccountSpec(name="T1", kind="kq")
@@ -17675,7 +17707,8 @@ def _run() -> tuple[bool, list[str]]:
         return ("重扫账户文件：新账户并进列表 + 自动勾选（没变化不重建表、读盘失败"
                 "不清空）；登录队列追加不覆盖、按柜台→天勤→融航排序去重；"
                 "「已连接」只认 worker 报过 ready 的会话（登录失败当场摘掉，"
-                "按钮不会显示成「登出」、结算也不把它算进去）；"
+                "按钮不会显示成「登出」、结算也不把它算进去）；顶部状态不被普通"
+                "日志盖掉、后半句点名没连上的户；"
                 "建连闸门被占着会报「闸门」而不是静默卡死；trader.start() 失败"
                 "会 stop() 掉半截会话并释放闸门")
 
