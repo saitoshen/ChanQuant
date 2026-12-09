@@ -24419,29 +24419,54 @@ def _run() -> tuple[bool, list[str]]:
         账户变 -88、理论 -44。
         """
         import pandas as _pd
+        import types as _t
 
         from ttrade.strategy_runner import PortfolioRunner
 
         r = PortfolioRunner.__new__(PortfolioRunner)      # 只借这个纯函数
+        # 判据按**交易时段**算了（2026-12-09），要一个 st 拿品种/周期
+        st = _t.SimpleNamespace(cfg=_t.SimpleNamespace(
+            symbol="SA", exchange="CZCE", period="1h"))
         idx = []
         for d in ("2026-12-04", "2026-12-07", "2026-12-08", "2026-12-09"):
             for h in (9, 10, 11, 13, 14, 21, 22):
                 idx.append(_pd.Timestamp(f"{d} {h:02d}:00"))
         full = _pd.DataFrame({"close": 1.0}, index=_pd.DatetimeIndex(idx))
         exp = full.index[-1]
-        if r._missing_today(full, exp):
+        if r._missing_today(st, full, exp):
             raise RuntimeError("完整帧被判成缺根")
         cut = full.drop(index=[_pd.Timestamp("2026-12-09 10:00"),
                                _pd.Timestamp("2026-12-09 11:00")])
-        got = {f"{t:%m-%d %H:%M}" for t in r._missing_today(cut, exp)}
+        got = {f"{t:%m-%d %H:%M}" for t in r._missing_today(st, cut, exp)}
         if got != {"12-09 10:00", "12-09 11:00"}:
             raise RuntimeError(f"缺根没抓全：{sorted(got)}")
         # 半天市：当天只到 11:00，后面几根本来就不开市 ⇒ 不许误判
         half = full[full.index <= _pd.Timestamp("2026-12-09 11:00")]
-        bad = r._missing_today(half, _pd.Timestamp("2026-12-09 11:00"))
+        bad = r._missing_today(st, half, _pd.Timestamp("2026-12-09 11:00"))
         if bad:
             raise RuntimeError(f"半天市被误判成缺根：{[str(t)[5:16] for t in bad]}")
-        return ("帧内部缺 bar 能抓到（10:00/11:00）；完整帧和半天市都不误判 —— "
+
+        # 🔴 旧判据的死穴（2026-12-09 用户第二次指出）：拿「自然日时刻并集」当
+        # 模板时，周五凌晨有 00:00（周四夜盘）、周六凌晨有（周五夜盘），于是
+        # **周一凌晨**也被要求有 —— 可周日晚上不开市。锡的现场就这样永久卡死。
+        from ttrade import barclock as _BC
+
+        if not _BC.night_dead("2026-12-07 00:00"):
+            raise RuntimeError("周一凌晨没判成休市（周日晚不开夜盘）")
+        if _BC.night_dead("2026-12-05 00:00"):
+            raise RuntimeError("周六凌晨被判成休市 —— 周五晚上是有夜盘的")
+        if not _BC.has_session("2026-12-07 00:00", "SN", "SHFE"):
+            raise RuntimeError("锡的 00:00 不在夜盘时段里（时段表不对）")
+
+        # 只在**还没播种**时判：播种之后数据就常驻在帧里了，再喊缺是噪音，
+        # 而且会把策略永久钉在降级帧上
+        import inspect as _ins
+
+        sig = _ins.getsource(PortfolioRunner._signal_frame)
+        if 'getattr(st, "based", False)' not in sig:
+            raise RuntimeError("内部缺 bar 的判据没做「只在未播种时判」的门")
+        return ("帧内部缺 bar 能抓到（10:00/11:00）；完整帧和半天市都不误判；"
+                "周一凌晨 / 周末不误判（night_dead）；只在冷启动未播种时判 —— "
                 "残帧上不再播种理论仓")
 
     check("帧内部缺 bar 时不算信号（SBBox 重复开仓的根因）", _frame_gap_guard)

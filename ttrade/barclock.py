@@ -175,6 +175,55 @@ def _sessions(symbol: str, exchange: str):
         return []
 
 
+def _hour_has_session(m: int, segs) -> bool:
+    """`[m, m+60)` 这一小时里有没有交易 —— `m` 是相对基准日 0 点的分钟数。
+
+    1h bar 按钟表整点切，起点**可以落在休市里**（上期所 13:00 那根只含
+    13:30-14:00 的数据），所以判据是「这一小时与某个时段有交集」，不是
+    「起点在时段内」。跨零点的夜盘（`b < a`）把结束时刻补到第二天。
+
+    🔴 凌晨那几小时要**折到 +1440 再比一次**（2026-12-09）：夜盘 21:00→01:00
+    在时段表里是 `(1260, 60)`，`m=0` 直接比 `1260 < 60` 为假，会把「00:00
+    这根存在」判成不存在。
+    """
+    for a, b in segs:
+        end = b if b > a else b + 1440
+        for mm in (m, m + 1440):
+            if a < mm + 60 and mm < end:
+                return True
+    return False
+
+
+def has_session(t, symbol: str, exchange: str) -> bool:
+    """`t` 所在的这一小时里有没有交易（按这个品种的时段表）。
+
+    1h bar 按钟表整点切，起点**可以落在休市里**（上期所 13:00 那根只含
+    13:30-14:00 的数据），所以判「有交集」而不是「起点在时段内」。
+    """
+    try:
+        ts = pd.Timestamp(t)
+    except (TypeError, ValueError):
+        return False
+    return _hour_has_session(ts.hour * 60 + ts.minute, _sessions(symbol, exchange))
+
+
+def night_dead(t) -> bool:
+    """凌晨那根所在的夜盘，**前一晚**到底开不开市。
+
+    🔴 2026-12-09：判断「某个时刻该不该有 bar」时，最常见的错就是拿「周五凌晨
+    有 00:00」去要求周一也有。锡的实测：12-05 周六 00:00 有（周五晚上有夜盘），
+    12-07 周一 00:00 没有（周日晚上不开市），12-08 周二才又有。
+    不判法定节假日 —— 那几天交易所本来就不推行情。
+    """
+    try:
+        ts = pd.Timestamp(t)
+    except (TypeError, ValueError):
+        return True
+    if ts.hour >= 6:
+        return False
+    return (ts - pd.Timedelta(days=1)).weekday() >= 5
+
+
 def expected_last_bar(symbol: str, exchange: str, period: str, ts=None):
     """按交易时段算「此刻本该已经走完的最后一根 bar」的**起点**时间。
 
@@ -221,6 +270,28 @@ def expected_last_bar(symbol: str, exchange: str, period: str, ts=None):
         base = midnight - pd.Timedelta(days=off)
         if base.weekday() >= 5:
             continue                     # 周六 / 周日：交易所不开市，这一天没有 bar
+        # 🔴 1 小时线按**钟表整点**切，不从时段起点递推（2026-12-09）。
+        #
+        # 上期所下午 13:30 开盘，下面那段「从 start 起每 step 一根」会算出
+        # 13:30 / 14:30；而天勤和本地库存的是 13:00 / 14:00（每根只含该小时里
+        # 那半小时，13:00 那根跨了午休）。两个口径差整半小时 ⇒ 帧尾闸拿 13:00
+        # 的帧去比 13:30 的 exp，判「落后一根」⇒ 1h 策略每天 13:30~14:00、
+        # 14:30~15:00 这两段被冻住不算信号。
+        #
+        # 1h 的合法起点 = 「这一小时里确实有交易」的每个整点。
+        if sec == 3600:
+            best = None
+            h = 0
+            while h < 48:                # 走到次日凌晨，覆盖跨零点的夜盘
+                start = base + pd.Timedelta(minutes=h * 60)
+                if start + step > now:
+                    break                # 这根还没走完
+                if _hour_has_session(h * 60, segs):
+                    best = start
+                h += 1
+            if best is not None:
+                return best
+            continue
         best = None
         for a, b in segs:
             # 跨零点的夜盘（21:00→02:30）结束时刻补到第二天

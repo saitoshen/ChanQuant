@@ -3601,48 +3601,55 @@ class PortfolioRunner:
         """这段 K 线里缺掉的交易日。判据见模块级 `hole_days()`。"""
         return hole_days(df)
 
-    def _missing_today(self, df: pd.DataFrame, exp) -> list:
-        """最近三个自然日里**帧内部**缺掉的 bar —— 拿前几天的时刻并集当模板。
+    def _missing_today(self, st: SlotState, df: pd.DataFrame, exp) -> list:
+        """最近几根里，**交易时段内**该有却没有的 bar 起点。
 
-        为什么 `hole_days()` 抓不到：它按**交易日**判，同一天内部缺几根在它眼里
-        就是连续的。2026-12-09 SBBox 现场正是这种：本地库止于 12-08 22:00
-        （盘中不写库），天勤那段只回填到 12-08 13:00 —— 中间的 10:00 / 11:00
-        两根谁都没有，拼出来的帧索引看着完全连续，拿去算波段突破就是另一个
-        结果（CF 理论被算成 0，账户里其实空着 21 手）。帧尾那道闸（`exp`）只
-        管「最后一根够不够新」，管不了中间的洞。
+        🔴 这个判据 2026-12-09 被用户点了两次，两次都对：
 
-        模板取**最近 6 个自然日的时刻并集**，不能只取上一个自然日：它自己可能
-        就是残缺的那一天（库里一段 + 补数段一段），拿残缺模板去比残缺帧，缺口
-        会被比对成「本来就没有这根」。并集就不一样了 —— 只要前几天里出现过
-        10:00，今天少了它就算缺。
+        ① **不该每根 bar 都判**。补数一旦成功，那段数据就常驻在策略的内存帧里，
+           之后不会自己变残。原来这里每根 bar 都跑，命中就丢 `last_bar` 重试，
+           于是一个历史老洞能把一条策略**永久**钉在降级帧上（sn 1h 整天挂着
+           「先补历史再算信号」，理论仓一次都不写）。现在只在**冷启动、还没播种**
+           时判 —— 那才是「帧残了就会播错理论仓」的那一刻（SBBox 12-09 现场）。
 
-        只认「位于当天最后一根**之前**的缺失」：节前半天市那种「后半段本来
-        就不开市」不算缺，否则那天整日降级、白白不交易。帧尾够不够新交给
-        `expected_last_bar()` 那道闸，两边分工不重叠。
+        ② **判据本身错了**。原来是「拿最近 6 个自然日的时刻并集当模板」，而某个
+           自然日有没有 `00:00` 取决于**前一晚开不开夜盘**：周四/周五凌晨有（前一晚
+           有夜盘），周日和周一凌晨**没有**（周末晚上不开市）。模板里只要有
+           `00:00`，周一就永远被判「缺 1 根」。
+           锡的实测（`_tools/_probe_sn_1h.py`）：12-07 周一只有 09/10/11/13/14，
+           而当时界面挂的正是「sn多因子策略 1h：最近一个交易日缺 1 根（12-07 00:00）」。
+
+        现在按**交易时段**判：只看相邻两根之间空出来的那些「整周期时刻」，落在
+        这个品种的交易时段内才算缺口。三条过滤把「本来就没有」挡在外面：
+        - 周末自然日不算（交易所不开市）；
+        - 凌晨那几根看前一晚（`barclock.night_dead`）；
+        - 空档超过 48 个周期不判 —— 那是长假 / 停牌，不是补数漏了一段。
         """
-        if exp is None or df is None or df.empty:
+        sec = barclock.rt_sec(st.cfg.period)
+        if sec <= 0 or df is None or len(df) < 3:
             return []
-        days = df.index.normalize().unique()
-        if len(days) < 2:
+        try:
+            segs = symbols_info.session_ranges(st.cfg.symbol, st.cfg.exchange)
+        except Exception:                    # noqa: BLE001
             return []
-        idx = df.index
-        norm = idx.normalize()
-        want: set = set()
-        for d in days[-6:-1]:
-            for t in idx[norm == d]:
-                want.add(t.time())
-        if not want:
+        if not segs:
             return []
-        out = []
-        for d in days[-3:]:
-            have = set(idx[norm == d])
-            if not have:
+        idx = df.index if exp is None else df.index[df.index <= exp]
+        if len(idx) < 3:
+            return []
+        step = pd.Timedelta(seconds=sec)
+        out: list = []
+        for t1, t2 in zip(idx[-25:-1], idx[-24:]):
+            gap = t2 - t1
+            if gap <= step * 1.5 or gap > step * 48:
                 continue
-            last = max(have)
-            for tm in sorted(want):
-                t2 = pd.Timestamp.combine(pd.Timestamp(d).date(), tm)
-                if t2 <= exp and t2 <= last and t2 not in have:
-                    out.append(t2)
+            t = t1 + step
+            while t < t2:
+                if (t.weekday() < 5
+                        and barclock.has_session(t, st.cfg.symbol, st.cfg.exchange)
+                        and not barclock.night_dead(t)):
+                    out.append(t)
+                t += step
         return out
 
     def _note_own_write(self) -> None:
@@ -4130,7 +4137,14 @@ class PortfolioRunner:
         # 🔴 同一天内部的缺口：`hole_days()` 按交易日判，抓不到这种「库里一段 +
         # 补数段一段、中间空几根」的缝。残帧上算出来的 signal 和回测（库补齐后）
         # 不是一回事，拿它播种理论仓就是「重启一次盘面全错」（2026-12-09）。
-        miss_today = self._missing_today(merged, exp)
+        #
+        # 🔴 **只在冷启动、还没播种时判**（同日用户第二次指出：「补数据一次之后，
+        # 数据就在实盘的策略数据内存里头了，不需要再补了」）。补数成功后那段就
+        # 常驻在策略的帧里，不会自己变残；每根 bar 再判一遍纯粹是拿一个历史老洞
+        # 把策略永久钉死（sn 1h 的现场：理论仓一次都没写过）。播种之后
+        # 「数据到齐没」由上面那道帧尾闸（`< exp`）继续管，两道闸分工不重叠。
+        miss_today = ([] if getattr(st, "based", False)
+                      else self._missing_today(st, merged, exp))
         if miss_today:
             note = ("最近一个交易日缺 " + str(len(miss_today)) + " 根（"
                     + "、".join(f"{t:%m-%d %H:%M}" for t in miss_today[:4])
@@ -4140,7 +4154,9 @@ class PortfolioRunner:
                 self._gap_note[key] = note
                 st.last_action = note
                 self._log(f"{st.title()}：{note}")
-            return _degrade(note, pd.DataFrame())
+            # `retry=False`：数据不会因为「再读一遍库」就变好（要等补库落盘或下一
+            # 根新 bar），别每 5 秒丢一次 `last_bar` 空转重算
+            return _degrade(note, pd.DataFrame(), retry=False)
         # 🔴 `live=True`：实盘只认「从哪开始」，不认 `bt_end`（区间设在过去
         # 不等于实盘该空仓）。这一句和回测那句必须是同一个函数，否则两边窗口
         # 不一样，实盘算出手数和回测对不上
