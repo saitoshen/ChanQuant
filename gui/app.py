@@ -155,6 +155,16 @@ C_MUTED = "#6b7280"
 C_UP = "#d92b2b"      # 红涨
 C_DOWN = "#0f9d58"    # 绿跌
 
+# ---- 策略研究页的版面尺寸（2026-12-09 按用户要求放大）
+#
+# 两者都是「原值 × 倍率」，改的时候一起改，别只改一处：
+# `SIDE_W` = 原 360 × 1.5 —— 因子表 6 列（因子/周期/用/反/口径/权重）在 360px
+#   下周期按钮会被挤成两行，横向滚动条常驻；
+# `FACTOR_TABLE_H` = 原 176 × 3 —— 库里两百多个因子，176px 只露 8 行，
+#   勾三个就得来回滚。
+SIDE_W = 540
+FACTOR_TABLE_H = 528
+
 # 周期。日线有**两个源**：Tushare（20 年、复权因子）和天勤（十年出头）。
 # 分钟级只有天勤。两个日线的主力换月口径不同（天勤按自己的规则，Tushare 按
 # 自己的），所以跨周期的绝对价位会有细微差异 —— 这是数据源差异，不是 bug。
@@ -2645,11 +2655,12 @@ class MainWindow(QMainWindow):
         # 类接近正态，换分位反而丢掉幅度信息（实测见 reports/factor_norm_ab.md）。
         self.tbl_fmulti = QTableWidget(0, 6)
         self.tbl_fmulti.setObjectName("FactorTable")
-        self.tbl_fmulti.setFixedHeight(176)
+        self.tbl_fmulti.setFixedHeight(FACTOR_TABLE_H)
         self.tbl_fmulti.setHorizontalHeaderLabels(
             ["因子", "周期", "用", "反", "口径", "权重"])
         self.tbl_fmulti.verticalHeader().setVisible(False)
-        # 47 行一屏放不下，行高压紧到 21px，176px 能露 8 行，剩下的滚动
+        # 行高压紧到 21px：`FACTOR_TABLE_H` = 528 能露 24 行（原来 176 只露 8 行，
+        # 而库里已经两百多个因子，勾两三个就得来回滚）。放不下仍然滚动
         self.tbl_fmulti.verticalHeader().setDefaultSectionSize(21)
         self.tbl_fmulti.setShowGrid(False)
         self.tbl_fmulti.setSelectionMode(QAbstractItemView.NoSelection)
@@ -2664,11 +2675,12 @@ class MainWindow(QMainWindow):
             hh.setSectionResizeMode(_c, QHeaderView.Fixed)
         hh.setFixedHeight(22)
         # 五列固定宽度，剩下全给「因子」——因子名最长能到 288px（
-        # 「时段 · 非活跃时段反转 13:30-14:00」），而侧边栏可视宽度只有三百多，
-        # 右边这几列每省一个像素，名字就多露一个字。周期 52 刚好放得下「本周期」
-        # 和「本+日」，再长由 `PeriodButton._label` 退化成「N 档」。
-        # 「口径」只放 38px：显示的是单字（跟 / z / 分），再宽纯属浪费
-        self.tbl_fmulti.setColumnWidth(COL_PERIOD, 52)
+        # 「时段 · 非活跃时段反转 13:30-14:00」）。
+        # 周期列 68（2026-12-09 从 52 加宽）：52 只够放「本+日」，多档时
+        # `PeriodButton._label` 退化成「本周…」，看不出是哪一档；侧栏加到
+        # 540 之后因子列仍有三百多，让 16px 换一个不截断的周期按钮划算。
+        # 「口径」只放 40px：显示的是单字（跟 / z / 分），再宽纯属浪费
+        self.tbl_fmulti.setColumnWidth(COL_PERIOD, 68)
         self.tbl_fmulti.setColumnWidth(COL_USE, 24)
         self.tbl_fmulti.setColumnWidth(COL_REV, 24)
         self.tbl_fmulti.setColumnWidth(COL_METHOD, 40)
@@ -3036,7 +3048,7 @@ class MainWindow(QMainWindow):
         scroll.setObjectName("SideScroll")
         scroll.setWidget(content)
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(360)
+        scroll.setFixedWidth(SIDE_W)
         # 横向滚动条**按需**出现，不是永远关掉。关掉的话，某个控件的最小宽度
         # 一旦超过侧边栏（换了系统字号 / 高 DPI / 以后又加了新控件），超出去的部分
         # 不是变窄，是直接看不见 —— 用户只能猜右边还有什么。宁可偶尔出现一条
@@ -3099,7 +3111,7 @@ class MainWindow(QMainWindow):
                       self.box_rule, self.box_filter)
         }
 
-        wrap.setFixedWidth(360)
+        wrap.setFixedWidth(SIDE_W)
         return wrap
 
     def _section(self, text: str) -> QLabel:
