@@ -17557,6 +17557,16 @@ def _run() -> tuple[bool, list[str]]:
         if len(page._accounts) != 2:
             raise RuntimeError("读盘失败把界面上的账户列表清空了")
 
+        # 整批排完的结算行只算「这一轮点过的」，不是整张表
+        logs: list[str] = []
+        page2 = types.SimpleNamespace(
+            _accounts=[old, new], _batch_names={"天勤18051802657"},
+            live=types.SimpleNamespace(running_names={"天勤18051802657"}),
+            on_log=logs.append)
+        GT.TradePage._log_batch_result(page2)
+        if not logs or "1/1 户已连接" not in logs[-1] or "未连上" in logs[-1]:
+            raise RuntimeError(f"结算行统计口径不对（把没点过的账户算成没连上）：{logs}")
+
         # ---- ② 登录队列：追加而不是覆盖 ----
         c1 = TQ.AccountSpec(name="C1", kind="ctp")
         t1 = TQ.AccountSpec(name="T1", kind="kq")

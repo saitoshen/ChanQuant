@@ -917,6 +917,8 @@ class TradePage(QWidget):
         # 重建 item 会把勾选状态清掉，而「清掉 → itemChanged → 重算显示」正是
         # 上次界面卡死的那个环。这里只在第一次建行时给 item 打勾，之后只改文字。
         self._checked: set[str] = set()
+        # 这一轮点了「连接」的账户名。整批排完时按它报「连上几户 / 谁没连上」
+        self._batch_names: set[str] = set()
         self._filling = False
         # 每行那个按钮：名字 → 按钮，`_sync_conn_buttons()` 统一改文字
         self._acct_btns: dict[str, QPushButton] = {}
@@ -1693,6 +1695,9 @@ class TradePage(QWidget):
             self._tick_row(name, True)
             self._sync_stock_mode()
             self._sync_feed_box()
+        # 单户也并进「本轮名单」，别让整批排完时的结算把它算漏（先记再发信号：
+        # 登录失败是异步回来的，但队列可能在下一拍就排空）
+        self._batch_names = set(getattr(self, "_batch_names", ()) or ()) | {name}
         self.connect_requested.emit(([spec], self.cb_feed.currentData() or ""))
         self.on_log(f"正在登录「{name}」…")
 
@@ -1775,6 +1780,8 @@ class TradePage(QWidget):
         # 行情源只对「多柜台」有意义；单柜台时下拉框是藏着的，`currentData()`
         # 可能就是 None，传空串让 worker 自己按顺序挑
         feed = self.cb_feed.currentData() or ""
+        # 记下这一轮点的是哪几户：整批排完后按这份名单报「谁没连上」
+        self._batch_names = {s.name for s in specs}
         self.connect_requested.emit((specs, feed))
 
     # ---- 账户定时 ----
@@ -1829,6 +1836,7 @@ class TradePage(QWidget):
             if not todo:
                 self.on_log(f"账户定时：{label} {hhmm} 到点，勾选的账户都连着，不重复登录")
                 return
+            self._batch_names = {s.name for s in todo}
             self.connect_requested.emit((todo, self.cb_feed.currentData() or ""))
             start_all = bool(self._acc_cfg.get("start_all_on_login"))
             self._acc_start_all_pending = start_all
@@ -1861,6 +1869,9 @@ class TradePage(QWidget):
         一个都没连上就不启（`running` 为假），`_on_stopped` 也会清掉这个标记。
         """
         if not self._acc_start_all_pending:
+            # 手动点「连接」也要有收尾结算：漏了谁、谁没连上，必须在日志里
+            # 说清楚 —— 用户 2026-12-09 的原话是「界面上看不出少了谁」
+            self._log_batch_result()
             return
         self._acc_start_all_pending = False
         if not self.live.running:
@@ -1869,12 +1880,35 @@ class TradePage(QWidget):
         self.start_all_requested.emit()
         self.on_log("账户定时：账户已全部连上，启动全部策略")
 
+    def _log_batch_result(self) -> None:
+        """这一批串行登录排完：把「连上几户 / 谁没连上」写一行。
+
+        只统计**这一轮点过的**账户（`_batch_names`），不是整张表 —— 只登了
+        1 户却说「未连上 4 户」只会让人以为又漏登了。
+        """
+        want = set(getattr(self, "_batch_names", ()) or ())
+        if not want:
+            want = {s.name for s in self._accounts}
+        self._batch_names = set()
+        if not want:
+            return
+        up = sorted(self.live.running_names & want)
+        down = sorted(want - set(up))
+        msg = f"本轮登录结束：{len(up)}/{len(want)} 户已连接"
+        if up:
+            msg += "（" + "、".join(up) + "）"
+        if down:
+            msg += ("；未连上：" + "、".join(down)
+                    + " —— 看上面的失败原因，可单点该行「登录」重试")
+        self.on_log(msg)
+
     def _on_stopped(self) -> None:
         self._sync_conn_buttons()
-        self._sync_conn_label()
-        # 这次登录没连成就别把「启动全部」留到下一次手动连接时才补 ——
+        self._sync_conn_label()        # 这次登录没连成就别把「启动全部」留到下一次手动连接时才补 ——
         # 那是几小时后完全另外一个场景，突然把策略开起来最危险
         self._acc_start_all_pending = False
+        # 断开之后这一轮的结算名单作废，别带到下一次连接
+        self._batch_names = set()
         # 断开后把数字清掉：留着上一次的权益和持仓，看着像还连着
         self._sig.clear()
         self._reload_accounts()
