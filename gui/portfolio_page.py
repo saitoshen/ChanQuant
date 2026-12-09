@@ -155,6 +155,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -1060,6 +1061,47 @@ def limit_rows_text(rows: list) -> tuple[str, bool]:
     full = used >= lim
     short = f"{ex} {what} {used}/{lim}"
     return (f"⚠ {short} 已满" if full else f"日内额度 {short}"), full
+
+
+#: 「策略交易和组合」页的功能说明（2026-12-09 用户要求收进弹窗）。
+#: 原来这十几行 Hint 摊在策略表格下面，把表格挤掉半屏，而它一年看不了两次 ——
+#: 改成表格下面一个按钮，要看再点。文本原样搬过来，一个字没改。
+HELP_TEXT = (
+    "双击一行 = 打开它的 K 线与绩效。按住 Ctrl 多选后点「组合报告」，"
+    "看这几条策略等权组合的资金曲线。\n\n"
+    "「品种价格 / 当日盈亏 / 持仓盈亏」跟着策略实时刷新（约 1 秒一次），"
+    "三个数**全按理论仓算**（理论仓 = 方向 × **开仓那根定的手数**，与账户"
+    "成交、台账无关；波动变了只会影响下一笔，不会改这一笔的手数）：\n\n"
+    "🔴 「理论」列只在**下一根 K 线开盘**那一刻变（和实际发单同一时刻）："
+    "收盘后看到的是「当天持有的那个仓」，"
+    "刚收盘那根算出的新方向要等下一根开盘（夜盘 21:00 / 次日 09:00）才生效。\n\n"
+    "    持仓盈亏 = (最新价 − 理论建仓价) × 理论手数 × 乘数；\n"
+    "    当日盈亏 = 本**交易日**的盯市盈亏，基准分两档：\n"
+    "　　　· **当日建的仓** ⇒ 基准 = 建仓价（和持仓盈亏同一个式子，两数相等）；\n"
+    "　　　· **隔夜仓**　　 ⇒ 基准 = 昨交易日收盘（昨日的日盘那根，不是昨结算；"
+    "夜盘归次日）。\n"
+    "　　　再加上本交易日已平仓的 Σ(平仓价 − 昨收) × 手数 × 乘数 × 方向。\n\n"
+    "    「当日」= **整个市场最新交易日**（夜盘归下一个交易日），"
+    "不是每条策略自己最后一根 K 线那天：\n"
+    "　　　夜盘 21:00 一开，有夜盘的品种已经跑到次日，而股指那类没有夜盘的"
+    "还停在当天；09:30 前金融期货也都是这样。\n"
+    "　　　所以**品种还没有市场最新交易日行情的，当日盈亏一律写 0**"
+    "（0 = 它今天还没开盘，不赚不亏），\n"
+    "　　　鼠标停在那一格上会写明「它最新只有哪天的行情」。\n\n"
+    "    理论建仓价由**策略自己给出**（下单价 / K 线内触发价）。\n\n"
+    "最后一行「合计」= 上面所有策略的这两个数相加（展开出来的品种行不重复计）；"
+    "有策略暂时算不出来时，合计只加算得出来的部分，并在数字后面标 `*`。\n\n"
+    "🔴 合计的当日盈亏**全部是同一个交易日**（整个市场最新那个）的数，"
+    "可以直接相加 —— 还没走到那天的品种已经记 0，不会再出现「两天的钱混在"
+    "一起」；持仓盈亏没有「哪一天」这回事，照旧全部相加。\n\n"
+    "多品种 / 截面策略的名称前有 ▸：点一下名称（或者双击名称）展开成"
+    "「一个品种一行」，再点名称收起 —— 支行的价格和盈亏是那个品种自己的，"
+    "父行显示各品种的合计（价格没有合计，写「—」）。"
+    "截面子行的「仓位」写这一腿的权重和名义额（不是本金 ÷ 品种数）。\n\n"
+    "双击名称不再打开回测，双击别的列才是打开回测。\n\n"
+    "「启动 / 停止」只作用于选中的那一条：账户还没连上时会把它的账户单独连上。"
+)
+
 
 
 class LibraryDialog(QDialog):
@@ -2645,7 +2687,10 @@ class PortfolioPage(QWidget):
         self.btn_limit.setToolTip("点开看每个账户、每个交易所的报单 / 撤单用量")
         self.btn_limit.clicked.connect(self._show_limits)
         self._limit_rows: list = []
-        lay.addWidget(self.btn_limit)
+        # 🔴 按钮本身摆到页面底部的「追单设置」那一栏（2026-12-09 用户要求：
+        # 「放在最后一次用市价的后面」）。它是个偶尔点开的诊断入口，占着顶部
+        # 工具栏一排是浪费 —— 账户一多那里就挤。这里只负责「建好 + 连好信号」，
+        # 摆放交给 `_build_chase_card`（它在 `_build_top` 之后跑，对象已在）。
 
         lay.addStretch(1)
         # 行情源已移到「账户透视和交易」页（2026-11-30 用户要求，平台级共享
@@ -2786,44 +2831,17 @@ class PortfolioPage(QWidget):
         self.tbl_strat.itemSelectionChanged.connect(self._sync_buttons)
         lay.addWidget(self.tbl_strat, 1)
 
-        hint = QLabel(
-            "双击一行 = 打开它的 K 线与绩效。按住 Ctrl 多选后点「组合报告」，"
-            "看这几条策略等权组合的资金曲线。\n"
-            "「品种价格 / 当日盈亏 / 持仓盈亏」跟着策略实时刷新（约 1 秒一次），"
-            "三个数**全按理论仓算**（理论仓 = 方向 × **开仓那根定的手数**，与账户"
-            "成交、台账无关；波动变了只会影响下一笔，不会改这一笔的手数）：\n"
-            "🔴 「理论」列只在**下一根 K 线开盘**那一刻变（和实际发单同一时刻）："
-            "收盘后看到的是「当天持有的那个仓」，"
-            "刚收盘那根算出的新方向要等下一根开盘（夜盘 21:00 / 次日 09:00）才生效。\n"
-            "    持仓盈亏 = (最新价 − 理论建仓价) × 理论手数 × 乘数；\n"
-            "    当日盈亏 = 本**交易日**的盯市盈亏，基准分两档：\n"
-            "　　　· **当日建的仓** ⇒ 基准 = 建仓价（和持仓盈亏同一个式子，两数相等）；\n"
-            "　　　· **隔夜仓**　　 ⇒ 基准 = 昨交易日收盘（昨日的日盘那根，不是昨结算；"
-            "夜盘归次日）。\n"
-            "　　　再加上本交易日已平仓的 Σ(平仓价 − 昨收) × 手数 × 乘数 × 方向。\n"
-            "    「当日」= **整个市场最新交易日**（夜盘归下一个交易日），"
-            "不是每条策略自己最后一根 K 线那天：\n"
-            "　　　夜盘 21:00 一开，有夜盘的品种已经跑到次日，而股指那类没有夜盘的"
-            "还停在当天；09:30 前金融期货也都是这样。\n"
-            "　　　所以**品种还没有市场最新交易日行情的，当日盈亏一律写 0**"
-            "（0 = 它今天还没开盘，不赚不亏），\n"
-            "　　　鼠标停在那一格上会写明「它最新只有哪天的行情」。\n"
-            "    理论建仓价由**策略自己给出**（下单价 / K 线内触发价）。\n"
-            "最后一行「合计」= 上面所有策略的这两个数相加（展开出来的品种行不重复计）；"
-            "有策略暂时算不出来时，合计只加算得出来的部分，并在数字后面标 `*`。\n"
-            "🔴 合计的当日盈亏**全部是同一个交易日**（整个市场最新那个）的数，"
-            "可以直接相加 —— 还没走到那天的品种已经记 0，不会再出现「两天的钱混在"
-            "一起」；持仓盈亏没有「哪一天」这回事，照旧全部相加。\n"
-            "多品种 / 截面策略的名称前有 ▸：点一下名称（或者双击名称）展开成"
-            "「一个品种一行」，再点名称收起 —— 支行的价格和盈亏是那个品种自己的，"
-            "父行显示各品种的合计（价格没有合计，写「—」）。"
-            "截面子行的「仓位」写这一腿的权重和名义额（不是本金 ÷ 品种数）。\n"
-            "双击名称不再打开回测，双击别的列才是打开回测。\n"
-            "「启动 / 停止」只作用于选中的那一条：账户还没连上时会把它的账户单独连上。"
-        )
-        hint.setObjectName("Hint")
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
+        # 说明文字 2026-12-09 用户要求收进弹窗：原来十几行 Hint 把策略表格
+        # 挤掉半屏，而它一年看不了两次。改成一行按钮放在原处，要看再点。
+        self.btn_help = QPushButton("策略交易和组合功能说明")
+        self.btn_help.setObjectName("Ghost")
+        self.btn_help.setCursor(Qt.PointingHandCursor)
+        self.btn_help.setToolTip("表格里每个数怎么来的、哪些按理论仓算")
+        self.btn_help.clicked.connect(self._show_help)
+        help_row = QHBoxLayout()
+        help_row.addWidget(self.btn_help)
+        help_row.addStretch(1)
+        lay.addLayout(help_row)
         return card
 
     def _sync_buttons(self) -> None:
@@ -2970,6 +2988,11 @@ class PortfolioPage(QWidget):
 
         self.chk_market = QCheckBox("最后一次用市价")
         lay.addWidget(self.chk_market)
+
+        # 日内额度（每个账户 × 每个交易所的报单 / 撤单用量）：2026-12-09 用户
+        # 要求从顶部工具栏挪到这里、跟在「最后一次用市价」后面。文案和配色仍由
+        # `_refresh_limits` 每份快照刷（用满时红底白字）。
+        lay.addWidget(self.btn_limit)
 
         lay.addStretch(1)
         self.lbl_chase = QLabel("")
@@ -6013,6 +6036,32 @@ class PortfolioPage(QWidget):
         self._on_log("监控账户：" + ("全部账户" if not self._watch else "、".join(self._watch)))
 
     # ---------------------------------------------------------- 对齐
+
+    def _show_help(self) -> None:
+        """「策略交易和组合功能说明」：原来摊在策略表格下面那十几行。
+
+        2026-12-09 用户要求收进弹窗 —— 那段文字把表格挤掉半屏，而它一年看不了
+        两次。用 `QTextBrowser` 而不是 `QLabel`：能滚、能选中复制，`setPlainText`
+        保留原文（里面的 `**` 是字面强调，不做 markdown 解析，和原来一样）。
+        """
+        dlg = QDialog(self)
+        dlg.setWindowTitle("策略交易和组合功能说明")
+        dlg.resize(860, 560)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+        view = QTextBrowser(dlg)
+        view.setPlainText(HELP_TEXT)
+        view.setOpenExternalLinks(False)
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        ok = QPushButton("关闭")
+        ok.setObjectName("Primary")
+        ok.clicked.connect(dlg.accept)
+        row.addWidget(ok)
+        lay.addLayout(row)
+        dlg.exec()
 
     def _show_limits(self) -> None:
         """「日内额度」弹窗：每个账户 × 每个交易所的报单 / 撤单用量。

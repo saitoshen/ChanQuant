@@ -1206,6 +1206,44 @@ def _run() -> tuple[bool, list[str]]:
         return ("组合页无重复登录/行情控件（平台级共享，只留账户透视页）｜"
                 "默认账户下拉只显示纯账号名，长说明进 tooltip｜额度按钮蓝底白字")
 
+    def _portfolio_help_btn():
+        """组合页：功能说明收进弹窗、日内额度挪到追单栏（2026-12-09 用户）。
+
+        ① `_build_strategy_card` 里不许再摊那十几行 `hint` —— 它把策略表格挤掉
+           半屏，而一年看不了两次；改成 `btn_help` + 模块级 `HELP_TEXT`；
+        ② `HELP_TEXT` 必须是那段说明的正文（够长、含关键句），不能空着或占位；
+        ③ `_build_chase_card` 里 `btn_limit` 必须排在 `chk_market` **之后**
+           —— 用户原话「放在「最后一次用市价」勾选框的后面」；
+        ④ `_build_top` 里不许再 `addWidget(self.btn_limit)`：同一个控件加两次，
+           Qt 会把它从先前的布局里摘走，位置随调用顺序飘。
+        """
+        import inspect as _ins
+
+        from gui import portfolio_page as PP
+
+        strat = _ins.getsource(PP.PortfolioPage._build_strategy_card)
+        if "hint.setWordWrap" in strat or "hint = QLabel(" in strat:
+            raise RuntimeError("组合页表格下面还摊着那十几行 Hint —— 说明没收进弹窗")
+        if "btn_help" not in strat:
+            raise RuntimeError("组合页没建「策略交易和组合功能说明」按钮")
+        txt = getattr(PP, "HELP_TEXT", "")
+        if len(txt) < 500 or "理论仓" not in txt or "当日盈亏" not in txt:
+            raise RuntimeError(f"HELP_TEXT 不像那段说明（{len(txt)} 字）")
+
+        chase = _ins.getsource(PP.PortfolioPage._build_chase_card)
+        i_mkt = chase.find("chk_market")
+        i_lim = chase.find("addWidget(self.btn_limit)")
+        if i_lim < 0:
+            raise RuntimeError("日内额度按钮没放进追单设置栏")
+        if i_mkt < 0 or i_lim < i_mkt:
+            raise RuntimeError("日内额度按钮没排在「最后一次用市价」后面")
+
+        top = _ins.getsource(PP.PortfolioPage._build_top)
+        if "addWidget(self.btn_limit)" in top:
+            raise RuntimeError("顶部工具栏还留着日内额度按钮（控件只能加一处）")
+        return ("说明收进「策略交易和组合功能说明」弹窗（HELP_TEXT 原文照搬，"
+                "表格不再被挤）｜日内额度挪到追单栏、紧跟「最后一次用市价」")
+
     def _perf_yscale():
         """资金曲线纵轴的「线性 / 对数」开关（绩效页页首那个下拉框）。
 
@@ -17412,6 +17450,7 @@ def _run() -> tuple[bool, list[str]]:
 
     check("组合页工作区工具条：工作区一行、资金分配一行", _ws_bar_two_rows)
     check("组合页不重复摆登录/行情控件，账户名只显示纯账号", _portfolio_no_dup_login_feed)
+    check("组合页：说明进弹窗 + 日内额度挪到追单栏", _portfolio_help_btn)
 
     def _one_feed_source():
         """行情源全系统只有一份（用户 2026-12-04）。
