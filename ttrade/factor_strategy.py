@@ -1291,6 +1291,7 @@ def factor_matrix(
     extra: dict[str, pd.DataFrame] | None = None,
     base_period: str = "",
     min_obs: int = 60,
+    raw_cache=None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[str], list[str], dict[str, list[str]]]:
     """按**每个因子实例自己的周期**算因子矩阵，再对齐到 `df` 的每一根 bar 上。
 
@@ -1307,6 +1308,10 @@ def factor_matrix(
 
     单周期（全是纯键、`factor_periods` 为空）时走的就是原来的 `factor_frame`
     那条路，结果与以前逐位相同 —— 加了跨周期不该动老策略的每一个数字。
+
+    `raw_cache`（`ttrade.factor_cache.FactorCache`）给了就走增量：实盘每条新
+    bar 只重算尾巴，**结果与全量逐位相同**（自检有对拍）。回测不传，
+    要的是可复现的全量结果。
     """
     # 窗口的单位在这里落地：配置里是交易日，算的时候必须是根数。放在最外层
     # 这一处 + `_window_resolved` 标记，`build_score` 已经换过的话这里不换第二遍
@@ -1342,7 +1347,7 @@ def factor_matrix(
             if base not in use:
                 gone.append(spec)
                 continue
-            r = F.raw(frame, base)
+            r = _raw_one(frame, base, raw_cache)
             # 逐因子口径：`war_chg_5` 这类右偏重的走分位，动量/波动走 z
             # （依据见 `FactorConfig.method_of` 的注释）。传 `spec` 而不是
             # `base`：允许「周线那一份单独设」这种精细配置，方法内部会退回纯键。
@@ -1359,6 +1364,22 @@ def factor_matrix(
     rawf = pd.DataFrame({k: raws[k] for k in kept}, index=df.index) if kept \
         else pd.DataFrame(index=df.index)
     return fmat, rawf, kept, gone, missing
+
+
+def _raw_one(frame: pd.DataFrame, key: str, cache) -> pd.Series:
+    """单个因子的 raw 值；给了 cache 就走增量。
+
+    `cache` 可能只覆盖**主周期**（实盘 `_signal` 给的就是主周期那份），
+    跨周期的那几帧长度 / 索引都不同 —— 那种情况直接全量算，不走缓存。
+    """
+    if cache is None:
+        return F.raw(frame, key)
+    try:
+        if getattr(cache, "matches", None) is not None and not cache.matches(frame):
+            return F.raw(frame, key)
+        return cache.raw(frame, [key])[key]
+    except Exception:                  # noqa: BLE001 - 缓存出岔子就全量
+        return F.raw(frame, key)
 
 
 def cross_period_note(
@@ -1394,6 +1415,7 @@ def build_score(
     collect_models: list | None = None,
     extra: dict[str, pd.DataFrame] | None = None,
     base_period: str = "",
+    raw_cache=None,
 ) -> ScorePack:
     """三种模式共用的分数构建。返回的 `score` 已是 PIT 标准化值。
 
@@ -1410,7 +1432,8 @@ def build_score(
         raise ValueError("没有选中任何可用因子")
 
     fmat, rawf, keys, gone, missing = factor_matrix(
-        df, keys, cfg, extra=extra, base_period=base_period)
+        df, keys, cfg, extra=extra, base_period=base_period,
+        raw_cache=raw_cache)
     if missing:
         # 跨周期的行情根本没读到。**必须报错**：把那个因子悄悄剔掉，用户看到
         # 的是「策略能跑、只是分数变了」，而分数变了这件事在界面上看不出来
@@ -2141,6 +2164,7 @@ def run_factor_strategy(
     collect_models: list | None = None,
     extra: dict[str, pd.DataFrame] | None = None,
     base_period: str = "",
+    raw_cache=None,
 ) -> FactorOutcome:
     """因子策略：分数 → 阈值信号。
 
@@ -2158,7 +2182,8 @@ def run_factor_strategy(
     cfg = bind_window(cfg, df.index)
     pack = build_score(df, mode, keys, cfg, progress=progress, cancel=cancel,
                        collect_models=collect_models,
-                       extra=extra, base_period=base_period)
+                       extra=extra, base_period=base_period,
+                       raw_cache=raw_cache)
     if mode == "ml" and pack.trigger is not None:
         sig = trigger_hysteresis(pack.score.to_numpy(), pack.trigger,
                                  cfg.entry_z, cfg.exit_z)
@@ -2538,11 +2563,13 @@ def run_rule_with_filter(
     cancel=None,
     extra: dict[str, pd.DataFrame] | None = None,
     base_period: str = "",
+    raw_cache=None,
 ) -> FactorOutcome:
     """规则策略 + 因子过滤。`rule_signal` 是原规则策略的输出。"""
     cfg = cfg.normalized()
     pack = build_score(df, mode, keys, cfg, progress=progress, cancel=cancel,
-                       extra=extra, base_period=base_period)
+                       extra=extra, base_period=base_period,
+                       raw_cache=raw_cache)
     filtered = apply_factor_filter(rule_signal, pack.score.to_numpy(), cfg)
 
     out = df.copy()

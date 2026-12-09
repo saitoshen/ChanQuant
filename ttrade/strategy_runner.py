@@ -554,6 +554,10 @@ class SlotState:
     #: 历史遗留：账本均价。去台账后引擎既不读也不写；留着字段只是为了不牵动
     #: 自检里「改均价不许影响两列盈亏」那条护栏（它正是当年跟错账的证据）。
     cost: dict = field(default_factory=dict)
+    #: 因子 raw 值的增量缓存（2026-12-09）。一条策略一份：配置不同别混用。
+    #: 每条新 bar 只重算尾巴，而不是把整段历史重跑一遍 —— 72 因子实测
+    #: 521ms → 105ms（4.9×），100 条策略一根 bar 省 40 秒。
+    fac_cache: object = None
     #: 本交易日**已经落袋**的平仓盈亏（元）。当日盈亏 = 这个 + 持仓盈亏。
     #: 🔴 2026-11-29 用户定稿口径（三轮）：
     #:   「当日平仓盈亏不是应该就看实时和历史数据拼接的回测记录就好了吗？」
@@ -937,6 +941,21 @@ class MlSignals:
         self._q: queue.Queue = queue.Queue()
         self._queued: set[str] = set()
         self._stop = False
+        self._t: threading.Thread | None = None
+
+    def _ensure_thread(self) -> None:
+        """**懒启动**泵线程（2026-12-09）。
+
+        🔴 原来在 `__init__` 里就 `threading.Thread(...).start()`：每 new 一个
+        `MlSignals` 就多一条**永不退出**的 daemon 线程，而 `PortfolioRunner`
+        每造一次就 new 一个。自检跑完一轮攒了 11 条 `ml-live` 在空转等队列，
+        主线程随后在 Qt 里等事件时被拖到假死（py-spy 抓到主线程停在
+        `PortfolioPage._build_strategy_card`，11 条 ml-live 全挂在 `Queue.get`）。
+        绝大多数策略根本不是 ML —— 没提交过任务就不该有这条线程。
+        """
+        if self._t is not None and self._t.is_alive():
+            return
+        self._stop = False
         self._t = threading.Thread(target=self._loop, daemon=True, name="ml-live")
         self._t.start()
 
@@ -954,6 +973,7 @@ class MlSignals:
         """
         if df is None or len(df) < FACTOR_MIN_BARS:
             return
+        self._ensure_thread()
         with self._lock:
             self._jobs[key] = {"df": df, "cfg": cfg, "keys": list(keys),
                                "predictor": predictor, "extra": dict(extra or {})}
@@ -3953,6 +3973,125 @@ class PortfolioRunner:
         return out
 
     def _signal_frame(self, st: SlotState, kl) -> pd.DataFrame:
+        """算信号用的行情 —— **走公共装配器 `frame_build.build_frame()`**。
+
+        🔴 2026-12-09 用户第三次提同一个病：研究页 / 查看回测 / 实盘三处的
+        「数据获取和加载方式」不一样，信号经常不一致。根因是这三处各写了一套
+        装配（读库 / 补数 / 挂衍生列 / 拼帧 / 切窗口），改一处忘另两处就分叉。
+        现在装配只有一份实现，这里只负责把引擎的状态翻成 `FrameReq`，再把
+        `Frame.status` 翻回 `st.frame_ok / st.frame_note`。
+
+        引擎**独有**的东西留在这里，不进公共层：`_degrade` 的「丢 last_bar 重试」
+        节流、`st.based` 门栓（同日缺 bar 只在冷启动判）、`_maybe_switch_topup`
+        催补库。这些都是「实盘怎么用这一帧」的策略，不是「这一帧怎么装配」。
+        """
+        from ttrade import frame_build as FB
+
+        if not FB.USE_FRAME_BUILD:
+            return self._signal_frame_legacy(st, kl)
+        key = self._skey(st.cfg)
+        try:
+            live = bars_from_serial(kl, st.cfg.period)
+        except Exception:                     # noqa: BLE001
+            live = pd.DataFrame()
+        if live is None or live.empty:
+            st.frame_ok = False
+            st.frame_note = "实时 bar 序列为空（订阅还没回填）"
+            return pd.DataFrame()
+
+        n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[1]
+
+        def _degrade(note: str, out=None, *, retry: bool = True):
+            """降级帧：打标记，并按节流丢掉 `last_bar` 让下一轮重读。
+
+            🔴 为什么必须丢 `last_bar`：`_refresh_signal()` 是**先**把
+            `st.last_bar = last` 写掉、**再**调这里的。不丢的话「同一根 bar 不
+            重算」那道闸门会把这条策略**永久**钉在降级帧上（2026-11-23 白银）。
+            节流 5 秒：真·没有历史时不能每个 tick 都去读几十万行。
+            """
+            st.frame_ok = False
+            st.frame_note = note
+            if retry:
+                now = time.time()
+                seen = getattr(self, "_frame_retry", None)
+                if seen is None:
+                    seen = self._frame_retry = {}
+                if now - seen.get(key, 0.0) > 5.0:
+                    seen[key] = now
+                    st.last_bar = None
+            return pd.DataFrame() if out is None else out
+
+        # 🔴 柜台源要带 feed（基础行情补数用）；天勤源的 live 本来就带历史，
+        # 补数段会被 `build_frame` 自动跳过（`_base_segment` 自己判 `need_feed`）
+        feed = None if getattr(self, "_feed_is_tq", True) else self.feed
+        f = FB.build_frame(FB.FrameReq(
+            symbol=st.cfg.symbol, exchange=st.cfg.exchange, period=st.cfg.period,
+            live=live, live_mode=True, need_feed=feed is not None, feed=feed,
+            curve_source="tq", tag=st.cfg.sid or ""))
+        if f.reloaded:
+            # 库变了：引擎自己那份 `_qfq_base` 快照也一起作废，别留着旧副本
+            # （研究页要读它算历史信号，两处不能一新一旧）
+            self._qfq_base.pop(key, None)
+        if f.status == FB.OK:
+            out = self._with_aux(st, f.df) if n else self._with_aux(st, f.df)
+            # 合成周期已在公共层里做完（先补数再合成），这里只叠衍生列 + 现算
+            self._overlay_live_aux(st, out)
+            st.frame_ok = True
+            st.frame_note = f.note
+            self._gap_note.pop(key, None)
+            return out
+        # ---- 降级分支：逐种翻成人话，并保留引擎专属的补救动作 ----
+        if f.status == FB.SWITCH:
+            # 换月只能写库让因子整段重刷 —— 催一次补库（一天一户最多一次）
+            self._base_note(st, f.note)
+            try:
+                self._maybe_switch_topup(st)
+            except Exception:                 # noqa: BLE001
+                pass
+            return _degrade(f.note)
+        if f.status == FB.LATE:
+            # 本地库可能已经补上了（历史缓存是读那一刻的快照）—— 但**不许每根
+            # bar 都去清缓存重读**：`late` 在午休 / 收盘后是常态，每 tick 重读
+            # 几万行会让整个引擎停摆（2026-12-09 自检就是这么卡到 5 分钟的）。
+            # 只有「库里最后一根比自己手上这份新」时才清，和旧实现一个口径。
+            try:
+                db_last = tqstore.last_dt(st.cfg.symbol, st.cfg.exchange,
+                                          st.cfg.period)
+            except Exception:                 # noqa: BLE001
+                db_last = None
+            cur = self._qfq_base.get(key)
+            cur_last = None if cur is None else cur.index[-1]
+            if db_last is not None and (cur_last is None or db_last > cur_last):
+                FB.clear_cache()
+                self._qfq_base.pop(key, None)
+                self._log(f"{st.title()}：本地库已补到 {db_last:%m-%d %H:%M}，"
+                          "重读前复权历史（不用重启）")
+                return _degrade(f.note)
+            return _degrade(f.note, retry=False)
+        if f.status == FB.HOLE:
+            # 🔴 同一天内部的缺口**只在冷启动、还没播种时**拦（用户 2026-12-09
+            # 第二次强调：「补数据一次之后，数据就在实盘的策略数据内存里头了」）。
+            # 播种之后「数据到齐没」由帧尾闸继续管，两道闸分工不重叠。
+            if getattr(st, "based", False):
+                st.frame_ok = True
+                st.frame_note = f.note
+                return self._with_aux(st, f.df) if not f.df.empty else live
+            self._base_note(st, f.note)
+            return _degrade(f.note, retry=False)
+        if f.status == FB.NO_HISTORY:
+            # 读不到前复权历史也别把策略打死：退回实时原始价，至少还出得了信号
+            if getattr(self, "_gap_note", {}).get(key) != f.note:
+                self._gap_note[key] = f.note
+                self._log(f"{st.title()}：{f.note}")
+            return _degrade(f"没有本地历史，用实时原始价 {len(live)} 根")
+        # GAP 及其它
+        if getattr(self, "_gap_note", {}).get(key) != f.note:
+            self._gap_note[key] = f.note
+            st.last_action = f.note
+            self._log(f"{st.title()}：{f.note}")
+        return _degrade(f.note)
+
+    def _signal_frame_legacy(self, st: SlotState, kl) -> pd.DataFrame:
         """算信号用的行情：**本地前复权历史 + 实时 bar**。
 
         回测（详情页）走 `tqdata.load_main(adjust="qfq")`，实盘必须同一份口径 ——
@@ -4231,6 +4370,7 @@ class PortfolioRunner:
             out = fstrat.run_factor_strategy(
                 df, mode or "single", list(st.cfg.factor_keys or []),
                 fc, extra=self._period_extra(st, fc), base_period=st.cfg.period,
+                raw_cache=self._fac_cache(st),
             )
             self._note_dropped(st, list(st.cfg.factor_keys or []), out)
             self._note_theo_entry(st, df, out.df["signal"])
@@ -4261,11 +4401,30 @@ class PortfolioRunner:
             df, rule["signal"].to_numpy(int), mode or "single",
             list(st.cfg.factor_keys or []), fc,
             extra=self._period_extra(st, fc), base_period=st.cfg.period,
+            raw_cache=self._fac_cache(st),
         )
         self._note_dropped(st, list(st.cfg.factor_keys or []), out)
         self._note_theo_entry(st, df, out.df["signal"])
         sig = out.df["signal"].iloc[-1]
         return 0 if pd.isna(sig) else int(sig)
+
+    def _fac_cache(self, st: SlotState):
+        """这条策略的因子增量缓存（懒建）。
+
+        用 `getattr` 取：自检 / 脚本里的轻量桩（`SimpleNamespace` 之类）不一定
+        带这个字段，缺了就当场建一个挂上去 —— 不该因为一个可选优化让整条信号
+        链路炸掉（2026-12-09 自检就是这么红的）。
+        """
+        c = getattr(st, "fac_cache", None)
+        if c is None:
+            from ttrade.factor_cache import FactorCache
+
+            c = FactorCache()
+            try:
+                st.fac_cache = c
+            except Exception:          # noqa: BLE001 - 桩是只读的也无所谓
+                pass
+        return c
 
     def _period_extra(self, st: SlotState, fc) -> dict:
         """跨周期因子要用的别的周期行情：`{周期: DataFrame}`。

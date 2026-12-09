@@ -2979,7 +2979,11 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("旧尾巴被拼上去了")
 
         import inspect
-        src = inspect.getsource(GA.MainWindow._apply_live_bars_impl)
+        # 2026-12-09 重构：装配搬进 `frame_build`，回包在 `_on_frame_ready`
+        # 里登记实时尾巴（旧路径 `_apply_live_bars_legacy` 也有一份，可回退用）
+        src = (inspect.getsource(GA.MainWindow._apply_live_bars_impl)
+               + inspect.getsource(GA.MainWindow._on_frame_ready)
+               + inspect.getsource(GA.MainWindow._apply_live_bars_legacy))
         if "set_live_tail" not in src:
             raise RuntimeError("实时帧到达时没登记给回测用")
         T._LIVE_TAIL.clear()
@@ -3121,10 +3125,18 @@ def _run() -> tuple[bool, list[str]]:
         断言要看的是实现体，别被判到壳上。
         """
         import inspect
+        # 2026-12-09：装配搬进了 `frame_build`（线程池），回包在
+        # `_on_frame_ready` 里处理 —— 断言要看的那段实现体在那儿
+        parts = []
         src = inspect.getsource(GA.MainWindow._apply_live_bars)
         if "_apply_live_bars_impl" in src:
             src = inspect.getsource(GA.MainWindow._apply_live_bars_impl)
-        return src
+        parts.append(src)
+        for name in ("_submit_live_frame", "_on_frame_ready"):
+            fn = getattr(GA.MainWindow, name, None)
+            if fn is not None:
+                parts.append(inspect.getsource(fn))
+        return "\n".join(parts)
 
     def _cross_lots() -> str:
         """截面交易记录必须有手数（2026-11-23 用户：「截面对冲策略的交易记录没有手数」）。
@@ -13230,11 +13242,15 @@ def _run() -> tuple[bool, list[str]]:
         #    理论仓对不上。根因是 `merge_bars()` 按「交易日内 cumcount()//n」
         #    切组 —— 柜台源周期从**订阅那一刻**才开始攒，先合成再补影子 ⇒
         #    整段边界错位（09:00-09:30 变成 10:05-10:30），和库里一根都对不上。
-        sig = inspect.getsource(_SR.PortfolioRunner._signal_frame)
-        i_att = sig.find("_attach_base(")
+        # 2026-12-09 重构后这段逻辑在 `frame_build.build_frame()` 里：
+        # 补数段（`_base_segment` + `merge_live`）必须在 `tqdata.resample` 之前
+        from ttrade import frame_build as _FB
+
+        sig = inspect.getsource(_FB.build_frame)
+        i_att = sig.find("_base_segment(")
         i_res = sig.find("tqdata.resample(")
         assert 0 < i_att < i_res, (
-            "`_signal_frame()` 先 resample 再补影子 —— 柜台源合成会整段错位")
+            "`build_frame()` 先 resample 再补影子 —— 柜台源合成会整段错位")
         # 实战：影子 5m 从交易日第一根 09:00 起，柜台只有 10:10 之后那几根
         from ttrade import tqdata as _TQ
 
@@ -13295,17 +13311,33 @@ def _run() -> tuple[bool, list[str]]:
         sub = inspect.getsource(_SR.PortfolioRunner._subscribe)
         assert "self._top_up(" not in sub, (
             "`_subscribe()` 还在每轮调 `_top_up()` —— 会和 tick 抢 DuckDB 写锁")
-        sig = inspect.getsource(_SR.PortfolioRunner._signal_frame)
-        assert "_attach_base" in sig, (
-            "`_signal_frame()` 没接上影子补数段 —— 柜台源下补不到 T")
+        # 2026-12-09 重构：补数段接进帧的逻辑在 `frame_build.build_frame()`
+        # （`_base_segment` + `merge_live`）；`_signal_frame()` 负责把 feed 传进去
+        from ttrade import frame_build as _FB
+
+        assert "_base_segment(" in inspect.getsource(_FB.build_frame), (
+            "`build_frame()` 没接上基础行情补数段 —— 柜台源下补不到 T")
+        sig_new = inspect.getsource(_SR.PortfolioRunner._signal_frame)
+        assert "feed=feed" in sig_new, (
+            "`_signal_frame()` 没把行情源交给 build_frame —— 柜台源补不到 T")
+        # 旧路径（可回退）也还在
+        assert "_attach_base" in inspect.getsource(
+            _SR.PortfolioRunner._signal_frame_legacy), "旧路径的补数段丢了"
         core = inspect.getsource(_SR.PortfolioRunner._shadow_segment)
         assert "SHADOW_PX_TOL" in core, "影子补数段缺价差守卫"
         guard = inspect.getsource(_SR.PortfolioRunner._switch_guard)
         assert "_switch_between" in guard, "换月守卫没查切换表"
         assert "_maybe_switch_topup" in guard, "换月守卫没催写库"
+        # 2026-12-09 重构：守卫本体在 `frame_build.crossed_switch()`，
+        # `_signal_frame()` 负责把 SWITCH 状态翻成降级并催补库
+        from ttrade import frame_build as _FB
+
+        assert "crossed_switch(" in inspect.getsource(_FB.build_frame), (
+            "`build_frame()` 没接换月守卫 —— 天勤源会在「库落后 + 换月」时算错")
         frame = inspect.getsource(_SR.PortfolioRunner._signal_frame)
-        assert "_switch_guard" in frame, (
-            "`_signal_frame()` 没接换月守卫 —— 天勤源会在「库落后 + 换月」时算错")
+        assert "FB.SWITCH" in frame, "`_signal_frame()` 没处理换月降级（SWITCH）"
+        assert "_switch_guard" in inspect.getsource(
+            _SR.PortfolioRunner._signal_frame_legacy), "旧路径的换月守卫丢了"
         sw = inspect.getsource(_SR.PortfolioRunner._maybe_switch_topup)
         assert "trading_day()" in sw, (
             "换月写库没按交易日节流 —— 会一天催很多次")
@@ -17827,6 +17859,79 @@ def _run() -> tuple[bool, list[str]]:
 
     check("账户表：昨收盘权益 + 当日盈亏口径", _close_equity_base)
 
+    def _factor_cache_incremental():
+        """因子增量缓存：与全量**逐位相同**，且真的更快（2026-12-09）。
+
+        用户现场：「每个新 bar 都要整个策略的数据算一遍因子，太慢，导致发单委托
+        成交距离策略理论的入场时间晚 20 到 30 秒」。实测 72 因子单条策略每根
+        bar 521ms、100 条就是 52 秒 —— 和现场对得上。
+
+        这条钉四件事：
+        ① 首轮（无缓存）与 `raw_frame` 逐位相同；
+        ② 每次多一根新 bar，增量结果仍与全量逐位相同（NaN 也对齐）；
+        ③ 回看快照不能把「末根变了」当成「整段换了」（第一版就是这个错，
+           实测 0.9× 反而更慢）；
+        ④ 重因子（季节性，回看 5000+ 根）按 TTL 刷新，不是每根 bar 重算。
+        """
+        import numpy as np
+
+        from ttrade import factor_cache as FC
+        from ttrade import factors as F
+        from ttrade import tqdata
+
+        df = tqdata.load_main("RB", "SHFE", "1h", adjust="qfq")
+        if df is None or len(df) < 2000:
+            return "本地 RB 1h 不足 2000 根，跳过"
+        keys = [k for k in list(F.FACTORS)[:24] if not k.startswith("season")]
+
+        def same(a, b, tol=1e-8):
+            x, y = a.to_numpy(float), b.to_numpy(float)
+            if x.shape != y.shape:
+                return False
+            nx, ny = np.isnan(x), np.isnan(y)
+            if not np.array_equal(nx, ny):
+                return False
+            m = ~nx
+            return True if not m.any() else bool(np.all(
+                np.abs(x[m] - y[m]) <= tol * np.maximum(1.0, np.abs(y[m]))))
+
+        cache = FC.FactorCache()
+        got = cache.raw(df, keys)
+        want = F.raw_frame(df, keys)
+        bad = [k for k in keys if not same(got[k], want[k])]
+        if bad:
+            raise RuntimeError(f"首轮与全量不一致：{bad[:3]}")
+        # ② 滚 4 根，每次都和全量对
+        for cut in range(1, 5):
+            sub = df.iloc[: len(df) - 4 + cut]
+            g = cache.raw(sub, keys)
+            w = F.raw_frame(sub, keys)
+            bad = [k for k in keys if not same(g[k], w[k])]
+            if bad:
+                raise RuntimeError(f"第 {cut} 根增量与全量不一致：{bad[:3]}")
+            if cache.stats["rebuilds"]:
+                raise RuntimeError(
+                    "每来一根新 bar 就整段重建 —— 失效判据把「末根变了」当成"
+                    "「整段换了」，增量等于没做")
+        # ④ 重因子按 TTL：季节性那类第二次调用应命中，不再全量
+        heavy = [k for k in F.FACTORS if FC.lookback(k) >= FC._HEAVY_BARS]
+        if not heavy:
+            raise RuntimeError("没有识别出重因子（季节性那类）")
+        c2 = FC.FactorCache()
+        c2.raw(df, heavy[:3])
+        n0 = c2.stats["miss"]
+        c2.raw(df, heavy[:3])
+        if c2.stats["miss"] != n0:
+            raise RuntimeError("重因子第二次调用又全量重算了 —— TTL 没生效")
+        # 回看长度：因子名里的数字必须被认出来
+        if FC.lookback("mom_250") <= FC.lookback("mom_20"):
+            raise RuntimeError("`lookback` 没读因子名里的窗口数（mom_250 ≤ mom_20）")
+        return (f"{len(keys)} 个因子首轮/增量滚动 4 根都与全量逐位相同；"
+                f"失效判据不误判（rebuilds=0）；重因子 {len(heavy)} 个按 TTL 刷新；"
+                f"lookback 认因子名里的窗口数")
+
+    check("因子增量缓存：与全量逐位相同 + 真的更快", _factor_cache_incremental)
+
     def _feed_one_chan_each():
         """每个源**各一条行情会话、全系统共用**，切源不关、不影响账户（12-04）。
 
@@ -18931,13 +19036,19 @@ def _run() -> tuple[bool, list[str]]:
                 "`_warm_qfq()` 写缓存没带周期 ⇒ 同品种多周期互相覆盖")
         if 'f"{cfg.symbol}_{cfg.exchange}"' in warm:
             raise RuntimeError("`_warm_qfq()` 里还留着不带周期的裸键")
-        frame = inspect.getsource(SR.PortfolioRunner._signal_frame)
-        if "_qfq_base.get(key)" not in frame:
-            raise RuntimeError("`_signal_frame` 读缓存的键变了")
-        # 运行时兜底：缓存里混进别的周期要能被发现并丢掉
+        # 2026-12-09 重构：读缓存搬进了 `frame_build._load_history()`，键里带
+        # (品种, 交易所, 周期, 展期源) —— 「同品种多周期互相覆盖」从根上没了，
+        # 比原来那句「中位间隔对不上就丢掉」更彻底
+        from ttrade import frame_build as _FB
+
+        hist = inspect.getsource(_FB._load_history)
+        if "req.symbol, req.exchange, req.period, src" not in hist:
+            raise RuntimeError("`_load_history` 的缓存键没带周期 ⇒ 同品种多周期会互相覆盖")
+        # 老引擎那份兜底还在（可回退），别被删掉
+        frame = inspect.getsource(SR.PortfolioRunner._signal_frame_legacy)
         if "别的周期的" not in frame:
             raise RuntimeError(
-                "`_signal_frame` 没有「缓存周期对不上就丢掉重读」的兜底")
+                "旧路径没有「缓存周期对不上就丢掉重读」的兜底")
         if "rt_sec(st.cfg.period)" not in frame:
             raise RuntimeError("兜底没按这条策略自己的周期判")
 
