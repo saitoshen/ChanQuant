@@ -98,11 +98,129 @@ def lookback(key: str) -> int:
     k = str(key or "")
     nums = [int(x) for x in re.findall(r"\d+", k) if 0 < int(x) <= 5000]
     if nums:
-        return int(min(6000, max(60, max(nums) * 2.5)))
+        return int(min(6000, max(60, max(nums) * 4)))
     for pref, n in _LOOKBACK.items():
         if k.startswith(pref):
             return int(n)
     return int(_LOOKBACK_DEFAULT)
+
+
+#: 校准结果缓存：`(因子键, 周期根数档) → 真正需要的回看根数`。
+#: 键里带「行数档」，因为同一个因子在日线和 5m 上的绝对需求不一样
+#: （按自然日对齐的因子在 5m 上要几十倍根数）。
+_CALIB: dict[tuple, int] = {}
+#: 校准结果落盘（省掉每次启动重探：248 个因子探一遍要十几秒，实盘重启不能慢）
+_CALIB_FILE = "factor_calib.json"
+_CALIB_LOADED = False
+#: 校准失败（试到上限都对不上）→ 直接判「这个因子不适合增量」，每次全量。
+#: 用户要求「不要把调好的信号搞坏」，所以这类宁可慢也不冒险。
+_NO_INCR: set[str] = set()
+#: 探测档位（根）。从小往大试，第一个对得上的就是答案。
+_PROBE = (60, 120, 250, 500, 1000, 2000, 4000, 8000)
+
+
+def _calib_path() -> str:
+    from ttrade.paths import user_dir
+
+    return os.path.join(user_dir(), _CALIB_FILE)
+
+
+def _calib_load() -> None:
+    """把上次的校准结果读回来（只读一次）。读不到就空着，现场再探。"""
+    global _CALIB_LOADED
+    if _CALIB_LOADED:
+        return
+    _CALIB_LOADED = True
+    try:
+        import json
+
+        with open(_calib_path(), encoding="utf-8") as fh:
+            raw = json.load(fh)
+        for k, v in (raw.get("lb") or {}).items():
+            try:
+                _CALIB[tuple(k.split("|"))[:1] + (int(k.split("|")[1]),)] = int(v)
+            except (ValueError, IndexError):
+                continue
+        for k in (raw.get("noincr") or []):
+            _NO_INCR.add(str(k))
+    except Exception:                  # noqa: BLE001 - 没有/坏了就现场探
+        pass
+
+
+def _calib_save() -> None:
+    try:
+        import json
+
+        path = _calib_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"lb": {f"{k[0]}|{k[1]}": v for k, v in _CALIB.items()},
+                       "noincr": sorted(_NO_INCR)}, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:                  # noqa: BLE001 - 落盘失败不影响功能
+        pass
+
+
+def calibrate(df: pd.DataFrame, key: str) -> int:
+    """实测这个因子**真正**需要多长回看。返回 0 表示「不适合增量」。
+
+    🔴 为什么不能靠猜（2026-12-09 血案）：`dev_z_20` 名字里是 20，按「×2.5」
+    给了 60 根，实测要 **500 根** —— 它内部还叠了别的窗口。凭名字推算的结果是
+    52 处 NaN 不一致，而 NaN 变成有值在实盘里就是「因子突然出现、信号翻转」。
+
+    做法：拿全量结果当基准，从尾窗往回试，第一个能让**末 5 根**与全量完全一致
+    的档位就是它需要的长度。只在切换品种 / 换周期后的第一次付这个代价
+    （每个因子几毫秒），之后读缓存。
+    """
+    _calib_load()
+    k = str(key or "")
+    bucket = len(df) // 1000
+    ck = (k, bucket)
+    if ck in _CALIB:
+        return _CALIB[ck]
+    if k in _NO_INCR:
+        return 0
+    try:
+        full = F.raw(df, k)
+    except Exception:                  # noqa: BLE001
+        _NO_INCR.add(k)
+        return 0
+    tail_n = min(5, len(df))
+    want = full.iloc[-tail_n:].to_numpy(float)
+    got = 0
+    for lb in _PROBE:
+        if lb >= len(df):
+            break
+        seg = df.iloc[-lb:]
+        try:
+            r = F.raw(seg, k).iloc[-tail_n:].to_numpy(float)
+        except Exception:              # noqa: BLE001
+            continue
+        if _np_same(want, r):
+            got = lb
+            break
+    if not got:
+        _NO_INCR.add(k)
+        return 0
+    _CALIB[ck] = got
+    _calib_save()
+    return got
+
+
+def _np_same(a, b, tol: float = 1e-9) -> bool:
+    """两个 ndarray 在容差内逐位相同（NaN 位置也要一致）。"""
+    import numpy as np
+
+    if a.shape != b.shape:
+        return False
+    na, nb = np.isnan(a), np.isnan(b)
+    if not np.array_equal(na, nb):
+        return False
+    m = ~na
+    if not m.any():
+        return True
+    return bool(np.all(np.abs(a[m] - b[m]) <= tol * np.maximum(1.0, np.abs(b[m]))))
 
 
 def _sig(df: pd.DataFrame) -> tuple:
@@ -224,7 +342,11 @@ class FactorCache:
         回看段一律用缓存里已有的值 —— 第一版没分清这一点，交出去的前几十根
         全成了 NaN（2026-12-09 实测：20 根对不上）。
         """
-        lb = lookback(key)
+        # 🔴 回看长度**实测**，不用名字推算：名字里的数字常常只是其中一环
+        # （`dev_z_20` 要 500 根）。校准说「不适合增量」就整段全量，不冒险。
+        lb = calibrate(df, key)
+        if not lb:
+            return self._full(df, key)
         try:
             pos = df.index.get_indexer([old.index[-1]])[0]
         except Exception:                  # noqa: BLE001

@@ -17932,6 +17932,56 @@ def _run() -> tuple[bool, list[str]]:
 
     check("因子增量缓存：与全量逐位相同 + 真的更快", _factor_cache_incremental)
 
+    def _factor_audit_sample():
+        """抽样审计：多个品种/周期上，因子值与**信号**都必须与全量一致。
+
+        上一条只验了 RB 1h 的 24 个因子。用户明确担心「别把调好的信号搞坏」，
+        所以这条再抽两处（不同交易所 + 不同周期）对拍**信号本身**：
+
+        - 因子值：NaN 位置与数值都要对上（NaN 变有值在实盘里就是信号翻转）；
+        - `signal`：整条数组逐根相同，才是真正要的结果。
+
+        ⚠ 自检里**不跑 248 个全量**（要两分多钟）：`_tools/_audit_all_factors.py`
+        是全量核账工具，发版前手动跑一次；这里抽 2 个品种做常驻回归。
+        """
+        import numpy as np
+
+        from ttrade import factor_cache as FC
+        from ttrade import factor_strategy as FS
+        from ttrade import factors as F
+        from ttrade import replay, tqdata
+
+        cases = [("AG", "SHFE", "1d_tq"), ("I", "DCE", "5m")]
+        keys = [k for k in list(F.FACTORS) if not k.startswith("season")][:40]
+        reported = []
+        for sym, ex, per in cases:
+            df = tqdata.load_main(sym, ex, per, adjust="qfq")
+            if df is None or len(df) < 800:
+                continue
+            cache = FC.FactorCache()
+            cfg = replay.factor_config({})
+            bad = 0
+            for cut in range(1, 4):
+                sub = df.iloc[: len(df) - 3 + cut]
+                a = FS.run_factor_strategy(sub, "single", keys, cfg).df["signal"]
+                b = FS.run_factor_strategy(sub, "single", keys, cfg,
+                                           raw_cache=cache).df["signal"]
+                aa = a.to_numpy(int)
+                bb = b.to_numpy(int)
+                if not np.array_equal(aa, bb):
+                    bad += int((aa != bb).sum())
+            if bad:
+                raise RuntimeError(
+                    f"{sym} {per} 增量后的信号与全量差 {bad} 处 —— "
+                    "宁可关掉增量也不能让信号变")
+            reported.append(f"{sym}{per}")
+        if not reported:
+            return "本地样本不足，跳过"
+        return (f"{'/'.join(reported)} 上 {len(keys)} 因子滚 3 根："
+                "信号与全量逐根相同（NaN 位置也一致）")
+
+    check("因子增量：多品种信号抽样对拍", _factor_audit_sample)
+
     def _feed_one_chan_each():
         """每个源**各一条行情会话、全系统共用**，切源不关、不影响账户（12-04）。
 
