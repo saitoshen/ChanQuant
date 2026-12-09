@@ -1411,6 +1411,12 @@ class CtpHub:
                 "position_profit": day,
                 "margin": float(p.get("margin") or 0.0),
                 "last_price": 0.0,
+                # 「昨收盘权益」口径要用（2026-12-09 用户）：
+                # 昨结算价（柜台 PosiSettlementPrice）+ 合约乘数，界面据此把
+                # 「昨收 → 昨结算」那段价差从昨结算权益里补回去。
+                # 乘数传 0 表示拿不到（界面整户退回昨结算口径并标灰）
+                "prev_settle": float(p.get("settle") or 0.0),
+                "mult": float(mult or 0.0),
             })
         out.sort(key=lambda r: r["symbol"])
         return out
@@ -1500,6 +1506,12 @@ class CtpHub:
             "platform": self.PLATFORM,
             "account_id": (self.spec.user if self.spec is not None else "") or "—",
             "balance": bal,
+            # 柜台昨结算（兜底用；当日盈亏的基准是昨收盘权益，见 ttrade/closeeq.py）
+            "pre_balance_equity": float(account.get("pre_balance") or 0.0),
+            # 柜台口径的今日盈亏（昨结算盯市）。见 tqlive 同名注释
+            "counter_today_pnl": (bal - float(account.get("pre_balance") or 0.0)
+                                  if bal > 0 and account.get("pre_balance")
+                                  else None),
             "day_profit": bal - float(account.get("pre_balance") or bal),
             "net_leverage": (abs(mv_long - mv_short) / bal) if bal > 0 else 0.0,
             "gross_leverage": ((mv_long + mv_short) / bal) if bal > 0 else 0.0,

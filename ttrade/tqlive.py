@@ -447,6 +447,52 @@ def _mult_of(contract: str) -> float:
 
 #: 本地日线最后一根收盘价的缓存：{csv 路径: (mtime, close)}
 _LAST_CLOSE: dict[str, tuple[float, float]] = {}
+#: 「某天之前最后一根」的缓存：`(path, mtime, day) → close`
+_LAST_CLOSE_BEFORE: dict[tuple, float] = {}
+
+
+def _last_daily_close_before(vari: str, ex: str, day: str) -> float:
+    """`vari` 在**严格早于 `day`** 的最后一根日线的收盘价。
+
+    和 `_last_daily_close` 的区别：那个取文件**最后一行**（= 最新一根），收盘后
+    补完数就是「今天」的收盘；这个要的是「昨天」的收盘 —— 算「昨收盘权益」时
+    两者差一整天，用错了会把昨收→昨结算那段价差算反（2026-12-09 用户）。
+
+    日线是十几年的量，按 mtime + day 缓存，一天一个品种只读一次尾部。
+    取不到返回 0（调用方退回别的口径），不抛。
+    """
+    path = _daily_path_of(vari, ex)
+    if not path:
+        return 0.0
+    try:
+        mtime = os.path.getmtime(path)
+    except Exception:  # noqa: BLE001 - 没下过这个品种，当没有
+        return 0.0
+    key = (path, mtime, str(day))
+    if key in _LAST_CLOSE_BEFORE:
+        return _LAST_CLOSE_BEFORE[key]
+    want = str(day or "").replace("-", "")
+    px = 0.0
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            # 「昨天」离文件尾通常只有 1~2 行，但长假 / 停牌 / 半截库尾也可能多
+            # 几行；读 8KB 尾部足够，再多就是库本身不对
+            f.seek(max(0, f.tell() - 8192))
+            chunk = f.read().decode("utf-8", "ignore")
+        for line in reversed([x for x in chunk.splitlines() if x.strip()]):
+            cols = line.split(",")
+            if len(cols) < 7:
+                continue
+            d = cols[2].strip().replace("-", "")[:8]
+            if d and d < want:
+                px = float(cols[6] or 0.0)
+                break
+    except Exception:  # noqa: BLE001
+        px = 0.0
+    _LAST_CLOSE_BEFORE[key] = px
+    return px if px > 0 else 0.0
+
 
 #: 品种 → 日线 CSV 路径（`exchange` 缺失时按目录扫出来的结果）
 _DAILY_PATH: dict[str, str] = {}
@@ -1529,6 +1575,16 @@ class LiveHub:
             "platform": dict(ACCOUNT_KINDS).get(spec.kind, spec.kind),
             "account_id": spec.account_id or spec.user or "—",
             "balance": bal,                                   # 最新权益
+            # 柜台给的昨结算权益（不是昨收盘）。真正的「当日盈亏」基准由界面按
+            # `ttrade/closeeq.py` 定的昨收盘权益算；这里留着是为了没有收盘记录时
+            # 兜底，以及给「账户透视」页排错用（2026-12-09）
+            "pre_balance_equity": float(acc.get("pre_balance") or 0.0),
+            # 柜台口径的「今日盈亏」（按昨结算逐日盯市，含成交/手续费）。界面
+            # 拿「最新权益 − 它」倒推昨日收盘权益，再按持仓昨收价补回
+            # 「昨收 → 昨结算」那段价差，就是用户要的「昨收盘权益」
+            "counter_today_pnl": (bal - float(acc.get("pre_balance") or 0.0)
+                                  if bal > 0 and acc.get("pre_balance") is not None
+                                  else None),
             "day_profit": bal - float(acc.get("pre_balance") or bal),   # 当日盈亏
             "net_leverage": (abs(mv_long - mv_short) / equity) if equity else 0.0,
             "gross_leverage": ((mv_long + mv_short) / equity) if equity else 0.0,
@@ -1660,6 +1716,15 @@ class LiveHub:
                 "float_profit_short": self._num(p, "float_profit_short"),
                 "position_profit": _day,
                 "margin": self._num(p, "margin"),
+                # 「昨收盘权益」口径要用（2026-12-09 用户）：昨结算价 + 乘数。
+                # 天勤 Position 的 `pre_settlement_price` 就是昨结算；乘数从本地
+                # 日线反推（`_mult_of`），拿不到就传 0 ⇒ 界面整户退回昨结算口径
+                "prev_settle": (self._num(p, "pre_settlement_price")
+                                or self._pre_settle(_sym)),
+                "mult": float(_mult_of(_sym) or 0.0),
+                # 昨收要按**品种**取本地日线（`_last_daily_close` 只认品种指数）；
+                # 这里带上品种，界面就不用再从合约代码猜一遍
+                "variety": symbols_info.contract_product(_sym)[0],
                 # Position 上没有 last_price（那是 SecurityPosition 的字段），
                 # 这里留着 0 只为了列名对齐，别拿它当盘口价用
                 "last_price": self._num(p, "last_price"),

@@ -51,7 +51,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ttrade import symbols_info, tqlive, tqstore
+from ttrade import closeeq, symbols_info, tqlive, tqstore
 from ttrade.ctp_client import PRESETS
 from ttrade.tqlive import (
     ACCOUNT_KINDS,
@@ -193,6 +193,33 @@ def _color(v) -> str:
     if f < 0:
         return C_DOWN
     return C_TEXT
+
+
+_CLOSE_SRC_LABEL = {
+    "pos_close": "昨日收盘权益 + 昨日持仓 ×（昨日收盘价 − 昨日结算价）",
+    "derive": "昨日收盘权益（= 最新权益 − 柜台今日盈亏；当日无昨仓，无需补价差）",
+    "pre_balance": "**算不出来**，退回柜台给的**昨结算**权益（口径略不同）",
+    "none": "还没拿到资金，算不出基准",
+}
+
+
+def _close_eq_tip(row: dict) -> str:
+    """「昨收盘权益」那个格子的 tooltip：这个数从哪来、当日盈亏怎么算。"""
+    src = row.get("close_src") or "none"
+    base = float(row.get("close_equity") or 0.0)
+    bal = float(row.get("balance") or 0.0)
+    lines = [f"基准来源：{_CLOSE_SRC_LABEL.get(src, src)}"]
+    adj = row.get("close_adj")
+    if src == "pos_close" and adj is not None:
+        lines.append(f"  昨收→昨结算的价差补偿：{float(adj):+,.2f}")
+    if src == "pre_balance":
+        lines.append(
+            "  可能是：昨持仓的昨收 / 昨结算取不到，或柜台没给今日盈亏。\n"
+            "  要按收盘口径算，就把本程序在交易日收盘时开着。")
+    if base > 0:
+        lines.append(f"最新权益 {bal:,.2f} − 昨收盘权益 {base:,.2f} "
+                     f"= 当日盈亏 {bal - base:+,.2f}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- 账户定时
@@ -911,12 +938,16 @@ class TradePage(QWidget):
         # 第 1 列是**每行一个登录 / 登出按钮**。放在「账户」右边而不是最右边：
         # 这张表 11 列数据，横向早就超出卡片宽度了，最右边的按钮基本看不见。
         self.tbl_accts = self._table(
-            ["账户", "连接", "账户平台", "资金账户", "最新权益", "当日盈亏",
-             "净杠杆", "总杠杆", "可用资金", "成交金额", "持仓保证金", "手续费"],
+            ["账户", "连接", "账户平台", "资金账户", "最新权益", "昨收盘权益",
+             "当日盈亏", "净杠杆", "总杠杆", "可用资金", "成交金额",
+             "持仓保证金", "手续费"],
             check=True,
         )
         self.tbl_accts.setMaximumHeight(150)
         self.tbl_accts.setToolTip(
+            "昨收盘权益 = 上一个交易日**收盘那一刻**的动态权益（本机收盘时记下的，\n"
+            "见 ttrade/closeeq.py）；那天程序没开 / 第一次用就退回柜台给的昨结算。\n"
+            "当日盈亏 = 最新权益 − 昨收盘权益（不再是柜台那个按昨结算算的值）。\n"
             "净杠杆 = |多头市值 − 空头市值| / 权益；总杠杆 =（多头 + 空头市值）/ 权益。\n"
             "市值按「开仓成本 × 合约乘数 + 浮盈」推算，不订阅盘口。\n"
             "「连接」列每行一个按钮：单独登录 / 登出这一个账户，不影响其它账户。"
@@ -2005,6 +2036,7 @@ class TradePage(QWidget):
 
     def on_state(self, st: LiveState, force: bool = False) -> None:
         self._state = st
+        self._close_eq(st.accounts or [], st.by_account or {})
         self._fill_accounts(st.accounts or [])
 
         # 只统计勾选的那几个账户。一个都没勾时按「全部」显示 —— 空勾选如果
@@ -2104,13 +2136,22 @@ class TradePage(QWidget):
         )
 
     def _sum(self, rows: list[dict]) -> dict:
-        """勾选账户的合计。风险度是比值，不能加，得重算。"""
+        """勾选账户的合计。风险度是比值，不能加，得重算。
+
+        当日盈亏同理**不是**各户加起来：它的基准是「昨收盘权益」，某户没记过
+        就退回柜台昨结算，两户口径可能不同。这里按「合计最新权益 − 合计昨收
+        盘权益」重算，只在**每一户都有基准**时给值，否则留 None（卡片画「—」）。
+        """
         out = {}
         for k in ("balance", "available", "margin", "float_profit", "close_profit",
-                  "commission", "turnover", "day_profit"):
+                  "commission", "turnover"):
             out[k] = sum(float((r.get("account") or {}).get(k) or 0.0) for r in rows)
-        bal = out["balance"]
-        out["risk_ratio"] = (out["margin"] / bal) if bal > 0 else 0.0
+        eq = out["balance"]
+        out["risk_ratio"] = (out["margin"] / eq) if eq > 0 else 0.0
+        bases = [float(r.get("close_equity") or 0.0) for r in rows]
+        out["close_equity"] = sum(bases) if rows and all(bases) else 0.0
+        out["day_profit"] = (eq - out["close_equity"]
+                             if eq > 0 and out["close_equity"] > 0 else None)
         return out
 
     def _fill_accounts(self, rows: list[dict]) -> None:
@@ -2122,22 +2163,28 @@ class TradePage(QWidget):
         live = {r["name"]: r for r in rows}
         if self.tbl_accts.rowCount() != len(self._accounts):
             self._reload_accounts()
+        # 「昨收盘权益 / 当日盈亏」两个数由 `on_state` 算好挂在行上（`close_equity`
+        # / `day_profit_base`）；这里只负责画。缺了就画「—」，**不画 0** ——
+        # 0 会被当成「今天一分钱没赚」，而真相是「还不知道基准」
         self._filling = True
         for i, s in enumerate(self._accounts):
             r = live.get(s.name)
             if r is None:
                 continue
+            base = r.get("close_equity")
+            day = r.get("day_profit")
             vals = [
                 (2, r.get("platform") or ""),
                 (3, r.get("account_id") or ""),
                 (4, _money(r.get("balance"))),
-                (5, _pnl(r.get("day_profit"))),
-                (6, f"{float(r.get('net_leverage') or 0):.2f}"),
-                (7, f"{float(r.get('gross_leverage') or 0):.2f}"),
-                (8, _money(r.get("available"))),
-                (9, _money(r.get("turnover"))),
-                (10, _money(r.get("margin"))),
-                (11, _money(r.get("commission"))),
+                (5, "—" if not base else _money(base)),
+                (6, "—" if day is None else _pnl(day)),
+                (7, f"{float(r.get('net_leverage') or 0):.2f}"),
+                (8, f"{float(r.get('gross_leverage') or 0):.2f}"),
+                (9, _money(r.get("available"))),
+                (10, _money(r.get("turnover"))),
+                (11, _money(r.get("margin"))),
+                (12, _money(r.get("commission"))),
             ]
             for j, v in vals:
                 it = self.tbl_accts.item(i, j)
@@ -2148,10 +2195,130 @@ class TradePage(QWidget):
                     it.setText(v)
                 if j >= 4:
                     it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if j == 5:
-                    it.setForeground(QColor(_color(r.get("day_profit"))))
+                if j == 6:
+                    it.setForeground(QColor(_color(day)))
+                elif j == 5:
+                    # 基准是按「柜台昨结算」兜底来的就标灰：口径不同，用户要能看见
+                    it.setForeground(QColor(
+                        C_MUTED if r.get("close_src") in ("pos_close", "derive")
+                        else C_IDLE))
+            it5 = self.tbl_accts.item(i, 5)
+            if it5 is not None:
+                it5.setToolTip(_close_eq_tip(r))
         self._filling = False
         self._sync_conn_buttons()
+
+    def _close_eq(self, rows: list[dict], detail: dict | None = None) -> None:
+        """算出每户的「昨收盘权益」和「当日盈亏」，就地挂在行上。
+
+        ## 口径（2026-12-09 用户两次要求，最终定这个）
+
+        原来的当日盈亏 = 最新权益 − 柜台**昨结算**；昨结算用的是结算价，和收盘价
+        差一截（那段价差是昨天的钱，却算进了今天）。现在：
+
+            昨收盘权益 = 昨日收盘权益 + 昨日持仓的浮动盈亏变化
+                       = (最新权益 − 今日盈亏)
+                       + Σ 昨日持仓 × (昨日收盘价 − 昨日结算价) × 乘数
+
+        第一步用**柜台的今日盈亏**倒推「昨日收盘权益」，它把成交、手续费、
+        结算都已算进去了，比自己记一份权益更准，也不怕程序昨天没开；
+        第二步把「昨收 → 昨结算」那段价差补回来，基准就落在收盘那一刻。
+        拿不到昨日持仓 / 昨收 / 昨结算时，退化成「最新权益 − 今日盈亏」
+        （= 原来那个昨结算口径），并在 tooltip 里说明。
+
+        一个交易日里「昨日收盘价 / 昨日结算价」是常量，所以这个基准在盘中不会
+        漂 —— 它只是取代了 `pre_balance`，不引入新的日内噪声。
+        """
+        book = closeeq.load()
+        dirty = False
+        today = datetime.now().strftime("%Y-%m-%d")
+        for r in rows:
+            name = r.get("name") or ""
+            eq = float(r.get("balance") or 0.0)
+            # ① 昨日收盘权益（= 最新权益 − 柜台今日盈亏）
+            today_pnl = r.get("counter_today_pnl")
+            base = closeeq.prior_close_equity(
+                eq, today_pnl, r.get("pre_balance_equity") or 0.0)
+            src = "derive"
+            # ② 昨日持仓按「昨收 vs 昨结算」重估
+            adj = self._pos_close_adj((detail or {}).get(name), today)
+            if base is not None and adj is not None:
+                base += adj
+                src = "pos_close" if abs(adj) > 1e-9 else "derive"
+            if base is None:                       # 只剩柜台昨结算可退
+                base = float(r.get("pre_balance_equity") or 0.0)
+                src = "pre_balance"
+            r["close_equity"] = base
+            r["close_src"] = src
+            r["close_adj"] = adj
+            r["day_profit"] = closeeq.day_profit(eq, base)
+            # 收盘那一刻的最新权益记一份（换程序 / 次日兜底用）
+            _b, _s, should = closeeq.close_equity(
+                name, eq, 0.0, day=today, data=book)
+            if should:
+                dirty = True
+        if dirty:
+            closeeq.save(book)
+
+    def _pos_close_adj(self, detail: dict | None, day: str) -> float | None:
+        """Σ 昨日持仓 ×（昨日收盘 − 昨日结算）× 乘数。算不出来返回 None。
+
+        `detail` 是**这一户**的明细（`st.by_account[账户名]`，里面有 `positions`），
+        `day` 是**今天**（YYYY-MM-DD）；「昨日收盘价」= 严格早于今天的最后一根
+        日线收盘。拿不到任何一腿就整户返回 None：宁可退回昨结算口径（并标灰），
+        也不给一个只补了一半的基准 —— 那比不补更让人看不出来。
+        """
+        rows = (detail or {}).get("positions") or []
+        if not rows:
+            return 0.0                 # 没持仓 ⇒ 没有这一段价差
+        total = 0.0
+        for p in rows:
+            sym = str(p.get("symbol") or "")
+            # `_num` 的默认值是 None（NaN 也归 None）—— 这里要的是**数字**，
+            # 直接拿 None 去比 `not mult` 会成立，整户就被判成「算不出来」了
+            mult = _num(p.get("mult"), 0.0) or 0.0
+            prev_settle = _num(p.get("prev_settle"), 0.0) or 0.0
+            today_long = int(p.get("pos_long_today") or 0)
+            today_short = int(p.get("pos_short_today") or 0)
+            his = (int(p.get("pos_long") or 0) - today_long
+                   - int(p.get("pos_short") or 0) + today_short)
+            if not his:
+                continue               # 全今仓 ⇒ 这一腿没有「昨天的仓」
+            if not sym or not mult or not prev_settle:
+                return None
+            close = self._prev_close_px(sym, p.get("variety") or "", day)
+            if not close:
+                return None
+            total += his * (close - prev_settle) * mult
+        return total
+
+    def _prev_close_px(self, symbol: str, variety: str, day: str) -> float:
+        """这个品种**上一个交易日**（严格早于 `day`）的日线收盘价。
+
+        按「品种 + 那天」缓存：账户表 0.4 秒刷一拍，同一个数一天读一次就够。
+        """
+        cache = getattr(self, "_prev_close_cache", None)
+        if cache is None:
+            cache = self._prev_close_cache = {}
+        key = (str(symbol), str(day))
+        if key in cache:
+            return cache[key]
+        px = 0.0
+        try:
+            px = float(closeeq.prev_close_px(symbol, variety, day) or 0.0)
+        except Exception:          # noqa: BLE001 - 取不到就退回昨结算口径
+            px = 0.0
+        cache[key] = px
+        return px
+
+    def _after_close(self) -> bool:
+        """现在是不是「本交易日已经收盘」——日盘 15:00 之后、或凌晨（夜盘已收）。
+
+        只用于「没有任何记录时能不能拿此刻权益当基准」（`closeeq.snap_now`）。
+        夜盘 21:00~02:30 之间是正在交易，不能算收盘。
+        """
+        hhmm = datetime.now().strftime("%H:%M")
+        return "15:00" <= hhmm < "20:00" or hhmm < "02:30"
 
     def _fill_if_changed(self, name: str, rows: list[dict], fill, sig,
                          force: bool = False) -> None:

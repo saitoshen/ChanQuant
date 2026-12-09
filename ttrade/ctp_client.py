@@ -1470,7 +1470,11 @@ class TraderClient(_ChannelApi):
                               "price": 0.0, "profit": 0.0, "margin": 0.0,
                               # 多空分开记总成本：算「成交平仓盈亏」要知道**这一侧**
                               # 的开仓均价，混在一个 price 里多空都有仓时必错
-                              "cost_long": 0.0, "cost_short": 0.0})
+                              "cost_long": 0.0, "cost_short": 0.0,
+                              # 昨结算价（每条持仓记录都带同一个值）。界面用它把
+                              # 「昨收 → 昨结算」那段价差从昨结算权益里补回去，
+                              # 得到用户要的「昨收盘权益」（2026-12-09）
+                              "settle": 0.0})
                     n = int(getattr(pInvestorPosition, "Position", 0) or 0)
                     yd = int(getattr(pInvestorPosition, "YdPosition", 0) or 0)
                     # 今仓单独记：上期所平今和平昨是两个指令，界面要能分开看
@@ -1494,6 +1498,9 @@ class TraderClient(_ChannelApi):
                         row["cost_short"] += oc
                     row["profit"] += _f(getattr(pInvestorPosition, "PositionProfit", 0))
                     row["margin"] += _f(getattr(pInvestorPosition, "UseMargin", 0))
+                    if not row["settle"]:
+                        row["settle"] = _f(getattr(pInvestorPosition,
+                                                   "SettlementPrice", 0))
                     outer._pos_stage_rows += 1
                     if bIsLast:
                         # 整轮收满：这一瞬间才把旧表换掉（外界读不到半份）

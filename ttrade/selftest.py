@@ -13957,8 +13957,9 @@ def _run() -> tuple[bool, list[str]]:
         trade_ok = (
             tp is not None
             and _heads(tp.tbl_accts) == [
-                "账户", "连接", "账户平台", "资金账户", "最新权益", "当日盈亏",
-                "净杠杆", "总杠杆", "可用资金", "成交金额", "持仓保证金", "手续费"]
+                "账户", "连接", "账户平台", "资金账户", "最新权益", "昨收盘权益",
+                "当日盈亏", "净杠杆", "总杠杆", "可用资金", "成交金额",
+                "持仓保证金", "手续费"]
             and _heads(tp.tbl_pos)[:2] == ["资金账户", "合约"]
             and _heads(tp.tbl_orders)[:2] == ["资金账户", "时间"]
             and _heads(tp.tbl_trades)[:2] == ["资金账户", "时间"]
@@ -17713,6 +17714,102 @@ def _run() -> tuple[bool, list[str]]:
                 "会 stop() 掉半截会话并释放闸门")
 
     check("交易页重扫账户 + 登录队列不丢 + 柜台闸门不锁死", _acct_rescan_and_gate)
+
+    def _close_equity_base():
+        """账户表「昨收盘权益」= 昨日收盘权益 + 昨日持仓 × (昨收 − 昨结算)。
+
+        用户 2026-12-09 两次要求，最终口径：当日盈亏 = 最新权益 − **昨收盘**权益
+        （此前是柜台昨结算，把「昨收 → 昨结算」那段价差算进了今天）。这条钉四件事：
+
+        ① 昨日收盘权益 = 最新权益 − 柜台今日盈亏（成交/手续费都已在里面）；
+        ② 补偿项用**昨日持仓**（总仓减今仓，不是净仓）×(昨收 − 昨结算)×乘数；
+        ③ 任一腿取不到昨收/乘数 ⇒ 整户退回昨结算（`pre_balance`）并标灰；
+        ④ 当日盈亏拿不到基准时是 None（界面画「—」），不是 0。
+
+        还要钉「昨收 ≠ 日线最新一根」：收盘后补完数，本地日线最后一根已经是
+        今天，拿它当昨收会把价差算反。
+        """
+        from ttrade import closeeq
+        from ttrade.tqlive import _last_daily_close, _last_daily_close_before
+
+        # ① 昨日收盘权益
+        if abs(closeeq.prior_close_equity(1_000_000, 7_000) - 993_000) > 1e-6:
+            raise RuntimeError("昨日收盘权益 ≠ 最新权益 − 柜台今日盈亏")
+        if abs(closeeq.prior_close_equity(1_000_000, None, 993_000) - 993_000) > 1e-6:
+            raise RuntimeError("没有今日盈亏时该退回柜台昨结算")
+        if closeeq.prior_close_equity(0, 7_000) is not None:
+            raise RuntimeError("权益 0 时不该给基准")
+        # ② 价差补偿：3 手多 × (昨收 3028 − 昨结算 3000) × 10 = +840
+        last = _last_daily_close("SHFE.rb2601")
+        prev = _last_daily_close_before("RB", "SHFE", "2026-12-09")
+        if not prev or not last:
+            raise RuntimeError("本地 RB 日线取不到昨收 —— 这条口径没法验")
+        if prev == last:
+            raise RuntimeError("「早于某天」和「最新一根」取到了同一个价 —— "
+                               "收盘后拿最新一根当昨收，价差会算反")
+        adj = 3 * (prev - 3000.0) * 10.0
+        base = 993_000 + adj
+        if abs(closeeq.day_profit(1_000_000, base) - (1_000_000 - base)) > 1e-6:
+            raise RuntimeError("当日盈亏 ≠ 最新权益 − 昨收盘权益")
+        # ④ 拿不到基准时是 None
+        if closeeq.day_profit(1_000_000, 0) is not None:
+            raise RuntimeError("没有基准时当日盈亏该是 None（不是 0）")
+        # 昨收要按「品种」取；KQ.m@ 这种主连代号不能当成品种名去拼文件
+        if closeeq.prev_close_px("KQ.m@SHFE.rb", "", "2026-12-09") != 0.0:
+            raise RuntimeError("主连代号不该被当成品种名去取日线")
+        if abs(closeeq.prev_close_px("SHFE.rb2601", "", "2026-12-09") - prev) > 1e-6:
+            raise RuntimeError("按合约代码取昨收和按品种取不一致")
+
+        # ② 界面侧：补偿项用「昨日持仓」，且整户算不出来就退回昨结算
+        import types as _t
+
+        from gui.trade_page import TradePage as _TP
+
+        page = _t.SimpleNamespace(
+            _prev_close_cache={},
+            _prev_close_px=lambda sym, vari, day: 3028.0)
+        detail = {"柜A": {"positions": [
+            # 昨多 3、今多 1 ⇒ 昨日持仓 3；昨结算 3000、乘数 10
+            {"symbol": "SHFE.rb2601", "pos_long": 4, "pos_short": 0,
+             "pos_long_today": 1, "pos_short_today": 0,
+             "prev_settle": 3000.0, "mult": 10.0},
+        ]}}
+        got = _TP._pos_close_adj(page, detail["柜A"], "2026-12-09")
+        if got is None or abs(got - 840.0) > 1e-6:
+            raise RuntimeError(f"价差补偿没按昨日持仓算：{got}")
+        # 全今仓 ⇒ 0（昨天的仓是 0，没有可补的）
+        detail2 = {"柜A": {"positions": [
+            {"symbol": "SHFE.rb2601", "pos_long": 4, "pos_short": 0,
+             "pos_long_today": 4, "pos_short_today": 0,
+             "prev_settle": 3000.0, "mult": 10.0}]}}
+        if _TP._pos_close_adj(page, detail2["柜A"], "2026-12-09") != 0.0:
+            raise RuntimeError("全今仓时不该有价差补偿")
+        # 有一腿缺昨结算 ⇒ None（让上层整户退回昨结算，而不是补一半）
+        detail3 = {"柜A": {"positions": [
+            {"symbol": "SHFE.rb2601", "pos_long": 4, "pos_long_today": 1,
+             "prev_settle": 0.0, "mult": 10.0}]}}
+        if _TP._pos_close_adj(page, detail3["柜A"], "2026-12-09") is not None:
+            raise RuntimeError("缺昨结算时该返回 None（不补一半）")
+
+        import inspect as _i
+
+        heads = _i.getsource(_TP._build_accounts)
+        for must in ('"昨收盘权益"', '"最新权益"', '"当日盈亏"'):
+            if must not in heads:
+                raise RuntimeError(f"账户表缺列 {must}")
+        if "_close_eq(st.accounts or [], st.by_account or {})" not in _i.getsource(_TP.on_state):
+            raise RuntimeError("on_state 没把持仓明细喂给「昨收盘权益」计算")
+        fill = _i.getsource(_TP._fill_accounts)
+        if 'r.get("close_equity")' not in fill or '"—" if day is None' not in fill:
+            raise RuntimeError("账户表没画昨收盘权益 / 拿不到当日盈亏时画 0 了")
+        summ = _i.getsource(_TP._sum)
+        if 'out["close_equity"]' not in summ:
+            raise RuntimeError("合计卡片没按昨收盘权益重算当日盈亏")
+        return ("昨收盘权益 = (最新权益 − 柜台今日盈亏) + Σ 昨日持仓 ×(昨收 − 昨结算)"
+                "×乘数；昨收取「严格早于今天」的日线（不是最新一根）；缺一腿就整户"
+                "退回柜台昨结算并标灰；当日盈亏拿不到基准画「—」；合计按两笔总额重算")
+
+    check("账户表：昨收盘权益 + 当日盈亏口径", _close_equity_base)
 
     def _feed_one_chan_each():
         """每个源**各一条行情会话、全系统共用**，切源不关、不影响账户（12-04）。
