@@ -17805,6 +17805,11 @@ def _run() -> tuple[bool, list[str]]:
         summ = _i.getsource(_TP._sum)
         if 'out["close_equity"]' not in summ:
             raise RuntimeError("合计卡片没按昨收盘权益重算当日盈亏")
+        # 来源标注要跟着口径走：柜台没给今日盈亏时其实退回了昨结算，
+        # 不能还标成 derive（颜色/tooltip 就骗人了）
+        ce = _i.getsource(_TP._close_eq)
+        if 'src = "derive" if today_pnl is not None else "pre_balance"' not in ce:
+            raise RuntimeError("没有今日盈亏时来源没标成 pre_balance")
         return ("昨收盘权益 = (最新权益 − 柜台今日盈亏) + Σ 昨日持仓 ×(昨收 − 昨结算)"
                 "×乘数；昨收取「严格早于今天」的日线（不是最新一根）；缺一腿就整户"
                 "退回柜台昨结算并标灰；当日盈亏拿不到基准画「—」；合计按两笔总额重算")

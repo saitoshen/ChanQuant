@@ -2239,12 +2239,14 @@ class TradePage(QWidget):
             today_pnl = r.get("counter_today_pnl")
             base = closeeq.prior_close_equity(
                 eq, today_pnl, r.get("pre_balance_equity") or 0.0)
-            src = "derive"
+            # 没今日盈亏时 `prior_close_equity` 退回了柜台昨结算 —— 来源要标对，
+            # 否则界面会把「昨结算口径」当成本机推出来的口径（颜色就骗人了）
+            src = "derive" if today_pnl is not None else "pre_balance"
             # ② 昨日持仓按「昨收 vs 昨结算」重估
             adj = self._pos_close_adj((detail or {}).get(name), today)
             if base is not None and adj is not None:
                 base += adj
-                src = "pos_close" if abs(adj) > 1e-9 else "derive"
+                src = "pos_close" if abs(adj) > 1e-9 else src
             if base is None:                       # 只剩柜台昨结算可退
                 base = float(r.get("pre_balance_equity") or 0.0)
                 src = "pre_balance"
