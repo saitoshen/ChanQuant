@@ -36,7 +36,7 @@ from __future__ import annotations
 import queue
 import time
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
 from ttrade import hubreg
 from ttrade.tqlive import BACKENDS, BACKEND_LABELS, LiveHub, LiveState, merge_states
@@ -370,6 +370,25 @@ class LiveWorker(QObject):
     # ---- 线程内 ----
 
     def run(self) -> None:
+        """线程入口。**无论如何都要让这条线程自己退出**（见 `_run` 的 finally）。
+
+        `run()` 是挂在 `QThread.started` 上的槽：它返回之后，QThread 默认的
+        `run()` 才去跑 `exec()`。而 `failed` 信号是**排队**投递给主线程的，
+        主线程那句 `thread.quit()` 往往在 `exec()` 起来之前就到了 —— Qt 在这种
+        情况下会把这次 quit 丢掉，于是 `finished` 永不发：
+        `_sessions` 里就留着一条「僵尸会话」，账户行显示「登出」（点它等于断开，
+        而不是重登），登录结算还把它算成「已连接」（2026-12-09 现场：
+        只登上天勤两户，却报 4/5 已连接）。在本线程里收尾最稳。
+        """
+        try:
+            self._run()
+        finally:
+            try:
+                QThread.currentThread().quit()
+            except Exception:              # noqa: BLE001 - 线程收尾不能抛
+                pass
+
+    def _run(self) -> None:
         groups = group_specs(self.spec)
         # 纯行情会话（specs 为空）：只有天勤那一路
         if not groups:
@@ -578,7 +597,7 @@ class _Session:
     """
 
     __slots__ = ("name", "spec", "backend", "worker", "thread",
-                 "symbol", "period", "state")
+                 "symbol", "period", "state", "ready")
 
     def __init__(self, name: str, spec, backend: str) -> None:
         self.name = name
@@ -589,6 +608,10 @@ class _Session:
         self.symbol = ""
         self.period = ""
         self.state = None
+        #: 真的连上了（worker 发了 `ready`）。**不能用「会话对象存在」当判据**：
+        #: 登录失败 / 还在登录时对象也在，那样界面上会显示「登出」、登录结算还会
+        #: 把它算成已连接（2026-12-09 现场：只登上两户却报 4/5）
+        self.ready = False
 
 
 # 纯行情会话（`spec=None`，研究页的「启动实时」）在注册表里用的键。用 `\x00`
@@ -688,6 +711,12 @@ class LiveController(QObject):
         self._login_pend: list = []
         self._login_one = ""
         self._login_active = False
+        # 「这一批排完了」的延迟投递：这一拍里刚失败的会话可能还没摘掉，当场
+        # 结算会把没连上的账户算成已连接。用**自家**的 QTimer（不是模块级
+        # `QTimer.singleShot`）：控制器被回收时定时器跟着走，不会回调到野对象上
+        self._all_ready_timer = QTimer(self)
+        self._all_ready_timer.setSingleShot(True)
+        self._all_ready_timer.timeout.connect(self._emit_all_ready)
 
     def live_api(self):
         """**已有会话**的天勤 api（只读；没有就 None）。
@@ -721,6 +750,17 @@ class LiveController(QObject):
 
     def is_running(self, name: str) -> bool:
         return str(name or "") in self._sessions
+
+    def is_connected(self, name: str) -> bool:
+        """这一户**真的连上了**（worker 报过 ready），不是「会话对象还在」。"""
+        sess = self._sessions.get(str(name or ""))
+        return bool(sess is not None and sess.ready)
+
+    @property
+    def ready_names(self) -> set:
+        """真连上的账户名（纯行情会话不算账户）。"""
+        return {n for n, s in self._sessions.items()
+                if s.ready and n != MARKET_KEY}
 
     def _primary(self) -> _Session | None:
         """K 线与盘口的来源。多柜台时认 `feed` 指定的那家，否则取第一条。"""
@@ -823,7 +863,17 @@ class LiveController(QObject):
             self._login_active = False
             # 「全部排完」的时刻：定时登录要等这一刻再启动策略 —— 串行之后这个
             # 时刻是确定的，不用再像以前那样「第一个连上就当全连上了」。
-            self.all_ready.emit()
+            # 🔴 **延到下一拍再发**：这一拍里刚失败的那一户的会话可能还没从
+            # `_sessions` 里摘掉（`_on_failed` 里 `_login_step_done` 先跑、
+            # 失败的那条后摘），当场结算会把没连上的账户算成「已连接」
+            # （2026-12-09：只登上天勤两户，却报 4/5）。
+            self._all_ready_timer.start(0)
+
+    def _emit_all_ready(self) -> None:
+        """真的发 `all_ready`。队列里又排进新账户时不要发错的「全部就绪」。"""
+        if self._login_active or self._login_pend:
+            return
+        self.all_ready.emit()
 
     def _login_step_done(self, name: str) -> None:
         """某一户登录结束（就绪 / 失败 / 线程退出），轮到下一户。
@@ -845,12 +895,12 @@ class LiveController(QObject):
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.ready.connect(lambda key, n=name: self._on_ready(n, key))
+        worker.ready.connect(lambda key, n=name, w=worker: self._on_ready(n, key, w))
         worker.bars.connect(lambda df, n=name: self._on_bars(n, df))
         worker.aux_snapshot.connect(lambda snap, n=name: self._on_aux(n, snap))
         worker.state.connect(lambda st, n=name: self._on_state(n, st))
         worker.log.connect(self.log)
-        worker.failed.connect(lambda msg, n=name: self._on_failed(n, msg))
+        worker.failed.connect(lambda msg, n=name, w=worker: self._on_failed(n, msg, w))
         worker.order_sent.connect(self.order_sent)
         # `run()` 有两种提前返回：连接失败、行情中断。两种都不会回到 while 循环，
         # 而线程的事件循环还开着 —— 不显式 quit 的话 `finished` 永不发，
@@ -891,9 +941,14 @@ class LiveController(QObject):
 
     # ---- worker 回传 ----
 
-    def _on_ready(self, name: str, key: str) -> None:
-        if name not in self._sessions:
+    def _on_ready(self, name: str, key: str, worker=None) -> None:
+        sess = self._sessions.get(name)
+        if sess is None:
             return
+        if worker is not None and sess.worker is not worker:
+            # 老线程迟到的 ready：同名账户已经重登过一条新会话，别拿它的 key
+            return
+        sess.ready = True
         self.key = key
         if key and key != self._emitted_key:
             self._emitted_key = key
@@ -925,13 +980,45 @@ class LiveController(QObject):
         sess.state = st
         self._emit_state()
 
-    def _on_failed(self, name: str, msg: str) -> None:
+    def _on_failed(self, name: str, msg: str, worker=None) -> None:
+        sess = self._sessions.get(name)
+        if worker is not None and sess is not None and sess.worker is not worker:
+            # 老线程迟到的失败：同名账户已经重登过一条新会话，别用它的错误去
+            # 拆掉新会话（否则用户会看到「刚连上又显示未连接」）
+            return
         # 只有一个账户时别加前缀（「天勤：还没连上柜台」读着别扭），多账户才加
         if len(self._sessions) > 1:
             msg = f"{name}：{msg}"
         self.failed.emit(msg)
         # 这一户失败了照样轮到下一户 —— 一个柜台连不上不该把整批登录卡住
         self._login_step_done(name)
+        # worker 的 `failed` 只在**终止路径**发（没有可用的 hub / 行情源断了），
+        # 所以这一户的会话当场就废了。**不能等 `finished`**：等它的话，登录结算
+        # 和「登出」按钮都会把一条从没登上过的会话当成已连接（2026-12-09 现场：
+        # 只登上天勤两户，界面却报 4/5 已连接，融航和 091435 的按钮还写着「登出」
+        # —— 用户点它其实是断开，看着就像「手动点登录也没反应」）。
+        if sess is not None and not sess.ready:
+            self._drop_session(name, sess)
+
+    def _drop_session(self, name: str, sess=None) -> None:
+        """把一条会话从注册表里摘掉，并把界面/统计一起刷。
+
+        `sess` 给了就只摘「还是这一条」的那个：连点登录时同名的新会话不能被
+        老线程收尾时误删。
+        """
+        cur = self._sessions.get(name)
+        if cur is None:
+            return
+        if sess is not None and cur is not sess:
+            return
+        self._sessions.pop(name, None)
+        self._emit_state()
+        self._emit_sessions()
+        if self._sessions or self._stop_notified:
+            return
+        self._stop_notified = True
+        self._emitted_key = ""
+        self.stopped.emit()
 
     def _on_thread_finished(self, name: str, thread=None) -> None:
         cur = self._sessions.get(name)
@@ -940,19 +1027,12 @@ class LiveController(QObject):
             # 老线程退出时不能把新的那条从表里删掉 —— 删了界面上就变成
             # 「明明连上了却显示未连接、下单说还没连柜台」
             return
-        self._sessions.pop(name, None)
         # 先轮到下一户（串行登录）。`_start_one` 在返回前就把新会话登记进
         # `_sessions`，这样下面那句「全都断了」不会在「上一户刚退、下一户还没
         # 起来」的空档里误报一次 `stopped` —— `_on_stopped` 会清掉定时登录的
         # 「启动全部」标记，等于整批白跑。
         self._login_step_done(name)
-        self._emit_state()
-        self._emit_sessions()
-        if self._sessions or self._stop_notified:
-            return
-        self._stop_notified = True
-        self._emitted_key = ""
-        self.stopped.emit()
+        self._drop_session(name, cur)
 
     # ---- 界面操作：全部排队给 worker ----
 

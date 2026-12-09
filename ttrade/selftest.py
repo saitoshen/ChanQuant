@@ -7475,11 +7475,15 @@ def _run() -> tuple[bool, list[str]]:
         # 研究页实时：订报价 → 现算 → 只覆盖活 bar（不重放历史）
         import gui.live as GL
         import gui.app as GA
-        lr = inspect.getsource(GL.LiveWorker.run)
+        lr = inspect.getsource(GL.LiveWorker._run)
         for token in ("LD.watch_symbols", "hs.watch(syms)", "hs.watched_quotes()",
                       "aux_snapshot.emit", "spot=spot"):
             if token not in lr:
                 raise RuntimeError(f"研究页实时现算缺环节 {token}")
+        # 线程收尾在 `run()` 的 finally 里（登录失败时 `failed` 是排队投递给主线程
+        # 的，主线程那句 `thread.quit()` 可能落在 exec() 起来之前）
+        if "QThread.currentThread().quit()" not in inspect.getsource(GL.LiveWorker.run):
+            raise RuntimeError("worker 线程不会自己退出：failed 之后 finished 可能永不发")
         if "aux_snapshot" not in inspect.getsource(GL.LiveController._start_one) \
                 or "aux_snapshot" not in inspect.getsource(GL.LiveController._on_aux):
             raise RuntimeError("现算快照没从 worker 转到主线程")
@@ -7503,7 +7507,7 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("订阅主连时没检查数据是否最新")
         # 研究页「启动实时」也要补衍生数据（和实盘引擎同一条 SupplementThread）
         import gui.live as GL
-        live_run = inspect.getsource(GL.LiveWorker.run)
+        live_run = inspect.getsource(GL.LiveWorker._run)
         if "SupplementThread" not in live_run or "freshness" not in live_run:
             raise RuntimeError("研究页启动实时没补展期 / 期权数据")
         if "_overlay_live_aux" not in inspect.getsource(SR.PortfolioRunner._with_aux):
@@ -17557,15 +17561,36 @@ def _run() -> tuple[bool, list[str]]:
         if len(page._accounts) != 2:
             raise RuntimeError("读盘失败把界面上的账户列表清空了")
 
-        # 整批排完的结算行只算「这一轮点过的」，不是整张表
+        # 整批排完的结算行只算「**真连上的**」，不是整张表
         logs: list[str] = []
         page2 = types.SimpleNamespace(
-            _accounts=[old, new], _batch_names={"天勤18051802657"},
-            live=types.SimpleNamespace(running_names={"天勤18051802657"}),
+            _accounts=[old, new], _batch_names={"天勤18051802657", "柜A"},
+            live=types.SimpleNamespace(ready_names={"天勤18051802657"}),
             on_log=logs.append)
         GT.TradePage._log_batch_result(page2)
-        if not logs or "1/1 户已连接" not in logs[-1] or "未连上" in logs[-1]:
-            raise RuntimeError(f"结算行统计口径不对（把没点过的账户算成没连上）：{logs}")
+        if not logs or "1/2 户已连接" not in logs[-1]:
+            raise RuntimeError(f"结算行没按「真连上」统计：{logs}")
+        if "未连上：柜A" not in logs[-1]:
+            raise RuntimeError(f"结算行没点名没连上的账户：{logs[-1]}")
+
+        # ---- ①b 登录失败的会话必须当场摘掉（不能显示「登出」/ 算成已连接）----
+        ctl2 = GL.LiveController()
+        bad = GL._Session("柜A", None, "ctp")
+        ctl2._sessions["柜A"] = bad
+        if ctl2.is_connected("柜A"):
+            raise RuntimeError("没登上来的会话被当成「已连接」")
+        ctl2._on_failed("柜A", "CtpError: 登录超时")
+        if "柜A" in ctl2._sessions:
+            raise RuntimeError("登录失败的会话没摘掉 ⇒ 按钮写着「登出」、还被算成"
+                               "已连接（2026-12-09 现场：只登上两户却报 4/5）")
+        good = GL._Session("柜B", None, "ctp")
+        good.ready = True
+        ctl2._sessions["柜B"] = good
+        if not ctl2.is_connected("柜B") or ctl2.ready_names != {"柜B"}:
+            raise RuntimeError("连上的会话没被算成已连接")
+        ctl2._on_failed("柜B", "行情连接中断")
+        if "柜B" not in ctl2._sessions:
+            raise RuntimeError("已连上的会话被 failed 直接摘掉了（该等线程退出）")
 
         # ---- ② 登录队列：追加而不是覆盖 ----
         c1 = TQ.AccountSpec(name="C1", kind="ctp")
@@ -17649,6 +17674,8 @@ def _run() -> tuple[bool, list[str]]:
 
         return ("重扫账户文件：新账户并进列表 + 自动勾选（没变化不重建表、读盘失败"
                 "不清空）；登录队列追加不覆盖、按柜台→天勤→融航排序去重；"
+                "「已连接」只认 worker 报过 ready 的会话（登录失败当场摘掉，"
+                "按钮不会显示成「登出」、结算也不把它算进去）；"
                 "建连闸门被占着会报「闸门」而不是静默卡死；trader.start() 失败"
                 "会 stop() 掉半截会话并释放闸门")
 
@@ -21569,6 +21596,13 @@ def _run() -> tuple[bool, list[str]]:
         if started != ["CTPA", "天勤A", "融航A"]:
             raise RuntimeError(f"顺序不对：{started}")
         ctl._login_step_done("融航A")
+        # `all_ready` 是**延到下一拍**才发的（这一拍里刚失败那户的会话还没摘掉，
+        # 当场结算会把没连上的账户算成已连接），所以要转一下事件循环
+        from PySide6.QtCore import QEventLoop, QTimer as _QT
+
+        _loop = QEventLoop()
+        _QT.singleShot(50, _loop.quit)
+        _loop.exec()
         if ready != [True]:
             raise RuntimeError(f"排空后 all_ready 次数不对：{ready}")
 
@@ -21667,7 +21701,7 @@ def _run() -> tuple[bool, list[str]]:
 
         if not _hub_online(_Online()) or _hub_online(_Offline()):
             raise RuntimeError("在线判据错 —— 又要把没登录说成『复用已连会话』")
-        if "_hub_online" not in inspect.getsource(LiveWorker.run):
+        if "_hub_online" not in inspect.getsource(LiveWorker._run):
             raise RuntimeError("交易页还在只看 refs>1 就报『复用已连会话』")
 
         # --- 4. 组合页失败必须放手（源码级） ---
@@ -24516,7 +24550,7 @@ def _run() -> tuple[bool, list[str]]:
         # 研究页「启动实时」的补历史也不能被行情源挡住（真连接跑不了，查源码）
         from gui.live import LiveWorker
 
-        src = inspect.getsource(LiveWorker.run)
+        src = inspect.getsource(LiveWorker._run)
         assert 'if self.need_history and "tq" in groups:' not in src, \
             "行情源不是天勤时，研究页启动实时就不补历史了"
         assert "tqfetch import update_main" in src, \

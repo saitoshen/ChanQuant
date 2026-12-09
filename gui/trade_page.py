@@ -1722,22 +1722,32 @@ class TradePage(QWidget):
             btn = self._acct_btns.get(s.name)
             if btn is None:
                 continue
+            # 🔴 三态：真连上 / 有会话但还没登上 / 没会话（2026-12-09）。
+            # 原来只有两态（有会话对象就算「登出」）：登录失败之后那一行还写着
+            # 「登出」，用户点它其实是**断开**而不是登录 —— 看着就是「手动点
+            # 登录也登不上」，而柜台侧什么问题都没有。
             on = self.live.is_running(s.name)
-            text = "登出" if on else "登录"
+            ok = self.live.is_connected(s.name)
+            text = "登出" if ok else ("取消" if on else "登录")
             if btn.text() != text:
                 btn.setText(text)
             # 样式每次都写一遍（不是只在文字变了才写）：上面的尺寸口径必须留着，
             # 只改颜色的话内边距会被全局按钮样式顶回去，文字又压成一条
-            btn.setStyleSheet(
-                "padding: 0px; font-size: 11px;"
-                + (f"color: {C_BAD};" if on else ""))
-            btn.setToolTip(
-                ("断开这一个账户，其它账户照跑" if on else "单独登录这一个账户")
-                + f"\n（{BACKEND_LABELS.get(s.backend, s.backend)}）")
+            # 🔴 只有**真连上**才染红（原来是「有会话就红」）：登录失败的会话
+            # 也染红，看着就像已经登上了（2026-12-09 用户）。
+            # 「取消」态用灰色：那是一条还没登上的会话，别给它「已连接」的观感
+            color = f"color: {C_BAD};" if ok else (f"color: {C_MUTED};" if on else "")
+            btn.setStyleSheet("padding: 0px; font-size: 11px;" + color)
+            tip = ("断开这一个账户，其它账户照跑" if ok else
+                   "还在登录（没登上）：点这里放弃这条会话，再点「登录」重试"
+                   if on else "单独登录这一个账户")
+            btn.setToolTip(tip + f"\n（{BACKEND_LABELS.get(s.backend, s.backend)}）")
         if not hasattr(self, "btn_connect"):
             return
         specs = self._checked_specs()
-        all_on = bool(specs) and all(self.live.is_running(s.name) for s in specs)
+        # 判「断开」只看**真连上的**：登录失败留下的会话对象不算，否则按钮会
+        # 一直写着「断开」，用户想重连反而无从下手（2026-12-09）
+        all_on = bool(specs) and all(self.live.is_connected(s.name) for s in specs)
         self.btn_connect.setText("断开" if all_on else "连接")
         self.btn_connect.setToolTip(
             ("断开**勾选的这些**账户" if all_on else
@@ -1771,12 +1781,22 @@ class TradePage(QWidget):
             self.on_log(f"扫描到 {len(self._accounts)} 个账户，本次连接 "
                         f"{len(specs)} 个；没勾选的 {len(skip)} 个不连："
                         + "、".join(skip))
-        if all(self.live.is_running(s.name) for s in specs):
-            if len(self.live.running_names) > len(specs):
+        if all(self.live.is_connected(s.name) for s in specs):
+            if len(self.live.ready_names) > len(specs):
                 # 有勾选外的账户还连着：说清楚断开的是哪些，别说成「全断开」
                 self.on_log(f"正在断开勾选的 {len(specs)} 个账户（其余保持连接）")
             self.disconnect_requested.emit()
             return
+        # 还没登上（或者登录失败后残留了会话）的：这次点「连接」就是重来一遍。
+        # 已经有会话但没登上 —— 先把它收掉，否则 `start()` 会以为「已经连着」
+        # 直接跳过，用户看到的就是「点了没反应」。
+        stale = [s for s in specs if self.live.is_running(s.name)
+                 and not self.live.is_connected(s.name)]
+        for s in stale:
+            self.disconnect_one.emit(s.name)
+        if stale:
+            self.on_log("先收掉没登上来的会话，再重新发起登录："
+                        + "、".join(s.name for s in stale))
         # 行情源只对「多柜台」有意义；单柜台时下拉框是藏着的，`currentData()`
         # 可能就是 None，传空串让 worker 自己按顺序挑
         feed = self.cb_feed.currentData() or ""
@@ -1892,7 +1912,7 @@ class TradePage(QWidget):
         self._batch_names = set()
         if not want:
             return
-        up = sorted(self.live.running_names & want)
+        up = sorted(self.live.ready_names & want)
         down = sorted(want - set(up))
         msg = f"本轮登录结束：{len(up)}/{len(want)} 户已连接"
         if up:
@@ -1921,8 +1941,8 @@ class TradePage(QWidget):
         self._sync_conn_label()
 
     def _sync_conn_label(self) -> None:
-        """顶部状态灯和文字。判据是**会话注册表**，不是「有没有快照」。"""
-        names = set(self.live.running_names)
+        """顶部状态灯和文字。判据是**真连上的会话**，不是「会话对象还在」。"""
+        names = set(self.live.ready_names)
         if not names:
             self.lbl_dot.setStyleSheet(f"color: {C_IDLE}; font-size: 15px;")
             self.lbl_conn.setText("未连接")
