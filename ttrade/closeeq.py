@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from datetime import datetime
 
 from ttrade.daylimit import trading_day
@@ -49,6 +50,16 @@ from ttrade.paths import user_dir
 
 FILE_NAME = "last_close_equity.json"
 REV = 1
+
+#: 问天勤补一根日线的**总时间预算**（秒）。超时就放弃、退回品指数口径。
+#: 12 秒够建连接 + 等首帧（实测 2~3 秒），又不至于在夜盘里被一个没行情的合约
+#: 挂住 —— 这条路径是同步的，就挂在账户表刷新的调用栈上。
+FETCH_BUDGET_SEC = 12.0
+
+#: 本地具体合约日线「还算昨日收盘」的最大间隔（自然日）。周五收盘到下周一开盘
+#: 是 3 天，国庆 / 春节长假会到 9 天 —— 取 10 天。超过就说明库停更了，那时宁可
+#: 去问天勤（`_tq_fetch_close`），也不拿两周前的收盘冒充昨天。
+STALE_DAYS = 10
 
 _LOCK = threading.RLock()
 
@@ -202,35 +213,233 @@ def prior_close_equity(equity, today_pnl, pre_balance=0.0) -> float | None:
     return pre if pre > 0 else None
 
 
-def prev_close_px(symbol: str, variety: str, day: str) -> float:
-    """**严格早于 `day`** 的最后一根日线收盘价 —— 那个品种的「昨日收盘价」。
+def prev_close_px_src(symbol: str, variety: str, day: str) -> tuple[float, str]:
+    """`prev_close_px` 的带来源版本：`(收盘价, "contract" | "tq" | "variety" | "")`。
 
-    为什么不复用 `tqlive._last_daily_close`：那个取的是**本地日线最后一根**，
-    收盘后补完数它就是「今天」的收盘，拿来当「昨日收盘价」会差一整天
-    （昨收→昨结算那段价差直接算反）。
-
-    这里只认 `data_futures/<品种>_<交易所>.csv`（`_last_daily_close` 用的是同一
-    批文件、同一套按 mtime 的缓存），倒着扫到第一根 `date < day` 的行。取不到
-    返回 0（界面退回昨结算口径），不抛。
-
-    🔴 天勤持仓行的 `symbol` 是 `SHFE.rb2601` 这种**具体合约**，而日线文件是
-    **品种指数**（`RB.SHF`）。两者基差几十点，量级对得上但不是精确值；
-    在「昨收 − 昨结算」这种小差值上，基差会直接污染结果 —— 所以这里记账时
-    用品种指数口径，并在注释里标明（用户要的是「按昨收而不是按昨结算」，
-    精度上这已经比柜台昨结算口径前进了一步，且对自己的持仓方向永远正确）。
+    界面要能看出这一腿的昨收到底是「本地精确值」还是「品指数兜底」（差一个
+    基差），所以把走通的哪一级回传出来。实现就写在 `prev_close_px` 里，这里
+    只做无来源的薄包装，免得两份逻辑漂移。
     """
-    code = str(symbol or "")
+    con = _tq_contract(str(symbol or ""), str(day or ""))
+    px, px_day = _contract_close_before(con, day) if con else (0.0, "")
+    if con and px > 0 and px_day and px_day >= _prev_trading_day(day):
+        return px, "contract"
+    if con:
+        got = _tq_fetch_close(con, day)
+        if got > 0:
+            return got, "tq"
+        if px > 0 and px_day and _gap_days(px_day, day) <= STALE_DAYS:
+            return px, "contract"
+    px2 = _variety_close(str(symbol or ""), str(variety or ""), str(day or ""))
+    return (px2, "variety") if px2 > 0 else (0.0, "")
+
+
+def _variety_close(symbol: str, variety: str, day: str) -> float:
+    """品指数日线兜底（`data_futures/<品种>_<交易所>.csv`）。"""
     vari = str(variety or "")
     try:
         from ttrade import symbols_info
 
         if not vari:
-            vari = symbols_info.contract_product(code)[0]
-        ex = symbols_info.contract_product(code)[1]
+            vari = symbols_info.contract_product(symbol)[0]
+        ex = symbols_info.contract_product(symbol)[1]
         if not vari or vari.startswith("KQ"):
             return 0.0
         from ttrade import tqlive as TQ
 
         return float(TQ._last_daily_close_before(vari, ex or "", day) or 0.0)
     except Exception:              # noqa: BLE001 - 取不到就当没有
+        return 0.0
+
+
+def prev_close_px(symbol: str, variety: str, day: str) -> float:
+    """这个**具体合约**在 `day` 之前最后一个交易日的收盘价（= 昨日收盘价）。
+
+    用户 2026-12-09：本地库本来就有真实合约的日线（`contract_bars`），优先取它；
+    本地还没下到昨天，就**直接从天勤补这一根**。顺序：
+
+    1. `tqstore.contract_bars`（period=1d）里那根是不是**上一个交易日** ——
+       是就直接用；
+    2. 本地没有 / 停更 ⇒ 问天勤要这一根（`_tq_fetch_close`，带总时间预算）；
+    3. 都不行才退回**品指数**日线（`_variety_close`），界面会标灰。
+
+    为什么第 3 步要留着：轻量库没有 `contract_bars`、天勤当时连不上 —— 这时
+    品指数虽然差一个基差，也比拿柜台昨结算强。取不到返回 0（调用方退回昨结算
+    口径），不抛。
+    """
+    px, _src = prev_close_px_src(symbol, variety, day)
+    return px
+
+
+#: `(合约, 日期)` → 本地具体合约日线的收盘价。账户表 0.4 秒刷一拍，一天一次就够
+_PX_CACHE: dict[tuple, float] = {}
+#: 已经问过天勤的 `(合约, 日期)` —— 拿不到也不反复问
+_FETCHED: set[tuple] = set()
+
+
+def _tq_contract(symbol: str, day: str = "") -> str:
+    """持仓行里的合约代码 → **天勤库里的写法** `RB2601.SHF`。
+
+    两种入参都认：天勤的 `SHFE.rb2601` / 裸的 `rb2601`。`day` 是消歧用的参考
+    日期 —— 郑商所的 3 位月份（`SA701`）在 2017 和 2027 是同一个字符串，
+    不给日期就只能猜十年（`to_ts` 的注释里写着这条红线）。
+    """
+    raw = str(symbol or "").strip()
+    if not raw:
+        return ""
+    try:
+        from ttrade.tqsdk_symbols import contract_from_input, to_ts
+
+        # `contract_from_input` 返回 `(天勤写法, 交易所)` 二元组
+        tq, _ex = contract_from_input(raw, "")
+        if not tq or "." not in tq:
+            return ""
+        return to_ts(tq, day or None) or ""
+    except Exception:              # noqa: BLE001 - 认不出来就当没有
+        return ""
+
+
+def _tq_api_symbol(contract: str) -> str:
+    """天勤**库**里的写法 `RB2601.SHF` → 天勤 **API** 的写法 `SHFE.rb2601`。
+
+    🔴 这两套不能混用（2026-12-09 实测）：`contract_bars` 里存的是 Tushare 口径
+    （`AG2702.SHF`），而 `get_kline_serial` 只认 `SHFE.ag2702` —— 拿错的直接报
+    `contains non-existent instrument`。
+    """
+    s = str(contract or "").strip()
+    if "." not in s:
+        return ""
+    head, tail = s.rsplit(".", 1)
+    try:
+        from ttrade.tqsdk_symbols import _TS_SUFFIX_REV
+
+        ex = _TS_SUFFIX_REV.get(tail.upper(), "")
+    except Exception:              # noqa: BLE001
+        ex = ""
+    if not ex:
+        return ""
+    return f"{ex}.{head.lower()}"
+
+
+def _contract_close_before(contract: str, day: str) -> tuple[float, str]:
+    """本地 `contract_bars`(1d) 里这个合约「严格早于 day」的最后一根：`(收盘, 日期)`。
+
+    日期一起返回来，调用方要判断这根**够不够新**（库停更要转去问天勤）。
+    查不到返回 `(0.0, "")`；轻量库没有 `contract_bars` 也一样，不抛。
+    """
+    key = (contract, day)
+    if key in _PX_CACHE:
+        return _PX_CACHE[key]
+    got = (0.0, "")
+    try:
+        from ttrade import tqstore
+
+        if not tqstore.exists():
+            return got
+        with tqstore.connect(read_only=True) as con:
+            row = con.execute(
+                "SELECT close, CAST(trading_day AS VARCHAR) FROM contract_bars"
+                " WHERE contract=? AND period='1d'"
+                "   AND CAST(trading_day AS VARCHAR) < ?"
+                " ORDER BY dt DESC LIMIT 1",
+                [contract, day],
+            ).fetchone()
+        if row and row[0]:
+            got = (float(row[0]), str(row[1] or "")[:10])
+    except Exception:              # noqa: BLE001 - 轻量库没有 contract_bars
+        return got
+    _PX_CACHE[key] = got
+    return got
+
+
+def _prev_trading_day(day: str) -> str:
+    """`day` 的**上一个交易日**（YYYY-MM-DD）。用于判断本地那根够不够新。
+
+    不查交易日历（`trading_days()` 要读库、代价不小，而且这条路径在 0.4 秒
+    刷新的账户表上）：只按周末跳。节假日会让它算成「上个工作日」，于是本地那根
+    被判成「旧」→ 去问天勤 —— 天勤本来就知道真实交易日，多问一次没有副作用
+    （有 `_FETCHED` 记账，一天每合约只问一次）。
+    """
+    from datetime import date, timedelta
+
+    try:
+        d = date.fromisoformat(str(day)[:10]) - timedelta(days=1)
+    except (ValueError, TypeError):
+        return ""
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.isoformat()
+
+
+def _gap_days(d1: str, d2: str) -> int:
+    """两个 `YYYY-MM-DD` 相差的自然日数。解析不了返回 999。"""
+    from datetime import date
+
+    try:
+        a = date.fromisoformat(str(d1)[:10])
+        b = date.fromisoformat(str(d2)[:10])
+        return abs((b - a).days)
+    except (ValueError, TypeError):
+        return 999
+
+
+def _tq_fetch_close(contract: str, day: str, budget: float = FETCH_BUDGET_SEC) -> float:
+    """本地没有「昨天那根」时，**直接问天勤**要这一根日线收盘。
+
+    只问一次（`_FETCHED` 记账），拿不到也不反复打天勤 —— 账户表是 0.4 秒一刷的，
+    在上面同步打网络请求会把界面拖死。**整段（建连 + 等首帧）受 `budget` 约束**，
+    超时就返回 0，调用方退回品指数口径。失败返回 0，不抛。
+    """
+    key = (contract, day)
+    if key in _FETCHED or not contract:
+        return 0.0
+    api_sym = _tq_api_symbol(contract)
+    if not api_sym:
+        _FETCHED.add(key)
+        return 0.0
+    _FETCHED.add(key)
+    self_budget = float(budget or 0.0)
+    try:
+        from ttrade.tqsdk_symbols import read_account
+        from tqsdk import TqApi, TqAuth
+
+        user, pwd = read_account()
+        if not user or not pwd:
+            return 0.0
+        api = TqApi(auth=TqAuth(user, pwd), web_gui=False)
+        try:
+            # 要 5 根日线：`day` 之前那根通常在倒数第二根，留余量给周末/短假
+            ser = api.get_kline_serial(api_sym, 24 * 60 * 60, data_length=5)
+            # 🔴 `get_kline_serial` 返回的是**活引用**，投递后立刻返回 —— 不先
+            # `wait_update()` 读到的要么是空、要么全是 NaN（2026-12-09 实测：
+            # 不加这一步恒返回 0，看着像「天勤没有这根数据」）。
+            # 但也不能裸写 `while` 死等：夜盘里刚挂牌 / 长期无成交的合约，天勤不
+            # 会为它推行情，`wait_update()` 能一直挂在那儿（实测 RB2612 卡了 60 秒
+            # 还不返回）—— 这里每轮带 deadline，累计超过预算就放弃，返回 0 让上层
+            # 退回品指数口径。宁可精度差一点，也不能把界面冻住。
+            deadline = time.monotonic() + self_budget
+            while time.monotonic() < deadline:
+                api.wait_update(deadline=deadline)
+                if len(ser) and float(ser.iloc[-1]["close"] or 0) > 0:
+                    break
+            for i in range(len(ser) - 1, -1, -1):
+                row = ser.iloc[i]
+                ts = row.get("datetime")
+                if ts is None or float(ts or 0) <= 0:
+                    continue
+                # 天勤的 datetime 是纳秒时间戳（+8 区），换成交易日
+                from datetime import datetime as _dt
+
+                d = _dt.fromtimestamp(float(ts) / 1e9).strftime("%Y-%m-%d")
+                if d < day:
+                    c = float(row.get("close") or 0.0)
+                    if c > 0:
+                        return c
+            return 0.0
+        finally:
+            try:
+                api.close()
+            except Exception:      # noqa: BLE001
+                pass
+    except Exception:              # noqa: BLE001 - 网络 / 登录失败都退回别的口径
         return 0.0

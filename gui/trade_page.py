@@ -201,6 +201,12 @@ _CLOSE_SRC_LABEL = {
     "pre_balance": "**算不出来**，退回柜台给的**昨结算**权益（口径略不同）",
     "none": "还没拿到资金，算不出基准",
 }
+_CLOSE_PX_SRC_LABEL = {
+    "contract": "本地库的具体合约日线（精确）",
+    "tq": "本地库没覆盖到，已从天勤取该合约这一根日线",
+    "variety": "具体合约取不到，退回**品种指数**日线（差一个基差）",
+    "": "没有持仓，不需要昨收",
+}
 
 
 def _close_eq_tip(row: dict) -> str:
@@ -212,6 +218,9 @@ def _close_eq_tip(row: dict) -> str:
     adj = row.get("close_adj")
     if src == "pos_close" and adj is not None:
         lines.append(f"  昨收→昨结算的价差补偿：{float(adj):+,.2f}")
+        pxs = row.get("close_px_src") or ""
+        if pxs:
+            lines.append(f"  昨日收盘价来源：{_CLOSE_PX_SRC_LABEL.get(pxs, pxs)}")
     if src == "pre_balance":
         lines.append(
             "  可能是：昨持仓的昨收 / 昨结算取不到，或柜台没给今日盈亏。\n"
@@ -2253,6 +2262,9 @@ class TradePage(QWidget):
             r["close_equity"] = base
             r["close_src"] = src
             r["close_adj"] = adj
+            # 这一户的昨收是哪来的：contract=本地具体合约日线 / tq=天勤补的 /
+            # variety=品指数兜底（差一个基差），tooltip 里要说给用户听
+            r["close_px_src"] = getattr(self, "_px_src", "") if adj else ""
             r["day_profit"] = closeeq.day_profit(eq, base)
             # 收盘那一刻的最新权益记一份（换程序 / 次日兜底用）
             _b, _s, should = closeeq.close_equity(
@@ -2266,11 +2278,15 @@ class TradePage(QWidget):
         """Σ 昨日持仓 ×（昨日收盘 − 昨日结算）× 乘数。算不出来返回 None。
 
         `detail` 是**这一户**的明细（`st.by_account[账户名]`，里面有 `positions`），
-        `day` 是**今天**（YYYY-MM-DD）；「昨日收盘价」= 严格早于今天的最后一根
-        日线收盘。拿不到任何一腿就整户返回 None：宁可退回昨结算口径（并标灰），
-        也不给一个只补了一半的基准 —— 那比不补更让人看不出来。
+        `day` 是**今天**（YYYY-MM-DD）。「昨日收盘价」按三级取（本地具体合约日线
+        → 天勤补这一根 → 品指数兜底，见 `closeeq.prev_close_px`），所以这一项
+        现在和持仓的是同一个合约，不再有基差。
+
+        拿不到任何一腿就整户返回 None：宁可退回昨结算口径（并标灰），也不给一个
+        只补了一半的基准 —— 那比不补更让人看不出来。
         """
         rows = (detail or {}).get("positions") or []
+        self._px_src = ""
         if not rows:
             return 0.0                 # 没持仓 ⇒ 没有这一段价差
         total = 0.0
@@ -2295,22 +2311,38 @@ class TradePage(QWidget):
         return total
 
     def _prev_close_px(self, symbol: str, variety: str, day: str) -> float:
-        """这个品种**上一个交易日**（严格早于 `day`）的日线收盘价。
+        """这个**具体合约**上一个交易日的收盘价。
 
-        按「品种 + 那天」缓存：账户表 0.4 秒刷一拍，同一个数一天读一次就够。
+        取数顺序见 `closeeq.prev_close_px`（本地合约日线 → 天勤补 → 品指数）。
+        顺手把「这一腿的昨收是哪来的」记在 `self._px_src` 上，给 tooltip 用
+        （`contract` / `tq` / `variety` 三档，用户要能看出这次是不是精确值）。
+
+        按「合约 + 那天」缓存：账户表 0.4 秒刷一拍，同一个数一天读一次就够
+        （也避免每拍都去打天勤）。
         """
         cache = getattr(self, "_prev_close_cache", None)
         if cache is None:
             cache = self._prev_close_cache = {}
         key = (str(symbol), str(day))
-        if key in cache:
-            return cache[key]
-        px = 0.0
-        try:
-            px = float(closeeq.prev_close_px(symbol, variety, day) or 0.0)
-        except Exception:          # noqa: BLE001 - 取不到就退回昨结算口径
-            px = 0.0
-        cache[key] = px
+        hit = cache.get(key)
+        if hit is not None:
+            px, src = hit
+        else:
+            px, src = 0.0, ""
+            try:
+                px, src = closeeq.prev_close_px_src(symbol, variety, day)
+                px = float(px or 0.0)
+            except Exception:      # noqa: BLE001 - 取不到就退回昨结算口径
+                px, src = 0.0, ""
+            cache[key] = (px, src)
+        if px > 0 and src:
+            prev = getattr(self, "_px_src", "")
+            # 同一户里取过「品指数兜底」的，整体就按最差的那档标 ——
+            # 混着来的基准不能说成「精确」
+            if prev in ("", "contract"):
+                self._px_src = src
+            elif src != "contract":
+                self._px_src = src
         return px
 
     def _after_close(self) -> bool:

@@ -17754,11 +17754,22 @@ def _run() -> tuple[bool, list[str]]:
         # ④ 拿不到基准时是 None
         if closeeq.day_profit(1_000_000, 0) is not None:
             raise RuntimeError("没有基准时当日盈亏该是 None（不是 0）")
-        # 昨收要按「品种」取；KQ.m@ 这种主连代号不能当成品种名去拼文件
-        if closeeq.prev_close_px("KQ.m@SHFE.rb", "", "2026-12-09") != 0.0:
-            raise RuntimeError("主连代号不该被当成品种名去取日线")
-        if abs(closeeq.prev_close_px("SHFE.rb2601", "", "2026-12-09") - prev) > 1e-6:
-            raise RuntimeError("按合约代码取昨收和按品种取不一致")
+        # 昨收三级取数（用户 2026-12-09：本地有具体合约日线就用本地的，没有就
+        # 问天勤，都拿不到才退回品指数）—— 自检里不连天勤，只验前两级的口径：
+        # ① 合约代码 → 天勤库写法；② 合约代码 → 天勤 API 写法（这两套不能混）
+        if closeeq._tq_contract("SHFE.ag2702", "2026-12-09") != "AG2702.SHF":
+            raise RuntimeError("持仓行的合约代码没换成天勤库写法（AG2702.SHF）")
+        if closeeq._tq_api_symbol("AG2702.SHF") != "SHFE.ag2702":
+            raise RuntimeError("天勤库写法没换成 API 写法（SHFE.ag2702）—— 拿库里的"
+                               "代码直接 request_kline 会被拒：non-existent instrument")
+        if closeeq._tq_api_symbol("KQ.m@SHFE.rb"):
+            raise RuntimeError("主连代号不该被当成具体合约去问天勤")
+        # ③ 「本地那根是不是上一交易日」的判据：12-04(五) 不是 12-09(三) 的
+        #    上一交易日(12-08) ⇒ 必须判成旧、去问天勤；12-08 才是
+        if closeeq._prev_trading_day("2026-12-09") != "2026-12-08":
+            raise RuntimeError("上一交易日算错了（周三 → 周二）")
+        if closeeq._prev_trading_day("2026-12-07") != "2026-12-04":
+            raise RuntimeError("上一交易日没跳过周末（周一 → 上周五）")
 
         # ② 界面侧：补偿项用「昨日持仓」，且整户算不出来就退回昨结算
         import types as _t
