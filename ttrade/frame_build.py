@@ -374,10 +374,16 @@ def build_frame(req: FrameReq) -> Frame:
                 live.attrs["live_is_adjusted"] = True
 
     if live is None or live.empty:
-        if req.live_mode:
-            return Frame(pd.DataFrame(), GAP,
-                         "还没有实时 bar（订阅回填中）", n_base=n_base,
-                         reloaded=reloaded, cost=time.monotonic() - t0)
+        # 🔴 **没有实时 bar 不等于帧坏了**（2026-12-10 用户现场：截面对冲策略
+        # 大面积仓位不一致）。日线一天只有一根，订阅回填也常常晚几分钟 ——
+        # 旧实现 `_signal_frame` 在这里是 `if live.empty: return live`（返回空表，
+        # 由调用方跳过），**不判降级**；我改成 GAP 之后，日线策略在「实时段还没
+        # 回填」那一刻被整条判成不可用，截面腿只好退到 `_cross_history_only`
+        # （库尾为止），另一条腿可能带着实时 bar —— 各腿末根时间不齐，截面排序
+        # 整篮错位，账户和理论就对不上了。
+        #
+        # 正确语义：没有实时段时，**纯历史帧本身就是可用的**（它就是"到库尾"的
+        # 那份行情）。只要历史非空、内部没断口，就按 OK 交出去。
         live = pd.DataFrame()
 
     # ④ 跨换月守卫
@@ -410,6 +416,10 @@ def build_frame(req: FrameReq) -> Frame:
                      f"（{miss[0]:%m-%d}~{miss[-1]:%m-%d}），先补历史再算信号",
                      n_base=n_base, n_live=len(live), reloaded=reloaded,
                      cost=time.monotonic() - t0)
+    exp = None
+    # 🔴 `exp` 必须在外面先定成 None：`_missing_inside` 下面无条件读它，
+    # 「没有实时段」那条路根本不会进这个 if —— 不预置就是 NameError
+    # （2026-12-10 改 live 语义时踩的）
     exp = None
     if req.live_mode and not live.empty:
         try:

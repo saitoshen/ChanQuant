@@ -2841,6 +2841,12 @@ class PortfolioRunner:
         的那根，再交给 `CrossLive`。
         """
         out: dict = {}
+        # 🔴 **要么全带实时段、要么全不带**（2026-12-10 用户现场：截面对冲策略大面积
+        # 仓位不一致）。截面是「同一时刻的横截面排序」—— 一条腿带着实时 bar、另一条
+        # 退回「库尾为止」，两条腿的末根差一根，算出来的强弱排名就是假的，整篮权重
+        # 跟着错。所以先扫一遍：只要有**任何一条**腿用不了实时帧，整篮统一退回
+        # 库尾历史（价格链连续、不会造假跳空），保证所有腿的末根对齐。
+        use_hist_only = self._cross_any_degraded(x, sts)
         for st in sts:
             _subscribe_slot(self, st)
             key = self._skey(st.cfg)
@@ -2853,7 +2859,10 @@ class PortfolioRunner:
             got = x.frames.get(k)
             if got is None or got[0] != last:
                 self._sync_underlying(st, key)
-                df = self._signal_frame(st, kl)
+                if use_hist_only:
+                    df = pd.DataFrame()          # 整篮统一走库尾历史
+                else:
+                    df = self._signal_frame(st, kl)
                 if df is None or df.empty or not st.frame_ok:
                     # 🔴 **换月不许整篮停**（2026-12-04 用户：截面策略里一个品种换月，
                     # 整条截面就不算了）。截面是一篮子同时刻的横截面，缺一条腿本来
@@ -2881,6 +2890,41 @@ class PortfolioRunner:
                 st.last_bar = last
             out[k] = x.get(k)
         return out, ""
+
+    def _cross_any_degraded(self, x, sts: list) -> bool:
+        """这一篮子里**有没有任何一条腿**拿不到实时 bar。
+
+        有就整篮退回「库尾为止」的前复权历史（见 `_cross_frames` 里的注释：
+        横截面必须末根对齐，腿之间差一根排名就错）。
+
+        🔴 判据只查「有没有实时 bar」，不查 `build_frame` 的结论（2026-12-10）：
+        ① 这正是导致**末根不齐**的唯一原因 —— 其它降级（换月 / 缺交易日）是
+           整条腿都没有可用帧，`_cross_frames` 里本来就会连带处理；
+        ② 查 `build_frame` 要对每条腿多跑一次装配，一篮十几条腿等于算两遍，
+           截面在调仓时刻本来就紧；
+        ③ 一根 bar 上结论稳定，不需要预演。
+        """
+        for st in sts:
+            key = self._skey(st.cfg)
+            kl = self._klines.get(key)
+            if kl is None or not len(kl):
+                continue                    # 没订阅上，后面会返回「等齐一篮子」
+            last = int(kl["datetime"].iloc[-1])
+            got = x.frames.get(st.cfg.key())
+            if got is not None and got[0] == last:
+                continue                    # 这根 bar 已经算过，不重复判
+            n = int(tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[1])
+            if n > 1:
+                continue                    # 合成周期由源周期决定，下面按源段判
+            try:
+                from ttrade.tqlive import bars_from_serial
+
+                live = bars_from_serial(kl, st.cfg.period)
+            except Exception:               # noqa: BLE001
+                return True
+            if live is None or live.empty:
+                return True                 # 这一腿没有实时段 ⇒ 整篮都别带
+        return False
 
     def _cross_history_only(self, st: SlotState) -> pd.DataFrame | None:
         """该腿拿不到可用帧时，退回「库尾为止」的前复权历史。
