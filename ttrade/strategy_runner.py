@@ -4613,6 +4613,32 @@ class PortfolioRunner:
         回测（`DataStore` 挂过）显示空仓、实盘显示 +1 手，而日志里没有任何线索。
         现在失败会写一行原因（每槽位每周期只报一次），下次一眼能看到。
         """
+        # 🔴 **必须走同一个缓存**（2026-12-10）：`attach_for_period` 单次 20+ms，
+        # 而这里每帧每个品种都会调一次 —— 实测一条 27 品种的 5m 策略每帧白花
+        # 0.6 秒。`_aux_frame` 早就按 (品种, 交易所, 周期, 末根, 根数) 缓存了，
+        # 只是 `_with_aux` 当时没接上（它是另一条历史更久的路径）。
+        #
+        # 缓存键和 `_aux_frame` 完全一致，两边共用一份 `_aux_cache`：同一份行情
+        # 从哪条路进来都命中同一格，不会算出两份口径。
+        #
+        # ⚠ 只缓存 `attach_for_period` 这一段。下面的 `_overlay_live_aux` 用实时
+        # 报价覆盖**最后一根活 bar**，那是每 tick 都要重做的 —— 连它一起缓存，
+        # 盘中价差就永远停在第一帧。
+        cache = getattr(self, "_aux_cache", None)
+        if cache is None:
+            cache = self._aux_cache = {}
+        ckey = None
+        try:
+            ckey = (st.cfg.symbol, st.cfg.exchange, st.cfg.period,
+                    df.index[-1], len(df))
+            hit = cache.get(ckey)
+            if hit is not None:
+                out = hit.copy()          # 调用方会就地改列，给副本
+                self._check_aux_fresh(st, out)
+                self._overlay_live_aux(st, out)
+                return out
+        except Exception:                  # noqa: BLE001
+            ckey = None
         try:
             from ttrade.auxdata import attach_for_period
 
@@ -4623,6 +4649,14 @@ class PortfolioRunner:
                 st, f"衍生列挂不上（{type(exc).__name__}: {exc}）⇒ 展期 / 期权那几个"
                     "因子本轮没有值，信号会比回测少几票 —— 回测是挂过衍生列的")
             return df
+        if ckey is not None:
+            try:
+                cache[ckey] = out.copy()
+                if len(cache) > self.AUX_CACHE_MAX:
+                    cache.clear()
+                    cache[ckey] = out.copy()
+            except Exception:              # noqa: BLE001
+                pass
         if len(out.columns) <= len(df.columns):
             # 不报错但也没挂上：品种没有衍生文件，或文件里没有重叠的交易日。
             # 前者正常（纯价格因子照样能跑），后者是数据没更新 —— 说清楚是哪种

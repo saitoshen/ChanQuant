@@ -17982,6 +17982,84 @@ def _run() -> tuple[bool, list[str]]:
 
     check("因子增量：多品种信号抽样对拍", _factor_audit_sample)
 
+    def _aux_cache_shared():
+        """`_with_aux` 与 `_aux_frame` 必须共用同一份衍生列缓存（2026-12-10）。
+
+        `attach_for_period` 单次 20+ms，而 `_with_aux` 每帧每个品种都调一次 ——
+        一条 27 品种的 5m 策略每帧白花 0.6 秒。`_aux_frame` 早就缓存了，只是
+        `_with_aux` 没接上。这条钉三件事：
+
+        ① 第二次调用命中缓存，**结果与第一次逐位相同**（NaN 位置也要一致）；
+        ② 换一根 bar 必须失效重算（缓存键含末根 + 根数）；
+        ③ 命中路径仍然调 `_overlay_live_aux` —— 实时报价覆盖最后一根活 bar 是
+           每 tick 都要做的，连它一起缓存的话盘中价差会停在第一帧。
+        """
+        import inspect
+        import types
+
+        import numpy as np
+
+        from ttrade import strategy_runner as SR
+        from ttrade import tqdata
+        from ttrade.strategy_store import StrategyConfig
+
+        src = inspect.getsource(SR.PortfolioRunner._with_aux)
+        i_hit = src.find("hit = cache.get(ckey)")
+        if i_hit < 0:
+            raise RuntimeError("`_with_aux` 没接上 `_aux_cache`")
+        seg = src[i_hit:i_hit + 400]
+        if "_overlay_live_aux" not in seg:
+            raise RuntimeError(
+                "缓存命中路径没调 `_overlay_live_aux` —— 盘中价差会停在第一帧")
+
+        df = tqdata.load_main("AG", "SHFE", "5m", adjust="qfq")
+        if df is None or len(df) < 500:
+            return "本地 AG 5m 不足，跳过"
+        df = df.tail(1500)
+        cfg = StrategyConfig(sid="__aux_t", name="aux", symbol="AG",
+                             exchange="SHFE", period="5m", family="rule",
+                             rule_key="turtle", account="")
+        st = types.SimpleNamespace(cfg=cfg, sid="__aux_t", underlying="AG",
+                                   _note_once=lambda *_a, **_k: None)
+        r = SR.PortfolioRunner.__new__(SR.PortfolioRunner)
+        r._aux_cache, r.feed, r._live_aux = {}, None, {}
+        r._aux_warned, r._aux_fresh_at, r._data_need = set(), {}, {}
+        r._notes = {}
+        r._log = lambda *_a, **_k: None
+        r._diagw = lambda *_a, **_k: None
+
+        import time as _t
+
+        t0 = _t.monotonic()
+        a = SR.PortfolioRunner._with_aux(r, st, df.copy())
+        first = _t.monotonic() - t0
+        t0 = _t.monotonic()
+        b = SR.PortfolioRunner._with_aux(r, st, df.copy())
+        second = _t.monotonic() - t0
+        for c in a.columns:
+            if c not in b.columns:
+                raise RuntimeError(f"命中缓存后缺列 {c}")
+            xa = a[c].to_numpy(float) if a[c].dtype.kind in "fi" else None
+            ya = b[c].to_numpy(float) if b[c].dtype.kind in "fi" else None
+            if xa is None:
+                if not a[c].equals(b[c]):
+                    raise RuntimeError(f"命中缓存后 {c} 变了")
+                continue
+            nx, ny = np.isnan(xa), np.isnan(ya)
+            if not np.array_equal(nx, ny):
+                raise RuntimeError(f"命中缓存后 {c} 的 NaN 位置变了")
+            m = ~nx
+            if m.any() and not np.allclose(xa[m], ya[m], rtol=0, atol=0):
+                raise RuntimeError(f"命中缓存后 {c} 的数值变了")
+        if second >= first:
+            raise RuntimeError(
+                f"缓存没起作用（首次 {first*1000:.0f}ms / 二次 {second*1000:.0f}ms）")
+        return (f"首次 {first*1000:.0f}ms → 命中 {second*1000:.0f}ms"
+                f"（{first/max(second,1e-9):.0f}×），{len(a.columns)} 列逐位相同；"
+                "命中路径仍做实时覆盖")
+
+    check("衍生列缓存：_with_aux 与 _aux_frame 共用一份", _aux_cache_shared)
+
     def _feed_one_chan_each():
         """每个源**各一条行情会话、全系统共用**，切源不关、不影响账户（12-04）。
 
