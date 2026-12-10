@@ -60,7 +60,7 @@ from ttrade import strategy_store as SStore
 from ttrade import specs, symbols_info
 from ttrade.market_feed import MarketFeed
 from ttrade.backtest import size_lots_intrabar, size_plan
-from ttrade.strategies import STRATEGIES, next_levels, run_strategy
+from ttrade.strategies import STRATEGIES, next_levels, run_strategy, lookback_bars
 from ttrade.tqfetch import PERIOD_SEC
 from ttrade.tqlive import (BACKEND_LABELS, AccountSpec, bars_from_serial,
                            merge_live)
@@ -4421,7 +4421,28 @@ class PortfolioRunner:
             sig = out.df["signal"].iloc[-1]
             return 0 if pd.isna(sig) else int(sig)
 
-        rule = run_strategy(df, st.cfg.rule_key, st.cfg.rule_params,
+        # 🔴 **规则策略只喂尾部一段**（2026-12-10）。原来每根 bar 都拿整段
+        # 26 万根进去，而 `cta_break` 只关心最近 `hold_bars` 根 —— 实测 AG 5m
+        # 整段 178ms、尾窗 3000 根 5.3ms（33 倍）。27 品种一根 bar 就差 4.7 秒，
+        # 正是「发单比理论晚 20~30 秒」的一部分。
+        #
+        # 长度由 `lookback_bars()` 从参数推算（取最大整数 × 3 + 64，下限 600）。
+        # 不写死固定值：`sbbox_mini` 的 `exit_n=747` 这类参数会超过 600，
+        # 切短了会把入场点切在窗口外，末根信号直接算错（实测 300 根时
+        # `cta_break` 末根 −1、全量 0）。
+        #
+        # ⚠ 只在**实盘算信号**这条路上裁。回测 / 研究页 / 查看回测都要整段 ——
+        # 它们要的是完整曲线，不是「只要最后一根」。
+        # 🔴 「规则 + 因子过滤」这条**不许裁**：`run_rule_with_filter` 要拿整段 df
+        # 的因子分数和规则信号逐根对齐，裁了长度就对不上（自检当场报
+        # `Length of values (600) does not match length of index (5064)`）。
+        # 只有纯规则那条路才裁 —— 它只要最后一根。
+        n_lb = lookback_bars(st.cfg.rule_key, st.cfg.rule_params)
+        if needs_factor:
+            rule_df = df
+        else:
+            rule_df = df if len(df) <= n_lb else df.tail(n_lb)
+        rule = run_strategy(rule_df, st.cfg.rule_key, st.cfg.rule_params,
                             reverse=bool(getattr(st.cfg, "rule_reverse", False)))
         if not needs_factor:
             # K 线内那一族要带上策略自己给的止损距离、触发价和出场标志：
@@ -4429,8 +4450,11 @@ class PortfolioRunner:
             # 反推要求两个配置和策略参数一字不差），开仓那一根也要按回测那台
             # 状态机找（进出场都会改变「当前这笔是哪根开的」），不能假设
             # 「信号下一根就成交」，也不能只看 signal 列
+            # 传入的行情必须是**规则真正吃的那一份**（`rule_df`），不能是整段 df：
+            # 裁了尾窗时两者长度不同，`_note_theo_entry` 内部按位置找开仓那根，
+            # 长度一错就整体错位
             self._note_theo_entry(
-                st, df, rule["signal"],
+                st, rule_df, rule["signal"],
                 rule["stop_dist"] if "stop_dist" in rule.columns else None,
                 rule["entry_long"] if "entry_long" in rule.columns else None,
                 rule["entry_short"] if "entry_short" in rule.columns else None,

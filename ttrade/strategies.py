@@ -2016,6 +2016,39 @@ STRATEGIES: dict[str, StrategySpec] = {
 }
 
 
+#: 规则策略算**最后一根**时，尾窗至少留多少根。
+#: 太短会把状态机的入场点切在窗口外（实测 `cta_break` 只给 300 根，末根算成
+#: −1，全量是 0），所以下限给足 —— 600 根在 5m 上是 5 个交易日。
+RULE_TAIL_MIN = 600
+
+
+def lookback_bars(key: str, params: dict | None = None) -> int:
+    """这条规则策略算一根要往回看多少根（**上界**）。
+
+    🔴 为什么需要这个（2026-12-10）：实盘每根 bar 都把**整段 26 万根**喂给
+    `run_strategy`，而 `cta_break` 只关心最近 `hold_bars` 根。实测 AG 5m：
+    整段 178ms、尾窗 3000 根 5.3ms —— 33 倍，27 品种一根 bar 就是 4.7 秒。
+
+    做法：把参数里所有整数取最大，乘 3 留预热余量（状态机要"从空仓走到当前"），
+    再和 `RULE_TAIL_MIN` 取大。参数名各家不同（`exit_n` / `hold_bars` /
+    `small_lookback`…），所以**不按名字认，直接取最大值** —— 宁可多算几千根
+    （毫秒级），不能少算（信号错）。
+    """
+    spec = STRATEGIES.get(str(key))
+    p = dict(spec.params) if spec is not None else {}
+    if params:
+        p.update({k: v for k, v in params.items() if k in p})
+    biggest = 0
+    for v in p.values():
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, int):
+            biggest = max(biggest, v)
+        elif isinstance(v, float) and v.is_integer():
+            biggest = max(biggest, int(v))
+    return max(RULE_TAIL_MIN, biggest * 3 + 64)
+
+
 def run_strategy(df: pd.DataFrame, key: str, params: dict | None = None,
                  reverse: bool = False) -> pd.DataFrame:
     """跑一条内置规则策略，返回带 `signal` 列的 df。

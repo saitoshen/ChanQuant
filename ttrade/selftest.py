@@ -18060,6 +18060,71 @@ def _run() -> tuple[bool, list[str]]:
 
     check("衍生列缓存：_with_aux 与 _aux_frame 共用一份", _aux_cache_shared)
 
+    def _rule_tail_safe():
+        """规则策略实盘只喂尾部一段 —— **信号必须与整段逐根相同**（2026-12-10）。
+
+        实盘每根 bar 都把整段 26 万根喂给 `run_strategy`，而 `cta_break` 只关心
+        最近 `hold_bars` 根：实测 AG 5m 整段 178ms、尾窗 3000 根 5.3ms（33 倍），
+        27 品种一根 bar 就差 4.7 秒。
+
+        这条钉两件事：
+        ① `lookback_bars()` 给的长度足够 —— 用**每个内置策略的默认参数**跑，
+           末 100 根信号必须与整段逐根相同；
+        ② 太短会算错（实测 `cta_break` 只给 300 根，末根 −1 而全量 0）——
+           所以下限必须是 `RULE_TAIL_MIN`（600），不能被参数推小了。
+
+        ⚠ 「规则 + 因子过滤」那条**不许裁**：`run_rule_with_filter` 要拿整段 df
+        的因子分数和规则信号逐根对齐，裁了长度就对不上（本次就踩了，
+        自检当场报 `Length of values (600) does not match length of index`）。
+        """
+        import numpy as np
+
+        from ttrade import strategies as S
+        from ttrade import tqdata
+
+        if S.RULE_TAIL_MIN < 600:
+            raise RuntimeError(f"`RULE_TAIL_MIN` 被改小了（{S.RULE_TAIL_MIN}）")
+        df = tqdata.load_main("AG", "SHFE", "5m", adjust="qfq")
+        if df is None or len(df) < 5000:
+            return "本地 AG 5m 不足，跳过"
+
+        # ① 每个策略的默认参数都要够
+        checked = 0
+        for k in S.STRATEGIES:
+            try:
+                full = S.run_strategy(df, k)["signal"].to_numpy(int)
+            except Exception:          # noqa: BLE001 - 需要特殊列的策略跳过
+                continue
+            n = S.lookback_bars(k)
+            tail = S.run_strategy(df.tail(n), k)["signal"].to_numpy(int)
+            m = min(100, len(tail))
+            if not np.array_equal(full[-m:], tail[-m:]):
+                raise RuntimeError(
+                    f"{k} 尾窗 {n} 根算出的末 {m} 根信号与整段不同 —— "
+                    "`lookback_bars()` 给短了")
+            checked += 1
+        if not checked:
+            return "没有可测的策略"
+
+        # ② 太短必须会被下限挡住（用 cta_break 确认 300 根会错）
+        p = {"ratio": 0.3, "check_min": 640, "atr_n": 20,
+             "stop_mult": 5.0, "exit_min": 575, "hold_bars": 96}
+        full = S.run_strategy(df, "cta_break", p)["signal"].to_numpy(int)
+        short = S.run_strategy(df.tail(300), "cta_break", p)["signal"].to_numpy(int)
+        if np.array_equal(full[-60:], short[-60:]):
+            return "cta_break 在 300 根上碰巧也对，下限判据没法验证"
+        n = S.lookback_bars("cta_break", p)
+        if n < 1000:
+            raise RuntimeError(f"`lookback_bars('cta_break')` 只给了 {n} 根")
+        tail = S.run_strategy(df.tail(n), "cta_break", p)["signal"].to_numpy(int)
+        if not np.array_equal(full[-100:], tail[-100:]):
+            raise RuntimeError("cta_break 按推算尾窗算出来仍与整段不同")
+        return (f"{checked} 个策略的默认参数：按 `lookback_bars` 裁到尾窗后"
+                f"末 100 根信号与整段逐根相同；下限 {S.RULE_TAIL_MIN} 根挡得住"
+                "「300 根算错」那种情况")
+
+    check("规则策略尾窗：裁短后信号与整段逐根相同", _rule_tail_safe)
+
     def _feed_one_chan_each():
         """每个源**各一条行情会话、全系统共用**，切源不关、不影响账户（12-04）。
 
