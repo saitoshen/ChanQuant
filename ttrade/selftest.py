@@ -18095,13 +18095,17 @@ def _run() -> tuple[bool, list[str]]:
                 full = S.run_strategy(df, k)["signal"].to_numpy(int)
             except Exception:          # noqa: BLE001 - 需要特殊列的策略跳过
                 continue
-            n = S.lookback_bars(k)
-            tail = S.run_strategy(df.tail(n), k)["signal"].to_numpy(int)
-            m = min(100, len(tail))
-            if not np.array_equal(full[-m:], tail[-m:]):
-                raise RuntimeError(
-                    f"{k} 尾窗 {n} 根算出的末 {m} 根信号与整段不同 —— "
-                    "`lookback_bars()` 给短了")
+            # 🔴 必须传 `period`：实盘就是这么调的（`5m` 上 `check_min=640`
+            # 折成 128 根）。不传会走保守路径（1984 根），**测不到真实那条** ——
+            # 一开始漏了这一层，看着全过，其实测的是另一组长度。
+            for per in ("5m", "1h", "1d_tq"):
+                n = S.lookback_bars(k, period=per)
+                tail = S.run_strategy(df.tail(n), k)["signal"].to_numpy(int)
+                m = min(100, len(tail))
+                if not np.array_equal(full[-m:], tail[-m:]):
+                    raise RuntimeError(
+                        f"{k} 在 {per} 上尾窗 {n} 根算出的末 {m} 根信号与整段"
+                        "不同 —— `lookback_bars()` 给短了")
             checked += 1
         if not checked:
             return "没有可测的策略"
@@ -18113,9 +18117,11 @@ def _run() -> tuple[bool, list[str]]:
         short = S.run_strategy(df.tail(300), "cta_break", p)["signal"].to_numpy(int)
         if np.array_equal(full[-60:], short[-60:]):
             return "cta_break 在 300 根上碰巧也对，下限判据没法验证"
-        n = S.lookback_bars("cta_break", p)
-        if n < 1000:
-            raise RuntimeError(f"`lookback_bars('cta_break')` 只给了 {n} 根")
+        n = S.lookback_bars("cta_break", p, period="5m")
+        if n < S.RULE_TAIL_MIN:
+            raise RuntimeError(
+                f"`lookback_bars('cta_break', 5m)` 只给了 {n} 根"
+                f"（下限应为 {S.RULE_TAIL_MIN}）")
         tail = S.run_strategy(df.tail(n), "cta_break", p)["signal"].to_numpy(int)
         if not np.array_equal(full[-100:], tail[-100:]):
             raise RuntimeError("cta_break 按推算尾窗算出来仍与整段不同")

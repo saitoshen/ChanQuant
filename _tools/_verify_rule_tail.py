@@ -38,7 +38,7 @@ for (k, _p), (sym, ex, per, params, name) in cases.items():
     df = tqdata.load_main(sym, ex, per, adjust="qfq")
     if df is None or len(df) < 300:
         continue
-    n = S.lookback_bars(k, params)
+    n = S.lookback_bars(k, params, period=per)
     try:
         full = S.run_strategy(df, k, params)["signal"].to_numpy(int)
         tail = S.run_strategy(df.tail(n), k, params)["signal"].to_numpy(int)
