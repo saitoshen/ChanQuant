@@ -207,6 +207,13 @@ def _opt_local(symbol: str, period: str = "1d") -> pd.DataFrame:
 # 期权 IV 摘要在库里就这几档（`option_iv.period`）。分钟 bar 优先用**同一档**，
 # 没有就退一档更粗的（粗档用 asof 对齐同样合法，只是日内变化少一些），
 # 全都没有才退回日频那套「D-1 快照铺满当天」。
+#
+# 🔴 2026-12-11 用户：「应该保留原来的实盘引擎和回测的方式，先同档、再往粗退，
+# 估计是查看回测没有用到这个方式？」「不要粗暴的为空就用日线，不过这个是不是
+# 也是先同档、再往粗退」—— 是的，**这条规则里日频就是最后一档**：
+#     1h bar → 候选 [1h, 2h, 4h] → 全不合格 → `1d`
+# 所以口径**不动**（实盘和查看回测都走 `attach_for_period → _iv_period_for`，
+# 一处判）。曾试过把这行置空「一律日频」，已回退 —— 那会把兜底终点写成特例分支。
 _IV_PERIODS = ("5m", "15m", "30m", "1h", "2h", "4h")
 
 # 每档一根 bar 的长度。库里 `option_iv.dt` 存的是**起始时间**，收盘在
@@ -256,8 +263,12 @@ def _pick_iv_tier(cands: list[str], spans: dict, day_span
         span = spans.get(p)
         if span is None:
             continue
-        # 在更：最晚一条比日频晚不到一个月
-        if day_span is not None and span[2] < day_span[2] - pd.Timedelta(days=30):
+        # 在更：最晚一条比日频早不超过 **10 天**（2026-12-11 用户定：由 30 天
+        # 收紧到 10 天 —— 「滞后10天就算停更吧」）。为什么收紧：日内档跟着
+        # `TQ_OPT_PERIODS=["1d"]` 全线停更，30 天的窗口意味着「已经停更三周还在用
+        # 那个档」，值一路靠日频 ffill 兜底，精度前后不一致（JD 现场：1h 档停在
+        # 11-30，日频到 12-10，那 10 天里同一列数在两种精度之间切换）。
+        if day_span is not None and span[2] < day_span[2] - pd.Timedelta(days=10):
             continue
         # 深度：天数至少覆盖日频的一半
         if day_span is not None and span[3] < day_span[3] * 0.5:
@@ -266,8 +277,41 @@ def _pick_iv_tier(cands: list[str], spans: dict, day_span
     return "1d"
 
 
+def iv_tier_of(df_or_period, symbol: str) -> str:
+    """**对外唯一入口**：这段行情该用哪一档 IV（`1d` / `1h` / …）。
+
+    2026-12-11 用户定：期权订阅只在一种情况下需要 ——
+    「用 1h 级别以下的期权因子，**而且 1h 期权因子的值没有断更**」，
+    也就是 `iv_tier_of(...) == "1h"` 且行情周期比 1h 细（5m/15m/30m）。
+    其余情况（退档到 1d、或本来就是日线周期）都只**下载**，不订阅。
+
+    实盘 / 研究页 / 查看回测三处都直接问它，别再各写一份判断。
+    `df_or_period` 可以传 DataFrame（有完整行情，用 `bar_period()` 猜），
+    也可以传周期字符串（只造 3 根同档 bar 让 `bar_period()` 认出来）。
+    """
+    if isinstance(df_or_period, pd.DataFrame):
+        return _iv_period_for(df_or_period, symbol)
+    p = str(df_or_period or "1d").split("@")[0]
+    minutes = {"1m": 1, "3m": 3, "5m": 5, "10m": 10, "15m": 15, "30m": 30,
+               "1h": 60, "2h": 120, "3h": 180, "4h": 240}.get(p)
+    if minutes is None:
+        return "1d"                 # 日线 / 合成周期 / 认不出来
+    base = pd.Timestamp("2026-01-05 09:00")
+    idx = pd.DatetimeIndex([base + pd.Timedelta(minutes=minutes * i) for i in range(6)])
+    return _iv_period_for(pd.DataFrame({"close": [1.0] * 6}, index=idx), symbol)
+
+
 def _iv_period_for(df: pd.DataFrame, symbol: str) -> str:
-    """这份 bar 该用哪一档 IV：先同档，再往粗档退，都没有返回 `1d`。"""
+    """这份 bar 该用哪一档 IV：**先同档，再往粗档退**，都不合格才回日频。
+
+    🔴 2026-12-11 用户：「不要粗暴的为空就用日线，不过这个是不是也是先同档、
+    再往粗退」—— 是，这条规则本身就包含「日线是最后一档」：
+
+        1h bar 的候选 = [1h, 2h, 4h] → 都不合格 → `1d`
+
+    所以**不需要**把 `_IV_PERIODS` 置空（那次改动已回退）。日频是这条链路的
+    **兜底终点**，不是特例分支。
+    """
     from . import optstore as OS
 
     own = bar_period(df)
@@ -409,12 +453,12 @@ def attach_intraday(
     out = df
     # 期限结构只有日频（Tushare 合约表 / 天勤 curve 都是按天算的）
     for part in parts:
-        out = _join_day_snapshot(out, part, day)
+        out = _join_day_snapshot(out, part, day, fill_gaps=True)
 
     ivp = _use_iv_period(aux_dir, symbol, exchange, df, curve_source)
     opt = load_opt(aux_dir, symbol, exchange, period=ivp, source=curve_source)
     if ivp == "1d" or opt.empty:
-        out = _join_day_snapshot(out, opt, day)
+        out = _join_day_snapshot(out, opt, day, fill_gaps=True)
     else:
         # `period_gap(ivp)`：退档时快照要等它所属的粗档 bar 收盘才可见，
         # 否则 09:30 的 5m bar 会吃进 09:00 那条 1h 快照（含 10:00 的价）
@@ -449,6 +493,42 @@ def curve_source_of(period: str) -> str:
     p = str(period or "")
     base = MULTIDAY_BASE.get(p, p)
     return "tushare" if base == "1d" else "tq"
+
+
+def _aux_files_stamp(symbol: str, exchange: str, curve_source: str) -> tuple:
+    """衍生**数据文件**的指纹：curve CSV / opt CSV / 期权库的 mtime + 大小。
+
+    🔴 为什么必须进缓存键（2026-12-11 用户：「做了缓存你也要有刷新的机制啊」）：
+    `attach_for_period()` 的结果 LRU 只按**帧指纹**（行数 + 首末时间 + 列名）
+    建键。可衍生数据更新时**行情帧一点没变** —— 补数段重算了 `data_tq/curve/*.csv`、
+    期权库补了新的 IV，帧还是那么多行、那么些列 ⇒ 键相同 ⇒ 一直命中旧结果，
+    用户看到的就是「补完数据、值还是旧的」。
+
+    这和 #333（回测记录指纹要带库文件 mtime）是同一条道理。取 mtime + 大小：
+    mtime 精度足够，大小兜住「同一秒内重写」这种边界。
+
+    任何一项取不到就给 `0`（不影响正确性，只是退化回「帧指纹」那一套）。
+    """
+    out = []
+    try:
+        from . import optstore as OS
+
+        for p in (opt_path(_default_dir(), symbol, exchange),
+                  _tq_curve_path(symbol, exchange)):
+            out.append(_stamp_of(p))
+        if str(curve_source or "") == "tq":
+            out.append(_stamp_of(OS.db_path()))
+    except Exception:                       # noqa: BLE001
+        return tuple(out) or (0,)
+    return tuple(out)
+
+
+def _stamp_of(path: str) -> float:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 0.0
+    return round(float(st.st_mtime), 3) + float(st.st_size) * 1e-9
 
 
 def attach_for_period(
@@ -487,11 +567,14 @@ def attach_for_period(
     if curve_source is None:
         curve_source = curve_source_of(period)
     # 结果 LRU（2026-12-08）：同一份行情反复挂同一批衍生列时直接命中。
-    # 键里的帧指纹含行数与首末时间戳 —— 库尾一更新、区间一换就是新键，
-    # 不会把旧衍生列当成新的用。返回**浅拷贝**：调用方拿到的是自己的表，
-    # 往上面加列 / 改 attrs 都不会污染缓存（pandas 3 的 CoW 保证写入即分裂）。
+    # 键 = 帧指纹（行数 / 首末时间 / 列名）+ **衍生数据文件指纹**（mtime + 大小）。
+    # 🔴 后者是刷新机制（2026-12-11）：补数段重算了 curve CSV、期权库补了新 IV，
+    # 行情帧一点没变，只有帧指纹的话会一直命中旧结果 —— 「补了数据值还是旧的」。
+    # 返回**浅拷贝**：调用方拿到的是自己的表，往上面加列 / 改 attrs 都不会污染
+    # 缓存（pandas 3 的 CoW 保证写入即分裂）。
     key = (str(symbol), str(exchange), str(period), str(curve_source),
-           str(aux_dir), _frame_stamp(df))
+           str(aux_dir), _frame_stamp(df),
+           _aux_files_stamp(str(symbol), str(exchange), str(curve_source)))
     hit = _attach_cache.get(key)
     if hit is not None:
         # 命中也算一次使用：挪到队尾，别让热的那份被冷品种挤掉
@@ -560,17 +643,64 @@ def _daily_snapshot(part: pd.DataFrame, day: pd.Series, cols: list[str],
 
 
 def _join_day_snapshot(out: pd.DataFrame, part: pd.DataFrame,
-                       day: pd.Series) -> pd.DataFrame:
-    """日频衍生列 → 每根 bar 用「上一个交易日」的快照。"""
+                       day: pd.Series, fill_gaps: bool = False) -> pd.DataFrame:
+    """日频衍生列 → 每根 bar 用「上一个交易日」的快照。
+
+    🔴 列判据必须是「**不在** 或 **有洞**」（2026-12-11，查看回测补数段
+    展期 / 期权因子全 NaN 的根因）：
+
+        cols = [... if c not in out.columns or out[c].isna().any()]
+
+    原来只判 `c not in out.columns`，而查看回测是把「库尾 300 根 + 补数段」
+    用 `pd.concat` 拼起来再挂 aux 的 —— concat 会**对齐列**，`out` 里已经有
+    全部 32 个 curve 列（库尾那份带过来的），于是每一列都被判成「已存在」⇒
+    一列都不铺 ⇒ 补数段那几根永远是 NaN（NI 的「展期变化 OI6」、JD 的
+    「看跌看涨持仓比」）。
+
+    ⚠️ 必须是 `isna().any()` 不是 `isna().all()`：拼完之后**只有尾部几行是
+    NaN**（库尾 300 行有值），`all()` 会是 False、照样跳过。
+
+    🔴 **`fill_gaps` 只给分钟路径开**（2026-12-11 血的教训）：
+    日线走 `attach()`，它的口径是「**同日** join」—— 当天衍生文件没有这一行，
+    那根 bar 就该是 NaN（快照当天收盘后才出）。而 `_daily_snapshot` 是
+    「**隔日**」口径（整体 `shift(1)`）。把补洞逻辑套给日线，等于把前一天的
+    值填进「本来该空着」的那一天 —— 实测 `P` 日线 `c1_close` 差 2348，
+    自检「衍生列的周期口径」直接红。所以：
+      · 日线（`fill_gaps=False`）：列不存在就 join，有洞**不补**；
+      · 分钟（`fill_gaps=True`）：补数段那几行要靠它，只补空格、不覆盖已有值。
+    """
     if part.empty:
         return out
     # 分钟表动辄十几万行，合约代码（c1_code 之类）是字符串列，因子用不到，
     # 铺到每根 bar 上只是白占几十 MB
     cols = [c for c in part.columns
-            if c not in out.columns and pd.api.types.is_numeric_dtype(part[c])]
+            if pd.api.types.is_numeric_dtype(part[c])
+            and (c not in out.columns
+                 or (fill_gaps and bool(out[c].isna().any())))]
     if not cols:
         return out
-    return out.join(_daily_snapshot(part, day, cols, out.index))
+    if not fill_gaps:
+        # 日线：保持原来的「同日左连接」，最后一根没有快照就是 NaN
+        return out.join(_daily_snapshot(part, day, cols, out.index))
+    snap = _daily_snapshot(part, day, cols, out.index)
+    # 🔴 **不能就地改 `out`**（2026-12-11 血案）：`attach_intraday()` 里
+    # `out = df` 是同一个对象，直接 `out[c] = ...` 等于把衍生列**写进调用方的
+    # 行情表**。之后同一份 `df` 再走别的口径（比如自检里先 `attach_intraday`
+    # 再 `attach_for_period`），`c not in out.columns` 全变 False ⇒ 沿用上一次
+    # 补过洞的值 ⇒ 「日线口径」那条断言红，而且**谁的先跑谁说话**。
+    # 这里统一走 `join` 产出新表（join 天然不共享内存）。
+    add = pd.DataFrame(index=out.index)
+    for c in cols:
+        if c not in snap.columns:
+            continue
+        if c in out.columns:
+            base = out[c]
+            add[c] = base.where(base.notna(), snap[c])
+        else:
+            add[c] = snap[c]
+    if not len(add.columns):
+        return out
+    return pd.concat([out, add], axis=1)
 
 
 def _join_bar_asof(out: pd.DataFrame, part: pd.DataFrame,

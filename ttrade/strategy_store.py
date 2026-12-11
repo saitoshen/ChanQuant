@@ -444,8 +444,25 @@ class StrategyConfig:
         库里 19 个品种的策略一加载就变回单品种，再存一遍就把 19 个彻底覆盖掉了。
 
         两个都是空的才是单品种，用 `key()` 那一个。
+
+        🔴 **`multi_symbols` 只有 1 个时不算多品种**（2026-12-11 用户现场）：
+        「加载策略的时候，如果策略的参数同时有标的框保存的标的品种参数，和多品种
+        回测选项里头的 1 个品种参数，现在实盘策略加载引擎会选多品种回测选项里头
+        的 1 个品种参数，这个不对 …… 多品种框里头的品种数目超过 1 个，才用多品种
+        框里头的多品种参数」。
+
+        根因就是这里：`multi_symbols` **无条件优先**，哪怕只勾了 1 个也去覆盖
+        `key()`。而研究页的「多品种回测」勾选框很常见只勾 1 个用来试跑，一存就
+        把标的框那个品种顶掉了 —— 结果「调试用的是 IC，实盘加载成了别的品种」。
+
+        `cross_symbols` 早就有 `len >= 2` 这条判据（见下面那几行），
+        `multi_symbols` 却没跟上，两条路各写一套判据正是这类 bug 的温床。
+        现在两边**同一个判据**：≥2 才算「一批品种」，1 个就退回 `key()`。
         """
-        got = [s for s in (self.multi_symbols or []) if s]
+        multi = [s for s in (self.multi_symbols or []) if s]
+        # 只有 1 个 ⇒ 不当作多品种（用户 2026-12-11 钉死）。此时退回 `key()`，
+        # 也就是「标的框里保存的那个品种」
+        got = multi if len(multi) >= 2 else []
         if not got:
             # 老字段只在**真的是一批品种**时才认（≥2）。只勾过一个的老条目不算
             # 多品种 —— 拿那一个替换 `key()` 等于悄悄换了标的，宁可维持原样
@@ -1004,6 +1021,108 @@ def load_library() -> list[StrategyConfig]:
     """用户自己的策略库。**不含内置模板** —— 这个函数的返回值会被拿去存盘、
     删除，混进模板就是往用户的 json 里写一堆只读条目。"""
     return _load_list(LIB_FILE)
+
+
+#: 板块分组顺序（L1 大类）。和 `futures.SECTOR_MAP` 的键一致，另外加一个
+#: 「金融 / 股指」—— 股指期货（IF/IC/IM/IH）和国债（T/TF/TS/TL）在中金所，
+#: `SECTOR_MAP` 里归「金融」，这里保持同一个名字。
+SECTOR_ORDER = ["股指", "国债", "贵金属", "有色", "黑色", "能源", "化工",
+                "农产品", "新能源", "航运"]
+
+SECTOR_MIXED = "混合板块"
+SECTOR_NONE = "其他"
+
+
+def sector_of_symbol(symbol: str, exchange: str = "") -> str:
+    """品种 → L1 板块。认不出返回空串（调用方决定归到哪一组）。
+
+    🔴 **不新建一张板块表**：`futures.SECTOR_MAP` 已经是权威答案（9 大类，
+    `skills/sector.py` 的板块指数 / 联动分析全走它）。界面再抄一份，改一处忘
+    一处正是这个项目的第一类 bug。
+
+    🔴 中金所单独处理：`SECTOR_MAP` 把 IF/IC/T/TF 都塞进「金融」，但交易员找
+    策略时「股指」和「国债」是两回事（一个看宏观风险偏好、一个看利率），
+    混在一组里等于没分类。
+    """
+    s = str(symbol or "").strip().upper()
+    if not s:
+        return ""
+    ex = str(exchange or "").strip().upper()
+    # 中金所：按品种前缀拆成「股指」和「国债」
+    if ex == "CFFEX" or s in ("IF", "IC", "IM", "IH", "T", "TF", "TS", "TL"):
+        prefix = s[:2]
+        if prefix in ("IF", "IC", "IM", "IH"):
+            return "股指"
+        if prefix in ("T", "TF", "TS", "TL"):
+            return "国债"
+    try:
+        from ttrade import futures
+
+        for name, members in (futures.SECTOR_MAP or {}).items():
+            # `SECTOR_MAP` 的值是**空格分隔的字符串**（`"AU AG PT PD"`），
+            # 不是列表 —— 早期版本是 list 吗？不是，一直是 str。这里两种都认，
+            # 免得哪天它换成 list 时这边静默返回空（那样所有策略都会掉进「其他」，
+            # 界面上看不出错，只是分组没了）。
+            pool = (members.split() if isinstance(members, str)
+                    else list(members or []))
+            if s in [str(m).upper() for m in pool]:
+                return str(name)
+    except Exception:                       # noqa: BLE001 - 认不出就当没有
+        pass
+    return ""
+
+
+def sector_of_config(cfg: "StrategyConfig") -> str:
+    """一条策略属于哪个板块 —— 加载策略时用来分组（2026-12-11 用户要求）。
+
+    | 情况 | 归到 |
+    |---|---|
+    | 单品种，认得出品种 | 那个品种的 L1 板块（`股指` / `黑色` / …） |
+    | 多品种 / 截面，全部同一个板块 | 那个板块（78 个化工品种 ⇒ `化工`） |
+    | 多品种 / 截面，跨了板块 | **`混合板块`** |
+    | 认不出来（新品种、空 symbol） | `其他` |
+
+    「混合板块」是用户点名要的：「多品种的策略，也可以按照混合板块」。
+
+    策略库本身**没有板块字段**（`StrategyConfig` 里没有），这里每次按标的现算 ——
+    存一份到 JSON 就等于多一份会过期的判据（改了品种不会跟着改）。
+
+    🔴 **`symbols` 里是 `RB_SHFE` 这种带交易所后缀的键**（见 `StrategyConfig.symbols`
+    的实现：它把 `symbol` 和 `exchange` 拼成 `key()` 的形状）。直接拿它查
+    `SECTOR_MAP` 永远查不到 —— 表里只有裸品种码。所以必须先拆掉后缀再认，
+    否则所有策略都会掉进「其他」分组，而且界面上看不出错，只是分组没了。
+    """
+    syms = [str(s).upper() for s in (cfg.symbols or []) if str(s).strip()]
+    ex = str(getattr(cfg, "exchange", "") or "")
+
+    def _bare(s: str) -> tuple[str, str]:
+        """`RB_SHFE` → ("RB", "SHFE")；已经是裸码就原样返回。"""
+        head, _, tail = s.rpartition("_")
+        if head and tail and len(tail) <= 6 and tail.isalpha():
+            return head, tail
+        return s, ""
+
+    if not syms:
+        return SECTOR_NONE
+    if len(syms) == 1:
+        bare, ex2 = _bare(syms[0])
+        return sector_of_symbol(bare, ex2 or ex) or SECTOR_NONE
+    found = {sector_of_symbol(*_bare(s)) for s in syms}
+    found.discard("")
+    if not found:
+        return SECTOR_NONE
+    if len(found) == 1:
+        return found.pop()
+    return SECTOR_MIXED
+
+
+def sector_sort_key(sector: str) -> tuple:
+    """板块的显示顺序：`SECTOR_ORDER` 里的按表排，其余（混合 / 其他）排最后。"""
+    s = str(sector or "")
+    try:
+        return (0, SECTOR_ORDER.index(s))
+    except ValueError:
+        return (1, 0 if s == SECTOR_MIXED else 1)
 
 
 def is_template(sid: str) -> bool:

@@ -286,9 +286,11 @@ class HubSet:
         return hub
 
     def place(self, symbol: str, direction: str, offset: str, volume: int,
-              limit_price: float | None = None, account: str = "") -> str:
+              limit_price: float | None = None, account: str = "",
+              source: str = "手动下单") -> str:
         return self._owner(account).place(symbol, direction, offset, volume,
-                                         limit_price, account=account)
+                                         limit_price, account=account,
+                                         source=source)
 
     def cancel(self, order_id: str, account: str = "") -> None:
         self._owner(account).cancel(order_id, account=account)
@@ -365,6 +367,13 @@ class LiveWorker(QObject):
         self._queue.put(fn)
 
     def stop(self) -> None:
+        """请求停止。**立刻**生效，不等当前这轮 `wait()` 自然返回。
+
+        🔴 2026-12-11 用户：「关闭实时后，其实就没有必要去等待订阅的返回结果了」。
+        原来只置 `_stop`，主循环卡在 `hub.wait(0.8)` 里就要再等最多 0.8 秒；
+        订了期权因子时 hub 有 2 路，最坏 1.6 秒才退出。配合主循环里
+        「进 wait 之前先判 `_stop`」，点击到退出最多还差当前这一轮 wait。
+        """
         self._stop = True
 
     # ---- 线程内 ----
@@ -390,9 +399,43 @@ class LiveWorker(QObject):
 
     def _run(self) -> None:
         groups = group_specs(self.spec)
-        # 纯行情会话（specs 为空）：只有天勤那一路
+        # 纯行情会话（specs 为空）：只有天勤那一路。
+        #
+        # 🔴 **不能真的传空 specs**（2026-12-10 用户：研究页启动实时还出现
+        # 「连接天勤」，不该再开一条）。`hubreg.acquire()` 第 112 行写着
+        # `if spec is None: return factory()` —— 空 specs 直接**绕过会话注册表**
+        # 造一条新的 `LiveHub`，于是研究页每点一次「启动实时」就多登一条天勤，
+        # 和 `MarketFeed` / 组合页那条完全不相干。
+        #
+        # 改成先问 `MarketFeed` 用的是哪个账户（`pick_account`，同一套挑法），
+        # 拿着这个 spec 走注册表：那条会话已经在跑就直接加引用复用，
+        # 没在跑才真登录 —— 和交易页、组合页是同一条。
         if not groups:
-            groups = {"tq": []}
+            spec = None
+            try:
+                # 🔴 和 `MarketFeed` **取同一个账户**：它建通道时走的是
+                # `pick_account(key, settings["accounts"][key])`（见
+                # `market_feed.py` 第 604 / 687 行）。这里少传那个账户名的话，
+                # 用户在「行情源配置」里显式指定了账户时两边会挑到不同的人
+                # ⇒ `hubreg` 键不同 ⇒ 还是两条连接，等于没修
+                from ttrade.market_feed import load_settings, pick_account
+
+                src = "tq"
+                try:
+                    want = load_settings()
+                    src = str(want.get("source") or "tq")
+                    if src not in ("tq",):
+                        src = "tq"         # 纯行情会话只走天勤（柜台没历史）
+                    names = dict(want.get("accounts") or {})
+                except Exception:          # noqa: BLE001
+                    names = {}
+                spec = pick_account(src, names.get(src, ""))
+            except Exception:            # noqa: BLE001 - 挑不出来就退回老路
+                spec = None
+            groups = {"tq": [spec] if spec is not None else []}
+            self._pure_feed = True
+        else:
+            self._pure_feed = False
 
         if self.need_history:
             # 🔴 补历史**永远走天勤**（2026-11-30 用户）：行情源选 CTP / 融航
@@ -405,7 +448,8 @@ class LiveWorker(QObject):
                 from ttrade.tqfetch import update_main
 
                 self.log.emit("正在补齐本地历史…")
-                n = update_main(self.symbol, self.exchange, self.period)
+                n = update_main(self.symbol, self.exchange, self.period,
+                                who="live")
                 self.log.emit(f"本地历史已补齐（本次写入 {n:,} 行）")
             except Exception as exc:  # noqa: BLE001
                 self.log.emit(f"补历史失败（{type(exc).__name__}: {exc}），继续连接")
@@ -439,6 +483,7 @@ class LiveWorker(QObject):
         errors: dict = {}
         for name, specs in groups.items():
             label = BACKEND_LABELS.get(name, name)
+            pure = bool(getattr(self, "_pure_feed", False))
             hub = None
             try:
                 hub = make_hub(name, specs)
@@ -447,11 +492,21 @@ class LiveWorker(QObject):
                     # 用户以为这里又登了一次（账户表上的「已连接」也不会重复）。
                     # 🔴 必须真的 _alive 才这么说 —— 借用数 >1 也可能是一条
                     # 登录失败的僵尸会话，那样只会误导用户（11-26 反馈）。
-                    self.log.emit(f"{label} 复用组合页已连的会话，不再重复登录")
+                    if pure:
+                        # 纯行情（研究页 / 查看回测）：用户 2026-12-10 明确说
+                        # 「应该不需要再开一条天勤的连接了」。说清楚是共用，
+                        # 别让人以为又登了一次
+                        self.log.emit(f"{label} 共用既有行情连接（不新建登录）")
+                    else:
+                        self.log.emit(f"{label} 复用组合页已连的会话，不再重复登录")
                 elif hubreg.refs(hub) > 1:
                     # 同一账户被另一页借过，但那条会话没登上：这次 start() 会
                     # 真正去连（或撞失败冷却后给出「N 秒后可再试」）。
                     self.log.emit(f"{label} 已有引用但未登录，这次重新登录")
+                elif pure:
+                    # 第一条纯行情会话：全系统还没有可借的，只能真连一次。
+                    # 之后就归注册表管，其他页复用这一条
+                    self.log.emit(f"{label} 建立行情连接（全局唯一，之后共用）…")
                 else:
                     self.log.emit(f"正在连接{label}…")
                 hub.start()          # 幂等：复用已有会话时立刻返回
@@ -501,27 +556,55 @@ class LiveWorker(QObject):
             from ttrade import auxdata as AD, live_data as LD
 
             need = LD.needed_aux(self.period, self.aux_keys)
+            # 🔴 展期族里**只有** `roll_intraday` 需要盘中真实合约报价，其余
+            # 展期因子读日频快照就够（D-1 那一行已经在库里）。以前只要因子名以
+            # `roll_` 开头就订 c1/c2 —— 策略研究页「启动实时」时每个带展期因子
+            # 的策略都订一遍，白烧订阅名额和 CPU（2026-12-11 用户原文：
+            # 「展期因子日频够用了，但是这个策略还是去订阅真实合约，这是浪费了
+            # ……只有一个展期日内漂移的因子用到日内展期数据，这个要区分下」）。
+            want_curve = LD.need_live_curve(self.period, self.aux_keys)
+            if need.get("curve") and not want_curve:
+                need = dict(need)
+                need["curve"] = False
+            # 🔴 期权同理（2026-12-11 用户）：只有「不粗于 1h（含 1h）+ 1h 档没断更」才订。
+            # 日线级别的期权因子只下载重算；1h 档停更（退到 1d）也只下载。
+            want_opt = need.get("opt") and LD.need_live_opt_tier(
+                self.period, self.symbol, self.aux_keys)
+            if need.get("opt") and not want_opt:
+                need = dict(need)
+                need["opt"] = False
             if (LD.is_intraday(self.period) and AD.curve_source_of(self.period) == "tq"
                     and (need.get("curve") or need.get("opt"))):
                 watch = LD.watch_symbols(self.symbol, self.exchange, need,
                                          self.period, source="tq")
-                syms = watch["curve"] + watch["opt"]
+                syms = (watch["curve"] if want_curve else []) + \
+                       (list(watch["opt"]) if want_opt else [])
                 if syms:
                     hs.watch(syms)
                     live_aux = LD.LiveAux()
-                    live_aux.set_watch(syms, watch["curve"])
+                    live_aux.set_watch(syms, watch["curve"] if want_curve else [])
                     aux_state = (live_aux, need)
                     self.log.emit(
-                        f"已订阅 {len(watch['curve'])} 个真实合约 / "
-                        f"{len(watch['opt'])} 个期权合约，用于日内展期 / IV 现算")
+                        f"已订阅 {len(watch['curve']) if want_curve else 0} 个真实合约 / "
+                        f"{len(watch['opt']) if want_opt else 0} 个期权合约，"
+                        "用于日内展期 / IV 现算")
         except Exception as exc:                        # noqa: BLE001
             self.log.emit(f"日内衍生行情订阅失败（{type(exc).__name__}: {exc}）")
 
         last_bar = None
         last_state = 0.0
         last_snap = None
+        _bars_val, _bars_at = None, 0.0
+        last_aux = 0.0
         try:
             while not self._stop:
+                # 🔴 停止标志**进 wait 之前**再判一次（2026-12-11 用户：
+                # 「关闭实时后，其实就没有必要去等待订阅的返回结果了」）。
+                # 原来只在 wait 之后判 `if self._stop: break`，点了「关闭实时」
+                # 还得等这一轮 wait 返回（最多 0.8 秒 × hub 数）才退 —— 订阅多
+                # 的时候 wait 反而更快返回，但账户那一路没 tick 时就是干等。
+                if self._stop:
+                    break
                 for name in list(hs.hubs):
                     hub = hs.hubs.get(name)
                     if hub is None:
@@ -556,7 +639,18 @@ class LiveWorker(QObject):
                     except Exception as exc:  # noqa: BLE001
                         self.failed.emit(f"操作失败：{type(exc).__name__}: {exc}")
 
-                df = hs.bars()
+                # 🔴 `hs.bars()` 有 TTL 缓存（2026-12-11「切到研究页就卡」）：
+                # 订了期权因子的策略会额外订阅 **2 展期 + 24 期权 = 26 个合约**，
+                # 26 路 tick 每秒推几十上百条 ⇒ `hub.wait(0.8)` 几乎立刻返回，
+                # 这个 while 每秒转几十圈。而 `hs.bars()` 每次都要「源周期 serial
+                # → bars_from_serial → resample」整段拼一遍，K 线本身却不可能
+                # 每 10ms 变一次。0.3 秒内直接复用上一份。
+                _now_b = time.monotonic()
+                if (_bars_at and _now_b - _bars_at < 0.3):
+                    df = _bars_val
+                else:
+                    df = hs.bars()
+                    _bars_val, _bars_at = df, _now_b
                 sig = None if df is None or df.empty else (
                     df.index[-1], float(df["close"].iloc[-1]), len(df)
                 )
@@ -564,7 +658,13 @@ class LiveWorker(QObject):
                     last_bar = sig
                     self.bars.emit(df)
 
-                if aux_state is not None:
+                # 🔴 现算 IV 也要限频（2026-12-11）：26 个期权合约的 tick 每秒
+                # 上百条，这个 while 转几十圈；`la.snapshot()` 要做 BS 反解 + 汇总，
+                # 每圈算一遍纯属白烧。0.5 秒一轮足够 —— IV 不会在 500ms 内变成
+                # 另一个数，而界面上人眼也看不出更快。
+                _now_a = time.monotonic()
+                if aux_state is not None and _now_a - last_aux >= 0.5:
+                    last_aux = _now_a
                     la, la_need = aux_state
                     quotes = hs.watched_quotes()
                     if quotes:
@@ -586,6 +686,21 @@ class LiveWorker(QObject):
                     last_state = now
                     self.state.emit(hs.state())
         finally:
+            # 🔴 **先退订、再关连接**（2026-12-11 用户：「关闭实时后，其实就没有
+            # 必要去等待订阅的返回结果了」）。
+            #
+            # `hs.watch()` 给每个柜台各订一遍，期权因子策略一次订 **26 个合约**
+            # （2 展期 + 24 期权）。原来这里只 `hs.close()`：hub 在 `hubreg` 里
+            # 还有别的使用者（组合页 / 交易页）时**不会被真正关掉**，那 26 路
+            # 订阅就一直挂着 —— 每次 wait_update 都要为这几十个没人看的合约
+            # 走一遍回调，界面照样卡。
+            #
+            # `watch([])` 是幂等的：`want` 为空 ⇒ 把 `_watch` 里不在 want 的
+            # 全部 pop 掉，天勤那边随之退订。退订之后再 close，顺序不能反。
+            try:
+                hs.watch([])
+            except Exception:                           # noqa: BLE001
+                pass
             hs.close()
 
 
@@ -690,6 +805,14 @@ class LiveController(QObject):
     started = Signal(str)
     stopped = Signal()
     all_ready = Signal()            # 串行登录排完队（全部连上或失败）
+    #: **天勤那一户**就绪（行情源可用）。定时登录后启策略等的是它，不是
+    #: `all_ready`（2026-12-10 用户）：「只要天勤行情源的账户登录成功，就可以
+    #: 启动全部策略了，因为策略可能要用到天勤的行情源来补数据」。
+    #: 为什么不等 `all_ready`：CTP 三户串行登录能拖几分钟，而策略启动**不依赖**
+    #: CTP 就绪 —— 它只是"之后要下单"才用得到。等全部连上，用户看到的就是
+    #: 「账户都登录好了，策略却一条没起」。
+    #: 只发一次（同一批里天勤可能被多个入口触发 ready）。
+    feed_ready = Signal()
     order_sent = Signal(str)
     quote_got = Signal(object)      # 下单面板「填最新价」的回执（异步）
     sessions = Signal(object)       # 当前连着哪些账户（set[str]）
@@ -711,6 +834,8 @@ class LiveController(QObject):
         self._login_pend: list = []
         self._login_one = ""
         self._login_active = False
+        #: 这一批里天勤是否已经报过就绪（`feed_ready` 只发一次）
+        self._feed_ready_sent = False
         # 「这一批排完了」的延迟投递：这一拍里刚失败的会话可能还没摘掉，当场
         # 结算会把没连上的账户算成已连接。用**自家**的 QTimer（不是模块级
         # `QTimer.singleShot`）：控制器被回收时定时器跟着走，不会回调到野对象上
@@ -949,6 +1074,17 @@ class LiveController(QObject):
             # 老线程迟到的 ready：同名账户已经重登过一条新会话，别拿它的 key
             return
         sess.ready = True
+        # 天勤先就绪就先把策略拉起来（不等 CTP 串行登录排完）。
+        # 判据是**这个账户自己的 backend**，不是「当前选中的行情源」——
+        # 用户可能选 CTP 当行情源，但策略补历史仍然走天勤（见 `need_history`），
+        # 所以只要有一户天勤连上就够启动了。
+        try:
+            if (str(getattr(sess, "backend", "") or "") == "tq"
+                    and not self._feed_ready_sent):
+                self._feed_ready_sent = True
+                self.feed_ready.emit()
+        except Exception:                    # noqa: BLE001 - 发信号不该影响登录
+            pass
         self.key = key
         if key and key != self._emitted_key:
             self._emitted_key = key
@@ -1037,7 +1173,8 @@ class LiveController(QObject):
     # ---- 界面操作：全部排队给 worker ----
 
     def place(self, symbol: str, direction: str, offset: str, volume: int,
-              limit_price: float | None, account: str = "") -> bool:
+              limit_price: float | None, account: str = "",
+              source: str = "手动下单") -> bool:
         sess = self._session_for(account)
         if sess is None or sess.worker is None:
             self.failed.emit("还没连上柜台，无法下单")
@@ -1045,7 +1182,7 @@ class LiveController(QObject):
 
         def job(hub):
             oid = hub.place(symbol, direction, offset, volume, limit_price,
-                            account=account)
+                            account=account, source=source)
             self.order_sent.emit(oid)
 
         sess.worker.submit(job)

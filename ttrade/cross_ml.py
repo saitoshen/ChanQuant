@@ -65,6 +65,27 @@ def remove_artifact(sid: str) -> bool:
         return False
 
 
+def file_stamp(sid: str) -> str:
+    """产物**文件层面**的指纹：`"mtime_ns:size"`，没有文件时返回空串。
+
+    🔴 为什么除了 `_digest()` 还要这个（2026-12-10）：`_digest` 比的是
+    「配置和产物里记的那份配不配」，配置没动就永远相等 —— 于是**重训之后
+    同一个 sid 换了模型，实盘却还在用旧的那台预测器**，因为它挂在
+    `x.ml` 上，除了 `CrossLive` 重建没人去碰它。用户遇到的是「点了训练
+    模型，实盘还是老模型的信号」，只能重启。
+
+    这个指纹只认文件本身（mtime + size），重训写完产物 ⇒ 立刻变 ⇒
+    引擎重挂预测器。挂在 `state["cross"]["ml_id"]` 上，和别的截面状态
+    同生共死（见 `GroupState`）。
+    """
+    p = artifact_path(sid)
+    try:
+        st = os.stat(p)
+    except OSError:
+        return ""
+    return f"{int(st.st_mtime_ns)}:{int(st.st_size)}"
+
+
 def _digest(fcfg, keys: list[str], label_mode: str, symbols: list[str]) -> dict:
     """产物指纹：凡是会影响「这个模型还能不能用来给这一篮子打分」的都算。"""
     d = dict(MLA._cfg_digest(MLA._normalized(fcfg)))
@@ -262,6 +283,17 @@ class CrossMlPredictor:
         self.fcfg = art.fcfg
         if self.model is None or not self.keys or self.fcfg is None:
             raise ValueError("截面 ML 产物不完整（缺模型 / 特征列 / 训练配置）")
+        # 🔴 同一根 bar 只预测一次（2026-12-10）。`_cross_step` 会因为
+        # 「某条腿帧降级 / 行情没齐」而整个调仓重试，重试时这根 bar 的
+        # 帧尾**没变** —— 预测出来的分数是同一行，但模型一旦带上迟滞 /
+        # 平滑 / 内部缓冲（现在 `_cross_z` 是纯函数，将来若接状态机），
+        # 重复预测就是把同一根推两遍，和 `LivePredictor` 里
+        # `_state_idx` / `_pred_idx` 防的是同一件事。
+        #
+        # 缓存按**帧尾时间戳 + 品种集合**认，不是「算过就不算」：换了一根
+        # bar、或者篮子成分变了（加品种 / 换月），都必须真算。
+        self.last_id: tuple | None = None
+        self.last_panel: pd.DataFrame | None = None
 
     @property
     def age_days(self) -> float:
@@ -324,6 +356,19 @@ class CrossMlPredictor:
 
     def predict(self, frames: dict) -> pd.DataFrame:
         """给出这一根 bar 上的横截面 z-score（和回测分数同口径）。"""
+        # 🔴 幂等：同一根 bar（帧尾相同、品种集合相同）第二次调用直接复用
+        # 上一次的面板。理由见 `__init__` 里 `last_id` 的注释 —— 调仓重试
+        # 不该把同一根 bar 推两遍。返回的是**同一份对象的拷贝**，调用方
+        # 拿去乘权重也不会污染缓存。
+        idx_all = [f.index for f in (frames or {}).values()
+                   if f is not None and len(f)]
+        tail = None
+        if idx_all:
+            tail = max(p[-1] for p in idx_all if len(p))
+        ident = (str(tail), tuple(sorted(str(k) for k in (frames or {}))))
+        if self.last_id == ident and self.last_panel is not None:
+            return self.last_panel.copy()
+
         parts: dict[str, float] = {}
         for key, df in (frames or {}).items():
             if df is None or df.empty:
@@ -348,16 +393,17 @@ class CrossMlPredictor:
         # 这里不 import cross_live（它反过来会用本模块），自己取时间并集即可。
         # 注意别把上面装预测值的 `parts` 覆盖掉 —— 那会把一列 DatetimeIndex
         # 当成分数喂进 `_cross_z`，报出一个看起来毫不相干的 pandas 加法错。
-        idxs = [f.index for f in (frames or {}).values()
-                if f is not None and len(f)]
         idx = pd.DatetimeIndex([])
-        for p in idxs:
+        for p in idx_all:
             idx = idx.union(p) if len(idx) else pd.DatetimeIndex(p)
         idx = idx.sort_values()
         ts = idx[-1] if len(idx) else pd.Timestamp.now()
         panel = pd.Series(parts, name="pred").to_frame().T
         panel.index = pd.Index([ts])
-        return CX._cross_z(panel).dropna(how="all")
+        out = CX._cross_z(panel).dropna(how="all")
+        self.last_id = ident
+        self.last_panel = out
+        return out.copy()
 
 
 def check_artifact(cfg) -> str:
@@ -379,7 +425,12 @@ def check_artifact(cfg) -> str:
 
 
 def load_for_live(cfg) -> tuple[CrossMlPredictor | None, str]:
-    """给引擎用：加载产物并校验。失败时返回原因，由调用方决定怎么提示。"""
+    """给引擎用：加载产物并校验。失败时返回原因，由调用方决定怎么提示。
+
+    返回的 `(predictor, 说明)` 里，`说明` 是**新鲜度提示**（模型旧了）。
+    产物文件指纹请用 `file_stamp(cfg.sid)` —— 它和这个加载动作是分开的，
+    因为引擎要拿它判断「手上的预测器是不是还是这个文件对应的那一个」。
+    """
     why = check_artifact(cfg)
     if why:
         return None, why

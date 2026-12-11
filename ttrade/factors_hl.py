@@ -409,16 +409,39 @@ def f_vol_surge_5(df):
     return _safe_div(v, v.rolling(5, min_periods=5).mean())
 
 
-def f_vol_shrink(df):
-    """缩量信号：5 日均量低于 20 日均量的 60% 记 1。
+#: 缩量信号阈值：5 日均量 / 20 日均量的比值低于它就记 1。
+#:
+#: 🔴 2026-12-11 用户反馈「缩量短线这个因子阈值太严格了，作为量价因子总是发不出
+#: 信号」，实测确认：**0.6 在商品上只有 1.1%~2.4% 的触发率**（一天几千根 bar 里
+#: 几十根），基本等于常数，模型学不到东西。
+#:
+#:    品种/周期        0.6     0.7    0.75    0.8    0.9
+#:    JD 1h          1.8%    8.1%   13.8%  20.9%  38.4%
+#:    JD 1d          1.7%    5.4%    9.2%  14.9%  29.7%
+#:    RB 1h          1.1%    5.4%   10.1%  16.6%  34.5%
+#:    P  1d          1.1%    3.3%    5.9%  10.0%  25.6%
+#:    NI 1h          2.4%    8.9%   14.2%  21.2%  37.4%
+#:    MA 1h          1.6%    6.7%   11.5%  18.1%  34.9%
+#:    IC 5m          7.8%   18.1%   24.7%  31.6%  45.6%
+#:    IF 5m          8.4%   19.4%   25.8%  32.8%  46.7%
+#:
+#: 取 **0.75**：商品 1h/日线落在 6%~14%，股指 5m 约 25% —— 既足够让树模型/打分
+#: 学到「缩量」这个状态，又不至于把一半 bar 都标成缩量（0.9 那种就失去语义了）。
+#: 要再调就改这一个数，`f_vol_shrink` 和 `f_vol_price_diverge` 共用。
+VOL_SHRINK_TH = 0.75
 
-    阈值 0.6 是原项目拍的，不是拟合出来的 —— 换品种换周期都别指望它最优，
-    它的价值在于把「显著缩量」这种状态离散化，让树模型少切几刀。
+
+def f_vol_shrink(df):
+    """缩量信号：5 日均量低于 20 日均量的 `VOL_SHRINK_TH`（默认 0.75）记 1。
+
+    阈值历史：原项目拍的是 0.6，实测在商品上只有 1.1%~2.4% 的触发率，几乎恒 0，
+    「总是发不出信号」（2026-12-11 用户）。放宽到 0.75 的理由与实测表见
+    `VOL_SHRINK_TH` 上方的注释。
     """
     v = _vol(df)
     m5 = v.rolling(5, min_periods=5).mean()
     m20 = v.rolling(20, min_periods=20).mean()
-    return ((m5 < m20 * 0.6) & m20.notna() & m5.notna()).astype(float)
+    return ((m5 < m20 * VOL_SHRINK_TH) & m20.notna() & m5.notna()).astype(float)
 
 
 def f_atr_ratio(df):
@@ -457,7 +480,7 @@ def f_vol_price_diverge(df):
     v = _vol(df)
     m5 = v.rolling(5, min_periods=5).mean()
     m20 = v.rolling(20, min_periods=20).mean()
-    shrink = (m5 < m20 * 0.6) & m5.notna() & m20.notna()
+    shrink = (m5 < m20 * VOL_SHRINK_TH) & m5.notna() & m20.notna()
     return ((mom5 > 0.0) & shrink).astype(float)
 
 
@@ -632,7 +655,8 @@ def register_into(FACTORS, FactorSpec) -> int:
         ("vol_surge_5", "放量倍数 5", f_vol_surge_5, "量能",
          "当日量/5 日均量，vol_surge 的短基准版，不会被自己抬高。", 1),
         ("vol_shrink", "缩量信号", f_vol_shrink, "量能",
-         "5 日均量低于 20 日均量的 60% 记 1，显著缩量的离散化。", -1),
+         "5 日均量低于 20 日均量的 75% 记 1（2026-12-11 从 60% 放宽："
+         "原阈值在商品上只有 1~2% 触发率，几乎恒 0）。", -1),
         ("atr_ratio", "ATR 收缩比", f_atr_ratio, "量能",
          "MA5(TR)/MA20(TR)，<1 表示波动在收敛。", -1),
         ("range_ratio", "振幅收缩比", f_range_ratio, "量能",

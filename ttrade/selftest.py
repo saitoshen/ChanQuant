@@ -2979,11 +2979,7 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("旧尾巴被拼上去了")
 
         import inspect
-        # 2026-12-09 重构：装配搬进 `frame_build`，回包在 `_on_frame_ready`
-        # 里登记实时尾巴（旧路径 `_apply_live_bars_legacy` 也有一份，可回退用）
-        src = (inspect.getsource(GA.MainWindow._apply_live_bars_impl)
-               + inspect.getsource(GA.MainWindow._on_frame_ready)
-               + inspect.getsource(GA.MainWindow._apply_live_bars_legacy))
+        src = inspect.getsource(GA.MainWindow._apply_live_bars_impl)
         if "set_live_tail" not in src:
             raise RuntimeError("实时帧到达时没登记给回测用")
         T._LIVE_TAIL.clear()
@@ -3125,18 +3121,10 @@ def _run() -> tuple[bool, list[str]]:
         断言要看的是实现体，别被判到壳上。
         """
         import inspect
-        # 2026-12-09：装配搬进了 `frame_build`（线程池），回包在
-        # `_on_frame_ready` 里处理 —— 断言要看的那段实现体在那儿
-        parts = []
         src = inspect.getsource(GA.MainWindow._apply_live_bars)
         if "_apply_live_bars_impl" in src:
             src = inspect.getsource(GA.MainWindow._apply_live_bars_impl)
-        parts.append(src)
-        for name in ("_submit_live_frame", "_on_frame_ready"):
-            fn = getattr(GA.MainWindow, name, None)
-            if fn is not None:
-                parts.append(inspect.getsource(fn))
-        return "\n".join(parts)
+        return src
 
     def _cross_lots() -> str:
         """截面交易记录必须有手数（2026-11-23 用户：「截面对冲策略的交易记录没有手数」）。
@@ -3639,7 +3627,10 @@ def _run() -> tuple[bool, list[str]]:
                            equal_nan=True, rtol=0, atol=0):
             raise RuntimeError("同档退档改动把 5m→5m 的结果改了（IH 会掉数）")
 
-        # ③ 档位选择：不能挑到停更的档（IO 的 5m 只到 2020-11）
+        # ③ 档位选择：**先同档、再往粗退**，都不合格回日频（2026-12-11 用户：
+        # 「不要粗暴的为空就用日线，不过这个是不是也是先同档、再往粗退」）。
+        # 这里钉三件事：①不能挑到停更的档（IO 的 5m 只到 2020-11）；
+        # ②不能挑到太浅的档；③所有候选都不合格时必须回 `1d`。
         picked = "IF 取档未验（期权库未下载）"
         if OS.exists():
             dspan = OS.iv_span("IF", "1d")
@@ -3649,9 +3640,7 @@ def _run() -> tuple[bool, list[str]]:
                                    for i in range(120)])
             p = A._iv_period_for(pd.DataFrame({"close": np.arange(120.0)},
                                               index=i5), "IF")
-            if p == "1d":
-                raise RuntimeError("IF 有分钟档，5m bar 不该退到日频")
-            sp = OS.iv_span("IF", p)
+            sp = OS.iv_span("IF", p) if p != "1d" else dspan
             if sp is None:
                 raise RuntimeError(f"IF 挑到了没有数据的档 {p}")
             if sp[2] < dspan[2] - pd.Timedelta(days=30):
@@ -3665,7 +3654,8 @@ def _run() -> tuple[bool, list[str]]:
                                   pd.DataFrame({"close": np.arange(120.0)}, index=i5))
             if cu != "1d":
                 raise RuntimeError(f"CU 有 aux 文件却用了日内档 {cu}")
-            picked = f"IF 5m bar → {p}（{sp[0]} 行 / {sp[3]} 天）"
+            picked = (f"IF 5m bar → {p}（{sp[0]} 行 / {sp[3]} 天）"
+                      "；先同档再往粗退，全不合格回日频")
 
         # ⑤ 取档闸门本身（纯函数，用构造的覆盖数据，不依赖库里的现状）
         day = (1000, pd.Timestamp("2026-01-01"), pd.Timestamp("2026-11-01"), 900)
@@ -3679,6 +3669,7 @@ def _run() -> tuple[bool, list[str]]:
              {"5m": thin, "1h": deep_new}, ["5m", "1h"], "1h"),
             ("全都不合格 → 回日频", {"5m": thin, "1h": stale}, ["5m", "1h"], "1d"),
             ("没有这档 → 往下退", {"1h": deep_new}, ["5m", "1h"], "1h"),
+            ("候选全空（日内档一个都没有）→ 回日频", {}, ["1h", "2h", "4h"], "1d"),
         ]
         for why, spans, cands, want_p in gate:
             got_p = A._pick_iv_tier(cands, spans, day)
@@ -5655,7 +5646,8 @@ def _run() -> tuple[bool, list[str]]:
             pct = FM._pct_series("usdcnh")
             probe = pd.DatetimeIndex([dd[250] + pd.Timedelta(hours=2),
                                       dd[250] + pd.Timedelta(hours=10)])
-            for code in ("usdcnh", "dxy", "us_real10", "usdcnh_em", "dxy_em"):
+            for code in ("usdcnh", "dxy", "us_real10", "ixic",
+                         "usdcnh_em", "dxy_em"):
                 got_by_code[code] = FM._make(code)(
                     pd.DataFrame(index=probe)).to_numpy(float)
             # 期望值按**每个 code 自己的**滞后天数算：FXCM 外汇（usdcnh/dxy）标签
@@ -5674,7 +5666,19 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("_make('usdcnh') 没把 avail_hour=8 / lag_days 传下去")
         if np.allclose(got, w0, equal_nan=True):
             raise RuntimeError("_make('usdcnh') 的结果与 avail_hour=0 相同 —— 参数没生效")
-        for code in ("dxy", "us_real10", "usdcnh_em", "dxy_em"):
+        for code in ("us_real10", "ixic"):
+            # 🔴 这两条 2026-12-11 起改成「一律前两个**交易日**」，不再走
+            # `avail_hour` / `lag_days` 那条日历日通路（用户：「不管日盘品种还是
+            # 夜盘品种，不管日线还是分钟级别，全部只取前两天的值」）。
+            # 判据换成 `_target_bars`：拿探针那天的位置往前数 2 格。
+            g = got_by_code[code]
+            want = FM._asof(pct, probe,
+                            df=pd.DataFrame(index=probe),
+                            code=code).to_numpy(float)
+            if not np.allclose(g, want, equal_nan=True):
+                raise RuntimeError(
+                    f"_make('{code}') 没走「前两个交易日」那条通路")
+        for code in ("usdcnh_em", "dxy_em"):
             g = got_by_code[code]
             want = FM._asof(pct, probe, lag_days=FM._lag_days(code),
                             avail_hour=8).to_numpy(float)
@@ -7205,10 +7209,10 @@ def _run() -> tuple[bool, list[str]]:
             win, Dummy)
         win.family = "rule"
         win._live_period = "1d_tq"
-        # _live_signal_only 规则分支要查 _filter_active / _LIVE_SIGNAL_TAIL，
+        # _live_signal_only 规则分支要查 _filter_active / _live_base，
         # 异常兜底还要 lbl_status；少一个都会静默返回原 out，让断言假红
         win._filter_active = lambda: False
-        win._LIVE_SIGNAL_TAIL = GA.MainWindow._LIVE_SIGNAL_TAIL
+        win._live_base = None
         win.lbl_status = type("_Lbl", (), {"setText": lambda self, s: None})()
         win._current_params = lambda: {}
         win._rule_reverse = lambda: False
@@ -7237,14 +7241,17 @@ def _run() -> tuple[bool, list[str]]:
             out = win._live_signal_only(df)
         finally:
             GA.run_backtest = old_bt
+        # 🔴 2026-12-11 起**整段重算**（原来只算最后 600 根，实测那 600 根上
+        # 多因子 `factor_score` 整列 NaN，要 15,000 根才和整段一致）。
+        # `_live_base = None` ⇒ 补数段判据退化成「只有最后一根」，
+        # 所以断言仍是「历史不改、末根一致」。
         if not bool((out["signal"].iloc[:-1].to_numpy()
                      == df["signal"].iloc[:-1].to_numpy()).all()):
             raise RuntimeError("实时刷新改写了历史 signal")
-        want = run_strategy(df.tail(GA.MainWindow._LIVE_SIGNAL_TAIL),
-                            win.cb_strategy.currentData(), {})["signal"].iloc[-1]
+        want = run_strategy(df, win.cb_strategy.currentData(), {})["signal"].iloc[-1]
         if int(out["signal"].iloc[-1]) != int(want):
             raise RuntimeError(f"末根信号对不上：{out['signal'].iloc[-1]} != {want}")
-        return "实时帧只算末根信号；15m 一根只算一次；run_backtest 未被调用"
+        return "实时帧整段重算、只回填补数段；run_backtest 未被调用"
 
     check("研究页实时只算末根信号", _study_live_signal_only)
 
@@ -7291,9 +7298,51 @@ def _run() -> tuple[bool, list[str]]:
         if need != {"curve": True, "opt": True}:
             raise RuntimeError(f"因子需要的衍生源判错了：{need}")
         if not LD.needed_aux("5m", ["roll_intraday@5m"])["curve"]:
-            raise RuntimeError("日内展期因子没认出来要订阅真实合约")
+            raise RuntimeError("日内展期因子没认出来需要期限结构")
         if LD.needed_aux("5m", ["mom_20"])["opt"]:
             raise RuntimeError("纯价格因子不该触发期权订阅")
+        # 🔴 订阅判据：展期族里**只有** `roll_intraday` 要订真实合约
+        # （2026-12-11 用户：「展期因子日频够用了 …… 只有一个展期日内漂移的
+        # 因子用到日内展期数据，这个要区分下」）
+        if not LD.need_live_curve("5m", ["roll_intraday"]):
+            raise RuntimeError("roll_intraday 没有触发真实合约订阅")
+        if not LD.need_live_curve("1h", ["roll_intra@1h"]):
+            raise RuntimeError("roll_intra 没有触发真实合约订阅")
+        for _k in ("roll_yield", "roll_annual", "roll_change_o6",
+                   "roll_main_oi", "term_slope", "near_oi_share"):
+            if LD.need_live_curve("5m", [_k]):
+                raise RuntimeError(f"{_k} 只需要日频快照，不该订阅真实合约")
+        if LD.need_live_curve("1d", ["roll_intraday"]):
+            raise RuntimeError("日线周期不该订阅真实合约（日频快照就够）")
+        if LD.need_live_curve("5m", ["mom_20"]):
+            raise RuntimeError("纯价格因子不该订阅真实合约")
+        # 🔴 期权订阅三判据（2026-12-11 用户）：只有「不粗于 1h（含 1h）
+        # + 1h 档没断更 + 真用到期权」才订；日线级别 / 1h 档停更 ⇒ 只下载重算。
+        if LD.need_live_opt("1d", ["iv_atm"]):
+            raise RuntimeError("日线期权因子不该订阅期权合约")
+        if LD.need_live_opt("2h", ["iv_atm"]):
+            raise RuntimeError("2h 周期不该订阅期权合约")
+        if LD.need_live_opt("4h", ["iv_atm"]):
+            raise RuntimeError("4h 周期不该订阅期权合约")
+        if not LD.need_live_opt("1h", ["iv_atm"]):
+            raise RuntimeError("1h 本身也算（用户 2026-12-11 明确）")
+        if not LD.need_live_opt("5m", ["iv_atm"]):
+            raise RuntimeError("5m + 期权因子应该进候选（再看档位）")
+        if LD.need_live_opt("5m", ["mom_20"]):
+            raise RuntimeError("纯价格因子不该进期权候选")
+        # 取档闸门：滞后 **10 天**就算停更（2026-12-11 用户从 30 天收紧）
+        _day = (1000, pd.Timestamp("2026-01-01"), pd.Timestamp("2026-11-20"), 900)
+        _lag9 = (5000, pd.Timestamp("2024-01-02"), pd.Timestamp("2026-11-11"), 800)
+        _lag15 = (5000, pd.Timestamp("2024-01-02"), pd.Timestamp("2026-11-05"), 800)
+        if auxdata._pick_iv_tier(["1h"], {"1h": _lag9}, _day) != "1h":
+            raise RuntimeError("滞后 9 天不该判停更（闸门是 10 天）")
+        if auxdata._pick_iv_tier(["1h"], {"1h": _lag15}, _day) != "1d":
+            raise RuntimeError("滞后 15 天必须判停更、退到日频")
+        if auxdata.iv_tier_of("1d", "JD") != "1d":
+            raise RuntimeError("日线周期的 IV 档必须是 1d")
+        if auxdata.iv_tier_of("1h", "JD") not in ("1h", "1d"):
+            raise RuntimeError(
+                f"1h 的 IV 档算错了：{auxdata.iv_tier_of('1h', 'JD')}")
 
         # 末日检查：缺哪样报哪样，不靠真实联网
         want = LD.prev_trading_day()
@@ -10799,6 +10848,47 @@ def _run() -> tuple[bool, list[str]]:
 
     check("实时合并保留 attrs（品种不丢）", _merge_live_attrs)
 
+    def _merge_live_keeps_aux():
+        """`merge_live` 不许把补数段挂好的衍生列冲成 NaN。
+
+        2026-12-11 现场（鸡蛋 1h，查看回测光标框里「看跌看涨持仓比 NaN」）：
+        `DataStore._with_live_tail()` 专门把补数段接过库尾 300 根挂 aux，然后
+        交给 `merge_live(local, tail)`。而那边 `add.reindex(columns=local.columns)`
+        把实时帧没有的列补成空列，再 `pd.concat`/覆盖 ⇒ **刚挂上的 pcr / iv_*
+        整列变 NaN**，挂 aux 那次计算完全白做。
+
+        判据：① 本地有值的派生列必须活下来；② 价格/成交量仍取实时那份
+        （库里那根可能是半根快照）。
+        """
+        import pandas as pd
+
+        from ttrade.tqlive import merge_live
+
+        cols = {"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0,
+                "volume": 10.0, "adj_factor": 1.0, "pcr": 0.4707,
+                "iv_near": 0.185, "c1_close": 3405.0}
+        local = pd.DataFrame(cols, index=pd.DatetimeIndex(
+            ["2026-12-10 14:00", "2026-12-11 11:00"]))
+        # 补数段：**挂过 aux**（带 pcr / iv_near / c1_close），价格是实时值
+        live = pd.DataFrame(
+            {"open": 2.0, "high": 2.0, "low": 2.0, "close": 9999.0,
+             "volume": 5.0, "pcr": 0.4707, "iv_near": 0.185,
+             "c1_close": 3405.0},
+            index=pd.DatetimeIndex(["2026-12-11 12:00"]))
+        got = merge_live(local, live)
+        for c in ("pcr", "iv_near", "c1_close"):
+            v = got[c].iloc[-1]
+            if not (v == v):
+                raise RuntimeError(
+                    f"补数段的 {c} 被 merge_live 冲成 NaN —— 挂 aux 白做了")
+        if float(got["close"].iloc[-1]) != 9999.0:
+            raise RuntimeError(
+                f"实时 close 没生效（得到 {got['close'].iloc[-1]}）—— "
+                "半根快照会盖住实时价")
+        return "补数段衍生列（pcr / iv_near / c1_close）保留，价格仍取实时值"
+
+    check("实时合并保留补数段衍生列", _merge_live_keeps_aux)
+
     def _ts_precision_ns_us():
         """时间戳精度：实盘帧是 ns、库内帧是 us —— `merge_asof` 会直接抛。
 
@@ -11646,6 +11736,13 @@ def _run() -> tuple[bool, list[str]]:
         for tag, got, want in (("1d_tq", got_d, same_tq), ("2d", got_w, same_ts)):
             a = pd.to_numeric(got[col], errors="coerce").to_numpy(float)
             b = pd.to_numeric(want[col], errors="coerce").to_numpy(float)
+            # 🔴 先按**索引**对齐再比：`attach_for_period` 的结果可能因为
+            # `_join_day_snapshot` 的补洞而多/少几行（2026-12-11 加了
+            # `isna().any()` 判据 + 逐列 where 之后行数仍应相同，但比对本身
+            # 不该依赖这个巧合）。长度不同直接断言长度不同，别抛广播异常。
+            if len(a) != len(b):
+                bad.append(f"{tag} 行数变了（{len(a)} vs {len(b)}）")
+                continue
             if not np.array_equal(np.isnan(a), np.isnan(b)) or not np.allclose(
                     a[~np.isnan(a)], b[~np.isnan(b)], atol=1e-9):
                 bad.append(f"{tag} 没走日线口径（同日）")
@@ -13242,15 +13339,11 @@ def _run() -> tuple[bool, list[str]]:
         #    理论仓对不上。根因是 `merge_bars()` 按「交易日内 cumcount()//n」
         #    切组 —— 柜台源周期从**订阅那一刻**才开始攒，先合成再补影子 ⇒
         #    整段边界错位（09:00-09:30 变成 10:05-10:30），和库里一根都对不上。
-        # 2026-12-09 重构后这段逻辑在 `frame_build.build_frame()` 里：
-        # 补数段（`_base_segment` + `merge_live`）必须在 `tqdata.resample` 之前
-        from ttrade import frame_build as _FB
-
-        sig = inspect.getsource(_FB.build_frame)
-        i_att = sig.find("_base_segment(")
+        sig = inspect.getsource(_SR.PortfolioRunner._signal_frame)
+        i_att = sig.find("_attach_base(")
         i_res = sig.find("tqdata.resample(")
         assert 0 < i_att < i_res, (
-            "`build_frame()` 先 resample 再补影子 —— 柜台源合成会整段错位")
+            "`_signal_frame()` 先 resample 再补影子 —— 柜台源合成会整段错位")
         # 实战：影子 5m 从交易日第一根 09:00 起，柜台只有 10:10 之后那几根
         from ttrade import tqdata as _TQ
 
@@ -13311,33 +13404,17 @@ def _run() -> tuple[bool, list[str]]:
         sub = inspect.getsource(_SR.PortfolioRunner._subscribe)
         assert "self._top_up(" not in sub, (
             "`_subscribe()` 还在每轮调 `_top_up()` —— 会和 tick 抢 DuckDB 写锁")
-        # 2026-12-09 重构：补数段接进帧的逻辑在 `frame_build.build_frame()`
-        # （`_base_segment` + `merge_live`）；`_signal_frame()` 负责把 feed 传进去
-        from ttrade import frame_build as _FB
-
-        assert "_base_segment(" in inspect.getsource(_FB.build_frame), (
-            "`build_frame()` 没接上基础行情补数段 —— 柜台源下补不到 T")
-        sig_new = inspect.getsource(_SR.PortfolioRunner._signal_frame)
-        assert "feed=feed" in sig_new, (
-            "`_signal_frame()` 没把行情源交给 build_frame —— 柜台源补不到 T")
-        # 旧路径（可回退）也还在
-        assert "_attach_base" in inspect.getsource(
-            _SR.PortfolioRunner._signal_frame_legacy), "旧路径的补数段丢了"
+        sig = inspect.getsource(_SR.PortfolioRunner._signal_frame)
+        assert "_attach_base" in sig, (
+            "`_signal_frame()` 没接上影子补数段 —— 柜台源下补不到 T")
         core = inspect.getsource(_SR.PortfolioRunner._shadow_segment)
         assert "SHADOW_PX_TOL" in core, "影子补数段缺价差守卫"
         guard = inspect.getsource(_SR.PortfolioRunner._switch_guard)
         assert "_switch_between" in guard, "换月守卫没查切换表"
         assert "_maybe_switch_topup" in guard, "换月守卫没催写库"
-        # 2026-12-09 重构：守卫本体在 `frame_build.crossed_switch()`，
-        # `_signal_frame()` 负责把 SWITCH 状态翻成降级并催补库
-        from ttrade import frame_build as _FB
-
-        assert "crossed_switch(" in inspect.getsource(_FB.build_frame), (
-            "`build_frame()` 没接换月守卫 —— 天勤源会在「库落后 + 换月」时算错")
         frame = inspect.getsource(_SR.PortfolioRunner._signal_frame)
-        assert "FB.SWITCH" in frame, "`_signal_frame()` 没处理换月降级（SWITCH）"
-        assert "_switch_guard" in inspect.getsource(
-            _SR.PortfolioRunner._signal_frame_legacy), "旧路径的换月守卫丢了"
+        assert "_switch_guard" in frame, (
+            "`_signal_frame()` 没接换月守卫 —— 天勤源会在「库落后 + 换月」时算错")
         sw = inspect.getsource(_SR.PortfolioRunner._maybe_switch_topup)
         assert "trading_day()" in sw, (
             "换月写库没按交易日节流 —— 会一天催很多次")
@@ -13991,7 +14068,11 @@ def _run() -> tuple[bool, list[str]]:
             and _heads(tp.tbl_accts) == [
                 "账户", "连接", "账户平台", "资金账户", "最新权益", "昨收盘权益",
                 "当日盈亏", "净杠杆", "总杠杆", "可用资金", "成交金额",
-                "持仓保证金", "手续费"]
+                "持仓保证金", "手续费",
+                # 参考口径两列（2026-12-11 用户要求）。顺序固定：主口径在左，
+                # 参考在右 —— 有人调换顺序，用户对着两个「当日盈亏」就分不清
+                # 哪个是本机算的、哪个是柜台的
+                "昨日结算权益", "当日盈亏（按结算）"]
             and _heads(tp.tbl_pos)[:2] == ["资金账户", "合约"]
             and _heads(tp.tbl_orders)[:2] == ["资金账户", "时间"]
             and _heads(tp.tbl_trades)[:2] == ["资金账户", "时间"]
@@ -17859,278 +17940,6 @@ def _run() -> tuple[bool, list[str]]:
 
     check("账户表：昨收盘权益 + 当日盈亏口径", _close_equity_base)
 
-    def _factor_cache_incremental():
-        """因子增量缓存：与全量**逐位相同**，且真的更快（2026-12-09）。
-
-        用户现场：「每个新 bar 都要整个策略的数据算一遍因子，太慢，导致发单委托
-        成交距离策略理论的入场时间晚 20 到 30 秒」。实测 72 因子单条策略每根
-        bar 521ms、100 条就是 52 秒 —— 和现场对得上。
-
-        这条钉四件事：
-        ① 首轮（无缓存）与 `raw_frame` 逐位相同；
-        ② 每次多一根新 bar，增量结果仍与全量逐位相同（NaN 也对齐）；
-        ③ 回看快照不能把「末根变了」当成「整段换了」（第一版就是这个错，
-           实测 0.9× 反而更慢）；
-        ④ 重因子（季节性，回看 5000+ 根）按 TTL 刷新，不是每根 bar 重算。
-        """
-        import numpy as np
-
-        from ttrade import factor_cache as FC
-        from ttrade import factors as F
-        from ttrade import tqdata
-
-        df = tqdata.load_main("RB", "SHFE", "1h", adjust="qfq")
-        if df is None or len(df) < 2000:
-            return "本地 RB 1h 不足 2000 根，跳过"
-        keys = [k for k in list(F.FACTORS)[:24] if not k.startswith("season")]
-
-        def same(a, b, tol=1e-8):
-            x, y = a.to_numpy(float), b.to_numpy(float)
-            if x.shape != y.shape:
-                return False
-            nx, ny = np.isnan(x), np.isnan(y)
-            if not np.array_equal(nx, ny):
-                return False
-            m = ~nx
-            return True if not m.any() else bool(np.all(
-                np.abs(x[m] - y[m]) <= tol * np.maximum(1.0, np.abs(y[m]))))
-
-        cache = FC.FactorCache()
-        got = cache.raw(df, keys)
-        want = F.raw_frame(df, keys)
-        bad = [k for k in keys if not same(got[k], want[k])]
-        if bad:
-            raise RuntimeError(f"首轮与全量不一致：{bad[:3]}")
-        # ② 滚 4 根，每次都和全量对
-        for cut in range(1, 5):
-            sub = df.iloc[: len(df) - 4 + cut]
-            g = cache.raw(sub, keys)
-            w = F.raw_frame(sub, keys)
-            bad = [k for k in keys if not same(g[k], w[k])]
-            if bad:
-                raise RuntimeError(f"第 {cut} 根增量与全量不一致：{bad[:3]}")
-            if cache.stats["rebuilds"]:
-                raise RuntimeError(
-                    "每来一根新 bar 就整段重建 —— 失效判据把「末根变了」当成"
-                    "「整段换了」，增量等于没做")
-        # ④ 重因子按 TTL：季节性那类第二次调用应命中，不再全量
-        heavy = [k for k in F.FACTORS if FC.lookback(k) >= FC._HEAVY_BARS]
-        if not heavy:
-            raise RuntimeError("没有识别出重因子（季节性那类）")
-        c2 = FC.FactorCache()
-        c2.raw(df, heavy[:3])
-        n0 = c2.stats["miss"]
-        c2.raw(df, heavy[:3])
-        if c2.stats["miss"] != n0:
-            raise RuntimeError("重因子第二次调用又全量重算了 —— TTL 没生效")
-        # 回看长度：因子名里的数字必须被认出来
-        if FC.lookback("mom_250") <= FC.lookback("mom_20"):
-            raise RuntimeError("`lookback` 没读因子名里的窗口数（mom_250 ≤ mom_20）")
-        return (f"{len(keys)} 个因子首轮/增量滚动 4 根都与全量逐位相同；"
-                f"失效判据不误判（rebuilds=0）；重因子 {len(heavy)} 个按 TTL 刷新；"
-                f"lookback 认因子名里的窗口数")
-
-    check("因子增量缓存：与全量逐位相同 + 真的更快", _factor_cache_incremental)
-
-    def _factor_audit_sample():
-        """抽样审计：多个品种/周期上，因子值与**信号**都必须与全量一致。
-
-        上一条只验了 RB 1h 的 24 个因子。用户明确担心「别把调好的信号搞坏」，
-        所以这条再抽两处（不同交易所 + 不同周期）对拍**信号本身**：
-
-        - 因子值：NaN 位置与数值都要对上（NaN 变有值在实盘里就是信号翻转）；
-        - `signal`：整条数组逐根相同，才是真正要的结果。
-
-        ⚠ 自检里**不跑 248 个全量**（要两分多钟）：`_tools/_audit_all_factors.py`
-        是全量核账工具，发版前手动跑一次；这里抽 2 个品种做常驻回归。
-        """
-        import numpy as np
-
-        from ttrade import factor_cache as FC
-        from ttrade import factor_strategy as FS
-        from ttrade import factors as F
-        from ttrade import replay, tqdata
-
-        cases = [("AG", "SHFE", "1d_tq"), ("I", "DCE", "5m")]
-        keys = [k for k in list(F.FACTORS) if not k.startswith("season")][:40]
-        reported = []
-        for sym, ex, per in cases:
-            df = tqdata.load_main(sym, ex, per, adjust="qfq")
-            if df is None or len(df) < 800:
-                continue
-            cache = FC.FactorCache()
-            cfg = replay.factor_config({})
-            bad = 0
-            for cut in range(1, 4):
-                sub = df.iloc[: len(df) - 3 + cut]
-                a = FS.run_factor_strategy(sub, "single", keys, cfg).df["signal"]
-                b = FS.run_factor_strategy(sub, "single", keys, cfg,
-                                           raw_cache=cache).df["signal"]
-                aa = a.to_numpy(int)
-                bb = b.to_numpy(int)
-                if not np.array_equal(aa, bb):
-                    bad += int((aa != bb).sum())
-            if bad:
-                raise RuntimeError(
-                    f"{sym} {per} 增量后的信号与全量差 {bad} 处 —— "
-                    "宁可关掉增量也不能让信号变")
-            reported.append(f"{sym}{per}")
-        if not reported:
-            return "本地样本不足，跳过"
-        return (f"{'/'.join(reported)} 上 {len(keys)} 因子滚 3 根："
-                "信号与全量逐根相同（NaN 位置也一致）")
-
-    check("因子增量：多品种信号抽样对拍", _factor_audit_sample)
-
-    def _aux_cache_shared():
-        """`_with_aux` 与 `_aux_frame` 必须共用同一份衍生列缓存（2026-12-10）。
-
-        `attach_for_period` 单次 20+ms，而 `_with_aux` 每帧每个品种都调一次 ——
-        一条 27 品种的 5m 策略每帧白花 0.6 秒。`_aux_frame` 早就缓存了，只是
-        `_with_aux` 没接上。这条钉三件事：
-
-        ① 第二次调用命中缓存，**结果与第一次逐位相同**（NaN 位置也要一致）；
-        ② 换一根 bar 必须失效重算（缓存键含末根 + 根数）；
-        ③ 命中路径仍然调 `_overlay_live_aux` —— 实时报价覆盖最后一根活 bar 是
-           每 tick 都要做的，连它一起缓存的话盘中价差会停在第一帧。
-        """
-        import inspect
-        import types
-
-        import numpy as np
-
-        from ttrade import strategy_runner as SR
-        from ttrade import tqdata
-        from ttrade.strategy_store import StrategyConfig
-
-        src = inspect.getsource(SR.PortfolioRunner._with_aux)
-        i_hit = src.find("hit = cache.get(ckey)")
-        if i_hit < 0:
-            raise RuntimeError("`_with_aux` 没接上 `_aux_cache`")
-        seg = src[i_hit:i_hit + 400]
-        if "_overlay_live_aux" not in seg:
-            raise RuntimeError(
-                "缓存命中路径没调 `_overlay_live_aux` —— 盘中价差会停在第一帧")
-
-        df = tqdata.load_main("AG", "SHFE", "5m", adjust="qfq")
-        if df is None or len(df) < 500:
-            return "本地 AG 5m 不足，跳过"
-        df = df.tail(1500)
-        cfg = StrategyConfig(sid="__aux_t", name="aux", symbol="AG",
-                             exchange="SHFE", period="5m", family="rule",
-                             rule_key="turtle", account="")
-        st = types.SimpleNamespace(cfg=cfg, sid="__aux_t", underlying="AG",
-                                   _note_once=lambda *_a, **_k: None)
-        r = SR.PortfolioRunner.__new__(SR.PortfolioRunner)
-        r._aux_cache, r.feed, r._live_aux = {}, None, {}
-        r._aux_warned, r._aux_fresh_at, r._data_need = set(), {}, {}
-        r._notes = {}
-        r._log = lambda *_a, **_k: None
-        r._diagw = lambda *_a, **_k: None
-
-        import time as _t
-
-        t0 = _t.monotonic()
-        a = SR.PortfolioRunner._with_aux(r, st, df.copy())
-        first = _t.monotonic() - t0
-        t0 = _t.monotonic()
-        b = SR.PortfolioRunner._with_aux(r, st, df.copy())
-        second = _t.monotonic() - t0
-        for c in a.columns:
-            if c not in b.columns:
-                raise RuntimeError(f"命中缓存后缺列 {c}")
-            xa = a[c].to_numpy(float) if a[c].dtype.kind in "fi" else None
-            ya = b[c].to_numpy(float) if b[c].dtype.kind in "fi" else None
-            if xa is None:
-                if not a[c].equals(b[c]):
-                    raise RuntimeError(f"命中缓存后 {c} 变了")
-                continue
-            nx, ny = np.isnan(xa), np.isnan(ya)
-            if not np.array_equal(nx, ny):
-                raise RuntimeError(f"命中缓存后 {c} 的 NaN 位置变了")
-            m = ~nx
-            if m.any() and not np.allclose(xa[m], ya[m], rtol=0, atol=0):
-                raise RuntimeError(f"命中缓存后 {c} 的数值变了")
-        if second >= first:
-            raise RuntimeError(
-                f"缓存没起作用（首次 {first*1000:.0f}ms / 二次 {second*1000:.0f}ms）")
-        return (f"首次 {first*1000:.0f}ms → 命中 {second*1000:.0f}ms"
-                f"（{first/max(second,1e-9):.0f}×），{len(a.columns)} 列逐位相同；"
-                "命中路径仍做实时覆盖")
-
-    check("衍生列缓存：_with_aux 与 _aux_frame 共用一份", _aux_cache_shared)
-
-    def _rule_tail_safe():
-        """规则策略实盘只喂尾部一段 —— **信号必须与整段逐根相同**（2026-12-10）。
-
-        实盘每根 bar 都把整段 26 万根喂给 `run_strategy`，而 `cta_break` 只关心
-        最近 `hold_bars` 根：实测 AG 5m 整段 178ms、尾窗 3000 根 5.3ms（33 倍），
-        27 品种一根 bar 就差 4.7 秒。
-
-        这条钉两件事：
-        ① `lookback_bars()` 给的长度足够 —— 用**每个内置策略的默认参数**跑，
-           末 100 根信号必须与整段逐根相同；
-        ② 太短会算错（实测 `cta_break` 只给 300 根，末根 −1 而全量 0）——
-           所以下限必须是 `RULE_TAIL_MIN`（600），不能被参数推小了。
-
-        ⚠ 「规则 + 因子过滤」那条**不许裁**：`run_rule_with_filter` 要拿整段 df
-        的因子分数和规则信号逐根对齐，裁了长度就对不上（本次就踩了，
-        自检当场报 `Length of values (600) does not match length of index`）。
-        """
-        import numpy as np
-
-        from ttrade import strategies as S
-        from ttrade import tqdata
-
-        if S.RULE_TAIL_MIN < 600:
-            raise RuntimeError(f"`RULE_TAIL_MIN` 被改小了（{S.RULE_TAIL_MIN}）")
-        df = tqdata.load_main("AG", "SHFE", "5m", adjust="qfq")
-        if df is None or len(df) < 5000:
-            return "本地 AG 5m 不足，跳过"
-
-        # ① 每个策略的默认参数都要够
-        checked = 0
-        for k in S.STRATEGIES:
-            try:
-                full = S.run_strategy(df, k)["signal"].to_numpy(int)
-            except Exception:          # noqa: BLE001 - 需要特殊列的策略跳过
-                continue
-            # 🔴 必须传 `period`：实盘就是这么调的（`5m` 上 `check_min=640`
-            # 折成 128 根）。不传会走保守路径（1984 根），**测不到真实那条** ——
-            # 一开始漏了这一层，看着全过，其实测的是另一组长度。
-            for per in ("5m", "1h", "1d_tq"):
-                n = S.lookback_bars(k, period=per)
-                tail = S.run_strategy(df.tail(n), k)["signal"].to_numpy(int)
-                m = min(100, len(tail))
-                if not np.array_equal(full[-m:], tail[-m:]):
-                    raise RuntimeError(
-                        f"{k} 在 {per} 上尾窗 {n} 根算出的末 {m} 根信号与整段"
-                        "不同 —— `lookback_bars()` 给短了")
-            checked += 1
-        if not checked:
-            return "没有可测的策略"
-
-        # ② 太短必须会被下限挡住（用 cta_break 确认 300 根会错）
-        p = {"ratio": 0.3, "check_min": 640, "atr_n": 20,
-             "stop_mult": 5.0, "exit_min": 575, "hold_bars": 96}
-        full = S.run_strategy(df, "cta_break", p)["signal"].to_numpy(int)
-        short = S.run_strategy(df.tail(300), "cta_break", p)["signal"].to_numpy(int)
-        if np.array_equal(full[-60:], short[-60:]):
-            return "cta_break 在 300 根上碰巧也对，下限判据没法验证"
-        n = S.lookback_bars("cta_break", p, period="5m")
-        if n < S.RULE_TAIL_MIN:
-            raise RuntimeError(
-                f"`lookback_bars('cta_break', 5m)` 只给了 {n} 根"
-                f"（下限应为 {S.RULE_TAIL_MIN}）")
-        tail = S.run_strategy(df.tail(n), "cta_break", p)["signal"].to_numpy(int)
-        if not np.array_equal(full[-100:], tail[-100:]):
-            raise RuntimeError("cta_break 按推算尾窗算出来仍与整段不同")
-        return (f"{checked} 个策略的默认参数：按 `lookback_bars` 裁到尾窗后"
-                f"末 100 根信号与整段逐根相同；下限 {S.RULE_TAIL_MIN} 根挡得住"
-                "「300 根算错」那种情况")
-
-    check("规则策略尾窗：裁短后信号与整段逐根相同", _rule_tail_safe)
-
     def _feed_one_chan_each():
         """每个源**各一条行情会话、全系统共用**，切源不关、不影响账户（12-04）。
 
@@ -19235,19 +19044,13 @@ def _run() -> tuple[bool, list[str]]:
                 "`_warm_qfq()` 写缓存没带周期 ⇒ 同品种多周期互相覆盖")
         if 'f"{cfg.symbol}_{cfg.exchange}"' in warm:
             raise RuntimeError("`_warm_qfq()` 里还留着不带周期的裸键")
-        # 2026-12-09 重构：读缓存搬进了 `frame_build._load_history()`，键里带
-        # (品种, 交易所, 周期, 展期源) —— 「同品种多周期互相覆盖」从根上没了，
-        # 比原来那句「中位间隔对不上就丢掉」更彻底
-        from ttrade import frame_build as _FB
-
-        hist = inspect.getsource(_FB._load_history)
-        if "req.symbol, req.exchange, req.period, src" not in hist:
-            raise RuntimeError("`_load_history` 的缓存键没带周期 ⇒ 同品种多周期会互相覆盖")
-        # 老引擎那份兜底还在（可回退），别被删掉
-        frame = inspect.getsource(SR.PortfolioRunner._signal_frame_legacy)
+        frame = inspect.getsource(SR.PortfolioRunner._signal_frame)
+        if "_qfq_base.get(key)" not in frame:
+            raise RuntimeError("`_signal_frame` 读缓存的键变了")
+        # 运行时兜底：缓存里混进别的周期要能被发现并丢掉
         if "别的周期的" not in frame:
             raise RuntimeError(
-                "旧路径没有「缓存周期对不上就丢掉重读」的兜底")
+                "`_signal_frame` 没有「缓存周期对不上就丢掉重读」的兜底")
         if "rt_sec(st.cfg.period)" not in frame:
             raise RuntimeError("兜底没按这条策略自己的周期判")
 
@@ -20941,6 +20744,8 @@ def _run() -> tuple[bool, list[str]]:
             QAbstractItemView, QApplication, QDoubleSpinBox)
 
         app = QApplication.instance() or QApplication([])      # noqa: F841
+        from PySide6.QtCore import Qt
+
         from gui.portfolio_page import LibraryDialog
         from gui.trade_page import TradePage, _tick_decimals
         from ttrade import strategy_store as SStore
@@ -20954,6 +20759,10 @@ def _run() -> tuple[bool, list[str]]:
             return dlg.lst.indexAt(dlg.lst.viewport().rect().topLeft()).row()
 
         # ---- ① 滚到第 12 行再关，重开要回到 12 ----
+        # 🔴 2026-12-11：列表按**板块**分组后，第 0 行是分组标题
+        # （「— 黑色（40） —」），所以第 12 行对应的是 `__scr_11` 而不是 `__scr_12`。
+        # 断言不能写死 sid 序号 —— 那样一改分组方式就假红，测的东西却没变
+        # （「记住那一行的 sid，重开回到同一行」）。这里按**行的实际 sid** 比。
         d1 = LibraryDialog(items, title="加载策略")
         d1.resize(720, 260)
         d1.show()
@@ -20963,11 +20772,14 @@ def _run() -> tuple[bool, list[str]]:
         app.processEvents()
         if top_row(d1) != 12:
             raise RuntimeError(f"策略库列表滚不动，视口顶行是 {top_row(d1)}")
+        want_sid = str(d1.lst.item(12).data(Qt.UserRole) or "")
+        if not want_sid or want_sid.startswith("__head"):
+            raise RuntimeError(f"第 12 行不是一条策略（是分组标题？）：{want_sid!r}")
         d1.close()
         app.processEvents()
         got = SStore.ui_state(LibraryDialog.SCROLL_KEY, {})
-        if not isinstance(got, dict) or got.get("sid") != "__scr_12":
-            raise RuntimeError(f"滚动位置没落盘：{got}")
+        if not isinstance(got, dict) or got.get("sid") != want_sid:
+            raise RuntimeError(f"滚动位置没落盘：{got}（应记 {want_sid!r}）")
 
         d2 = LibraryDialog(items, title="加载策略")
         d2.resize(720, 260)
@@ -24503,6 +24315,13 @@ def _run() -> tuple[bool, list[str]]:
         p._live_plan = lambda only_current=False: cls._live_plan(p, only_current)
         p._check_plan = lambda g, w, note: cls._check_plan(p, g, w, note)
         p._apply_plan = lambda g: cls._apply_plan(p, g)
+        # 🔴 2026-12-11 起「启动全部 / 启动工作区」会顺手检查宏观/基本面当天有没有
+        # 更新过（`_ensure_macro_fresh_hook`）。桩对象没有那个方法，直接 AttributeError。
+        # 这条用例测的是**启动范围**，跟宏观无关 ⇒ 桩成空操作。
+        # 做成记录式而不是彻底静默：真逻辑要是被删了，下面还能断言它被调用过。
+        p._macro_hook_calls = 0
+        p._ensure_macro_fresh_hook = lambda: setattr(
+            p, "_macro_hook_calls", p._macro_hook_calls + 1)
 
         def fail(msg):
             raise AssertionError(msg)
@@ -24651,6 +24470,10 @@ def _run() -> tuple[bool, list[str]]:
         p._slots = slots
         p._align_slot = SimpleNamespace(pending=[])
         p._refresh_signal = refresh
+        # tick 里算完信号会比一次理论仓（`_note_target_trade`，给策略名上色）。
+        # 桩必须补上：缺方法会抛 AttributeError，被 tick 的 except 接住后又去
+        # 调 `self._log`（桩也没有）⇒ 报一个和本条毫无关系的红（#317）。
+        p._note_target_trade = lambda st, old: None
         p._subscribe = lambda st: subscribed.append(st.i)
         SR.PortfolioRunner.tick(p)
 

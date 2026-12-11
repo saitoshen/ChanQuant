@@ -91,6 +91,25 @@ SERIES: dict[str, tuple[str, str, str, str]] = {
     "us_y10":     ("美债 10 年", "D", "%", "tushare.us_tycr"),
     "us_10y2y":   ("美债 10Y−2Y", "D", "%", "派生：us_y10 − us_y2"),
     "us_real10":  ("美债实际 10 年", "D", "%", "treasury.real_yield"),
+    "us_real5":   ("美债实际 5 年", "D", "%", "treasury.real_yield"),
+    # 🔴 叫「10Y−5Y」不叫「10Y−2Y」：实际利率曲线**没有 2Y**
+    # （财政部 `daily_treasury_real_yield_curve` 与 Tushare `us_trycr` 都只有
+    #  5/7/10/20/30，2 年期 TIPS 是 2024 年才恢复发行的新品种，这张常期限表不覆盖；
+    #  FRED 也没有对应序列，`DFII2` 不存在）。名字必须诚实，否则以后看到
+    # 「实际 10Y−2Y」会去查 2Y 实际利率，查不到还以为是数据没补。
+    # 要真的 10Y−2Y 实际利差，得自己从 TIPS 逐券报价算，那是另一个工程。
+    "us_real10_5": ("美债实际 10Y−5Y", "D", "%",
+                    "派生：us_real10 − us_real5"),
+    "us_real30":  ("美债实际 30 年", "D", "%", "treasury.real_yield"),
+    # 实际利率曲线斜率的两端：10Y−5Y 是「中段陡平」，30Y−10Y 是「长端陡平」。
+    # 两条一起看才分得清「整条曲线在平移」还是「某一段单独变形」
+    # （2026-12-10 用户要求同时做这两条）。
+    "us_real30_10": ("美债实际 30Y−10Y", "D", "%",
+                     "派生：us_real30 − us_real10"),
+    # 美联储政策利率：纽约联储官方 API（FRED 连不上、Tushare 无此接口）
+    "us_fed_target": ("美联储目标利率中值", "D", "%",
+                      "nyfed.effr(targetRateFrom/To 中值)"),
+    "us_effr":       ("联邦基金有效利率 EFFR", "D", "%", "nyfed.effr"),
     "dxy":        ("美元指数", "D", "点", "eastmoney.UDI"),
     "usdcnh":     ("美元兑离岸人民币", "D", "元", "tushare.fx_daily"),
     "usdcnh_em":  ("美元兑离岸人民币·东财", "D", "元", "eastmoney.133.USDCNH"),
@@ -487,11 +506,47 @@ def fetch(code: str, api=None) -> pd.Series:
             return _em_pmi(DEFAULT_START)
         if code in _EM_FX:
             return _em_fx(code)
-        if code == "us_10y2y":
+        if code in ("us_10y2y", "us_real10_5", "us_real30_10"):
             # 派生序列不单独抓，由 update() 在最后合成
             return pd.Series(dtype=float)
         if code == "spx_vol20":
             return pd.Series(dtype=float)
+        if code in ("us_fed_target", "us_effr"):
+            # 🔴 走纽约联储（EFFR 的发布方）。FRED 连不上、Tushare 无接口、
+            # akshare 也没有政策利率 —— 见 `macro_nyfed` 模块说明。
+            # `us_fed_target` 是目标区间中值（加息降息看它一跳一跳），
+            # `us_effr` 是实际成交利率（区间内小幅波动）。
+            try:
+                from . import macro_nyfed as _NF
+
+                if code == "us_fed_target":
+                    s = _NF.fetch_recent(2)
+                else:
+                    d = _NF.fetch(start=None)
+                    s = (d["effr"].astype(float) if not d.empty
+                         else pd.Series(dtype=float))
+                if s is not None and len(s):
+                    return s
+            except Exception:  # noqa: BLE001
+                pass
+            return pd.Series(dtype=float)
+        if code in ("us_y2", "us_y10"):
+            # 🔴 名义 2Y / 10Y 也走财政部原始出处（2026-12-10 用户）：
+            # 「美债2年 Tushare 更新时间慢，不能在早上9点前更新好，到官方
+            # 美国网站去取最及时」。财政部约 15:50 UTC（北京 23:50）就有当天，
+            # Tushare 要隔一天 —— 对「早上 9 点前跑盘前」是实质差别。
+            # 精确到「几点可取」仍由 `factors_macro.AVAIL_08` 兜住（08:00 才可见），
+            # 所以这里取到再新也不会前视。
+            # 取不到就往下走 Tushare，不因为换了源把序列弄空。
+            try:
+                from . import macro_treasury as _MT
+
+                s = _MT.fetch_nominal_recent(
+                    "2Y" if code == "us_y2" else "10Y", n_years=2)
+                if s is not None and len(s):
+                    return s
+            except Exception:  # noqa: BLE001
+                pass
         if code == "us_real10":
             # 🔴 走财政部原始出处，不走 Tushare（见 `macro_treasury` 模块说明）：
             #   ① 早一天 —— 财政部每天 ~15:50 UTC 更新当天，Tushare 要隔一天；
@@ -506,6 +561,18 @@ def fetch(code: str, api=None) -> pd.Series:
                     return s
             except Exception:  # noqa: BLE001
                 pass
+        if code in ("us_real5", "us_real30"):
+            # 5Y / 30Y 实际利率：同一条财政部曲线、同一份 CSV，只是取不同列
+            try:
+                from . import macro_treasury as _MT
+
+                s = _MT.fetch_real_recent(
+                    "5Y" if code == "us_real5" else "30Y", n_years=2)
+                if s is not None and len(s):
+                    return s
+            except Exception:  # noqa: BLE001
+                pass
+            return pd.Series(dtype=float)
         if api is None:
             from .futures import get_pro
 
@@ -522,6 +589,18 @@ def _derive(store: dict[str, pd.Series]) -> None:
         j = pd.concat([y2.rename("a"), y10.rename("b")], axis=1).dropna()
         if len(j):
             store["us_10y2y"] = (j["b"] - j["a"]).sort_index()
+
+    r5, r10 = store.get("us_real5"), store.get("us_real10")
+    if r5 is not None and r10 is not None and len(r5) and len(r10):
+        j = pd.concat([r5.rename("a"), r10.rename("b")], axis=1).dropna()
+        if len(j):
+            store["us_real10_5"] = (j["b"] - j["a"]).sort_index()
+
+    r10b, r30 = store.get("us_real10"), store.get("us_real30")
+    if r10b is not None and r30 is not None and len(r10b) and len(r30):
+        j = pd.concat([r10b.rename("a"), r30.rename("b")], axis=1).dropna()
+        if len(j):
+            store["us_real30_10"] = (j["b"] - j["a"]).sort_index()
 
     spx = store.get("spx")
     if spx is not None and len(spx) > 25:
@@ -581,7 +660,7 @@ def update(api=None, codes: list[str] | None = None,
 
     _derive(store)
     # 派生序列在循环里没有对应 code，补记一笔，否则统计里永远是「缺两个」
-    for code in ("us_10y2y", "spx_vol20"):
+    for code in ("us_10y2y", "us_real10_5", "us_real30_10", "spx_vol20"):
         if code in store and stats["detail"].get(code) == "无数据":
             stats["detail"][code] = f"{len(store[code])} 行（派生）"
             stats["ok"] += 1
@@ -670,6 +749,28 @@ def stats() -> dict:
         return {"exists": True, "codes": 0, "rows": 0, "first": None, "last": None}
     return {"exists": True, "codes": int(n or 0), "rows": int(rows or 0),
             "first": first, "last": last}
+
+
+def updated_today() -> bool:
+    """宏观序列**今天**更新过没有（2026-12-11 用户要求）。
+
+    用途：「启动全部 / 启动工作区」时，当天还没更新过就先补一次宏观 + 基本面；
+    今天已经更新过就**不再重复跑**，避免每点一次启动就等十几秒。
+
+    「今天」按**自然日**判（`%Y-%m-%d` 前缀比），不是交易日：用户在周末点启动
+    也不想每次都白跑一遍网络请求，而宏观数据周末本来就不会变。
+
+    读不到库（首次运行 / 库还没建）返回 `False` ⇒ 当作「没更新过」，正好该补。
+    """
+    try:
+        with _connect(read_only=True) as con:
+            row = con.execute(
+                "SELECT v FROM edb_meta_kv WHERE k='macro_last_update'").fetchone()
+    except Exception:                       # noqa: BLE001
+        return False
+    if not row or not row[0]:
+        return False
+    return str(row[0])[:10] == pd.Timestamp.now().strftime("%Y-%m-%d")
 
 
 def last_update_text() -> str:

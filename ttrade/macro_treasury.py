@@ -61,9 +61,29 @@ UA = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                      "Chrome/120.0 Safari/537.36"),
       "Accept": "text/csv,application/xml,*/*"}
 
-COL_CSV = "10 YR"          # CSV 的表头
+COL_CSV = "10 YR"          # CSV 的表头（实际利率口径）
 TAG_XML = "TC_10YEAR"      # XML 的字段（d:TC_10YEAR）
 TAG_DATE = "NEW_DATE"
+
+# ── 名义收益率（2026-12-10 新增）────────────────────────────────────────────
+#
+# 用户问题：「美债2年现在有这个数据，但 Tushare 更新时间慢，早上 9 点前拿不到；
+# 到官方美国网站去取最及时」。
+#
+# 财政部有**两个独立数据集**，别混：
+#   · `daily_treasury_real_yield_curve`  TIPS 实际利率，列名 `10 YR`（本模块老的）
+#   · `daily_treasury_yield_curve`       名义收益率，列名 `2 Yr` / `10 Yr`（新的）
+#
+# 两者列名大小写都不一样（`10 YR` vs `10 Yr`），所以按数据集分开定义，不共用一个常量。
+NOMINAL_CSV_URL = (BASE + "/daily-treasury-rates.csv/{y}/all"
+                   "?type=daily_treasury_yield_curve"
+                   "&field_tdr_date_value={y}&page&_format=csv")
+NOMINAL_XML_URL = (BASE + "/pages/xml?data=daily_treasury_yield_curve"
+                   "&field_tdr_date_value_month={ym}")
+#: 名义曲线的 CSV 列名（实测 2026-12 表头：`1 Mo` … `1 Yr` `2 Yr` `3 Yr` … `30 Yr`）
+NOMINAL_COLS = {"2Y": "2 Yr", "10Y": "10 Yr"}
+#: 名义曲线的 XML 字段名（OData 的 `d:BC_2YEAR` / `d:BC_10YEAR`）
+NOMINAL_TAGS = {"2Y": "BC_2YEAR", "10Y": "BC_10YEAR"}
 
 START_YEAR = 2003          # 10 年期 TIPS 报价从此开始
 CODE = "us_real10"
@@ -165,6 +185,131 @@ def fetch(start_year: int = START_YEAR, end_year: int | None = None,
             s = fetch_year(y, use_xml=use_xml)
         except RuntimeError:
             continue                  # 单年失败不拖垮整轮
+        if len(s):
+            parts.append(s)
+    if not parts:
+        return pd.Series(dtype=float)
+    out = pd.concat(parts).sort_index()
+    return out[~out.index.duplicated(keep="last")]
+
+
+def parse_real_csv(text: str, tenor: str = "10Y") -> pd.Series:
+    """实际利率 CSV → Series。`tenor` 取 `"5Y"` / `"7Y"` / `"10Y"` / `"20Y"` / `"30Y"`。
+
+    ⚠️ **没有 2Y**：这张常期限实际利率表从 2003 年起只覆盖 5/7/10/20/30。
+    2 年期 TIPS 是 2024 年才恢复发行的新品种，不在表内；FRED 也没有
+    （`DFII2` 不存在）。所以「实际 10Y−2Y」做不出来，只能做 10Y−5Y。
+    """
+    if not text:
+        return pd.Series(dtype=float)
+    # 规范化：表头是 `5 YR` / `10 YR`（去掉空格是 `5YR`），入参给的是 `5Y`。
+    # 两边都转成「数字+Y」再比，否则 `5Y` 永远匹配不上 `5YR`
+    # （2026-12-10 第一次写时就是这里漏了，`us_real5` 一直返回空）。
+    def _norm(x) -> str:
+        return str(x).upper().replace(" ", "").replace("YR", "Y").strip()
+
+    want = _norm(tenor)
+    if not want.endswith("Y"):
+        want = want + "Y"
+    df = pd.read_csv(io.StringIO(text))
+    if "Date" not in df.columns:
+        return pd.Series(dtype=float)
+    col = next((c for c in df.columns if _norm(c) == want), None)
+    if col is None:
+        return pd.Series(dtype=float)
+    d = pd.to_datetime(df["Date"], format="%m/%d/%Y", errors="coerce")
+    return _to_series(d, pd.to_numeric(df[col], errors="coerce"))
+
+
+def fetch_real_recent(tenor: str = "5Y", n_years: int = 2,
+                      use_xml: bool = False) -> pd.Series:
+    """实际利率按期限增量拉最近 n 年（同一条 CSV，只是取不同列）。"""
+    parts = []
+    for y in range(date.today().year - int(n_years) + 1, date.today().year + 1):
+        try:
+            if use_xml:
+                tag = "TC_%sEAR" % str(tenor).upper().replace("YR", "Y").rstrip("Y")
+                # XML 的字段名形如 TC_5YEAR / TC_10YEAR，拼接方式见上
+                txt_all = []
+                for m in range(1, 13):
+                    ym = "%04d%02d" % (y, m)
+                    if ym > datetime.now().strftime("%Y%m"):
+                        break
+                    try:
+                        txt_all.append(_get(XML_URL.format(ym=ym)) or "")
+                    except RuntimeError:
+                        continue
+                txt = "".join(txt_all)
+                dates = re.findall(r"<d:%s[^>]*>([^<]+)</d:%s>" % (TAG_DATE, TAG_DATE), txt)
+                vals = re.findall(r"<d:%s[^>]*>([^<]+)</d:%s>" % (tag, tag), txt)
+                if dates and len(dates) == len(vals):
+                    parts.append(_to_series(pd.to_datetime(dates, errors="coerce"),
+                                            pd.to_numeric(pd.Series(vals), errors="coerce")))
+            else:
+                parts.append(parse_real_csv(_get(CSV_URL.format(y=y)) or "", tenor))
+        except RuntimeError:
+            continue
+    if not parts:
+        return pd.Series(dtype=float)
+    out = pd.concat(parts).sort_index()
+    return out[~out.index.duplicated(keep="last")]
+
+
+def parse_nominal_csv(text: str, tenor: str = "2Y") -> pd.Series:
+    """名义收益率 CSV → Series。`tenor` 取 `"2Y"` 或 `"10Y"`。
+
+    列名是 `2 Yr` / `10 Yr`（注意和实际利率那边的 `10 YR` 大小写不同）。
+    """
+    if not text:
+        return pd.Series(dtype=float)
+    def _norm(x) -> str:
+        return (str(x).upper().replace(" ", "")
+                .replace("YR", "Y").replace("YEAR", "Y").strip())
+
+    want = NOMINAL_COLS.get(str(tenor).upper(), "2 Yr")
+    df = pd.read_csv(io.StringIO(text))
+    if "Date" not in df.columns:
+        return pd.Series(dtype=float)
+    # 精确名优先；退一步按规范化后的名字比（`2 Yr` / `2YR` / `2Y` 都认）
+    col = want if want in df.columns else next(
+        (c for c in df.columns if _norm(c) == _norm(want)), None)
+    if col is None:
+        return pd.Series(dtype=float)
+    d = pd.to_datetime(df["Date"], format="%m/%d/%Y", errors="coerce")
+    return _to_series(d, pd.to_numeric(df[col], errors="coerce"))
+
+
+def fetch_nominal(year: int, tenor: str = "2Y", use_xml: bool = False) -> pd.Series:
+    """名义收益率拉一年。"""
+    if use_xml:
+        tag = NOMINAL_TAGS.get(str(tenor).upper(), "BC_2YEAR")
+        parts = []
+        for m in range(1, 13):
+            ym = "%04d%02d" % (year, m)
+            if ym > datetime.now().strftime("%Y%m"):
+                break
+            try:
+                txt = _get(NOMINAL_XML_URL.format(ym=ym))
+            except RuntimeError:
+                continue
+            dates = re.findall(r"<d:%s[^>]*>([^<]+)</d:%s>" % (TAG_DATE, TAG_DATE), txt or "")
+            vals = re.findall(r"<d:%s[^>]*>([^<]+)</d:%s>" % (tag, tag), txt or "")
+            if dates and len(dates) == len(vals):
+                parts.append(_to_series(pd.to_datetime(dates, errors="coerce"),
+                                        pd.to_numeric(pd.Series(vals), errors="coerce")))
+        return pd.concat(parts).sort_index() if parts else pd.Series(dtype=float)
+    return parse_nominal_csv(_get(NOMINAL_CSV_URL.format(y=year)) or "", tenor)
+
+
+def fetch_nominal_recent(tenor: str = "2Y", n_years: int = 2,
+                         use_xml: bool = False) -> pd.Series:
+    """名义收益率增量：只拉最近 n 年（和 `fetch_recent` 同一口径）。"""
+    parts = []
+    for y in range(date.today().year - int(n_years) + 1, date.today().year + 1):
+        try:
+            s = fetch_nominal(y, tenor=tenor, use_xml=use_xml)
+        except RuntimeError:
+            continue
         if len(s):
             parts.append(s)
     if not parts:

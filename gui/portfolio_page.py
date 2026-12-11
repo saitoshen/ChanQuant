@@ -164,6 +164,8 @@ from gui.pickers import SymbolPicker
 from gui.range_picker import RangePicker
 from gui.result_view import PERIOD_LABEL, ResultView, ViewCtx, set_tab_visible
 from gui.workspace_bar import AllocDialog, WorkspaceBar
+import pandas as pd
+
 from ttrade import replay
 from ttrade import barclock
 from ttrade import cross as cross_engine
@@ -184,6 +186,11 @@ C_TEXT = "#1f2937"
 C_MUTED = "#6b7280"
 C_UP = "#d92b2b"
 C_DOWN = "#0f9d58"
+# 策略名称的「今天动过没有」标记（2026-12-11 用户要求）：
+#   最后一笔是**开仓** → 绿色；最后一笔是**平仓** → 橙色。
+# 和涨跌红绿是两套语义，别混用：这里表达的是「动作类型」，不是盈亏方向。
+C_TRADE_OPEN = "#1a9c4a"
+C_TRADE_CLOSE = "#e08a1e"
 C_OK = "#16a34a"
 C_BAD = "#dc2626"
 C_IDLE = "#94a3b8"
@@ -647,13 +654,41 @@ class RunnerWorker(QObject):
 
     def run(self) -> None:
         runner = PortfolioRunner(self.spec, self.chase, self.monitor)
-        for cfg in self.cfgs:
-            runner.add(cfg)
-        runner.on_log(self.log.emit)
+        # 🔴 `add()` 也可能抛（截面 / ML 的产物缺失、配置字段不全）——
+        # 它在 try 外面的话，异常直接冒到 QThread.run 里，PySide 只会打一行
+        # 到 stderr，界面上停在「接入中」，什么都没有（2026-12-11 现场）。
+        try:
+            for cfg in self.cfgs:
+                runner.add(cfg)
+            runner.on_log(self.log.emit)
+        except Exception as exc:  # noqa: BLE001
+            import traceback as _tb
+            _msg = f"{self.key} 建槽失败：{type(exc).__name__}: {exc}"
+            try:
+                print(f"[RUNNER] {_msg}", flush=True)
+                _tb.print_exc()
+            except Exception:                    # noqa: BLE001
+                pass
+            self.failed.emit(_msg)
+            try:
+                runner.close()
+            except Exception:                    # noqa: BLE001
+                pass
+            return
         try:
             runner.start()
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(f"{self.key}：{type(exc).__name__}: {exc}")
+            # 🔴 落盘（2026-12-11 用户报「启动之后无法进入运行中状态，工作区的
+            # 启动也没用」—— 界面上全是「接入中」，`live.log` 里一条失败都没有，
+            # 说明这条 except 走到了但没人看得见）。
+            import traceback as _tb
+            _msg = f"{self.key} 启动失败：{type(exc).__name__}: {exc}"
+            try:
+                print(f"[RUNNER] {_msg}", flush=True)
+                _tb.print_exc()
+            except Exception:                    # noqa: BLE001
+                pass
+            self.failed.emit(_msg)
             runner.close()
             return
 
@@ -1125,24 +1160,41 @@ class LibraryDialog(QDialog):
         self.setWindowTitle(title)
         self.setMinimumWidth(520)
         lay = QVBoxLayout(self)
+        # 🔴 面板级字号（2026-12-11 用户：「弹出框里头策略的字体可以改大些，
+        # 便于观看」）。挂在对话框自己的样式表上、用类选择器限定，不污染全局 ——
+        # 全局改字号会把主窗口所有表都撑变形（#208 那个坑）。
+        self._items = list(items or [])
+
+        # 搜索框：924 条策略平铺一列根本找不着（用户 2026-12-11：「策略太多，
+        # 找一个策略太麻烦，增加一个搜索策略的搜索框，类似因子库的搜索功能」）。
+        # 匹配范围照因子库那套：标题 / 品种 / 策略名 / 板块，全部 lowercase 子串。
+        self.ed_filter = QLineEdit()
+        self.ed_filter.setPlaceholderText(
+            "搜索：策略名 / 品种 / 板块，比如「IC」「黑色」「多因子」")
+        self.ed_filter.setClearButtonEnabled(True)
+        self.ed_filter.textChanged.connect(lambda _t: self._fill())
+        lay.addWidget(self.ed_filter)
 
         self.lst = QListWidget()
-        for cfg in items:
-            # 内置模板和「我的」混在一张表里，得看得出哪条是只读的模板
-            tag = "内置" if SStore.is_template(cfg.sid) else "我的"
-            it = QListWidgetItem(f"［{tag}］{cfg.title()}　{cfg.describe()}")
-            it.setData(Qt.UserRole, cfg.sid)
-            self.lst.addItem(it)
-        if items:
-            self.lst.setCurrentRow(0)
+        # 字体调大（`DlgList` 是专门给这个列表的类名，见下面 setStyleSheet）
+        self.lst.setObjectName("DlgList")
+        self.lst.setStyleSheet(
+            "QListWidget#DlgList { font-size: 14px; }"
+            "QListWidget#DlgList::item { padding: 3px 2px; }")
         self.lst.itemDoubleClicked.connect(lambda _i: self.accept())
         lay.addWidget(self.lst, 1)
 
-        tip = QLabel(hint or
-                     "加入组合会复制一份独立配置，之后在组合里改手数、改账户都不影响库里的模板。")
-        tip.setObjectName("Hint")
-        tip.setWordWrap(True)
-        lay.addWidget(tip)
+        # 分组标题行单独一个特征：`UserRole` 是 ("head", 标签)，选不中
+        if self._items:
+            self._fill()
+        else:
+            self.lst.addItem(QListWidgetItem("（策略库是空的）"))
+
+        self.hint_lbl = QLabel(hint or
+                               "加入组合会复制一份独立配置，之后在组合里改手数、改账户都不影响库里的模板。")
+        self.hint_lbl.setObjectName("Hint")
+        self.hint_lbl.setWordWrap(True)
+        lay.addWidget(self.hint_lbl)
 
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         box.accepted.connect(self.accept)
@@ -1179,7 +1231,13 @@ class LibraryDialog(QDialog):
             return -1
         for i in range(self.lst.count()):
             it = self.lst.item(i)
-            if it is not None and str(it.data(Qt.UserRole) or "") == sid:
+            if it is None:
+                continue
+            d = it.data(Qt.UserRole)
+            # 分组标题行的 UserRole 是 ("head", 板块)，不能当 sid 比
+            if isinstance(d, tuple):
+                continue
+            if str(d or "") == sid:
                 return i
         return -1
 
@@ -1193,6 +1251,8 @@ class LibraryDialog(QDialog):
                 row = 0
         if row <= 0 or row >= self.lst.count():
             return                       # 第一行本来就是默认位置，不用滚
+        # 按板块分组之后，落点可能正好是分组标题行（用户上次是滚到组头）。
+        # 标题行能滚、但选不中 —— 滚它没问题，别把 current 也挪过去。
         self.lst.scrollToItem(self.lst.item(row),
                               QAbstractItemView.PositionAtTop)
 
@@ -1202,16 +1262,100 @@ class LibraryDialog(QDialog):
             idx = self.lst.indexAt(self.lst.viewport().rect().topLeft())
             row = idx.row() if idx.isValid() else 0
             it = self.lst.item(row)
+            d = None if it is None else it.data(Qt.UserRole)
             SStore.put_ui_state(self.SCROLL_KEY, {
                 "row": int(row),
-                "sid": "" if it is None else str(it.data(Qt.UserRole) or ""),
+                # 分组标题行存空串：下次按行号退回时也不会把它当成一条策略
+                "sid": "" if (d is None or isinstance(d, tuple)) else str(d),
             })
         except (RuntimeError, AttributeError):
             pass                         # 控件已经销毁：这次不记就是了
 
+    def _fill(self) -> None:
+        """按搜索词过滤 + 按**板块**分组重画列表（2026-12-11 用户要求）。
+
+        用户原话：「增加一个搜索策略的搜索框，类似因子库的搜索功能 …… 最好可以
+        按照板块来分类下，这样找起来也更方便些，多品种的策略，也可以按照混合
+        板块」。
+
+        分组依据是 `SStore.sector_of_config()` **现算**的（策略库本身没有板块
+        字段，存一份进 JSON 就会过期）。搜索命中的范围包含板块名本身 ⇒ 输入
+        「黑色」就等于只看黑色系，和因子库「输类别名 = 只看那一类」一致。
+        """
+        q = ""
+        if hasattr(self, "ed_filter"):
+            q = self.ed_filter.text().strip().lower()
+        # 记住当前选中的 sid，重画之后尽量还原，免得一输入搜索词选择就跳走
+        keep = ""
+        cur = self.lst.currentItem()
+        if cur is not None:
+            d = cur.data(Qt.UserRole)
+            if isinstance(d, str):
+                keep = d
+
+        self.lst.clear()
+        groups: dict[str, list] = {}
+        for cfg in self._items:
+            sec = SStore.sector_of_config(cfg)
+            tag = "内置" if SStore.is_template(cfg.sid) else "我的"
+            title = cfg.title()
+            if q and not (q in title.lower()
+                          or q in sec.lower()
+                          or q in str(cfg.symbol).lower()
+                          or q in " ".join(str(s) for s in (cfg.symbols or [])).lower()
+                          or q in str(getattr(cfg, "strategy_label", lambda: "")()).lower()
+                          or q in (cfg.describe() or "").lower()):
+                continue
+            groups.setdefault(sec, []).append((cfg, tag, title))
+
+        if not groups:
+            it = QListWidgetItem(f"　没有匹配「{self.ed_filter.text().strip()}」的策略")
+            it.setFlags(Qt.NoItemFlags)
+            self.lst.addItem(it)
+            self._update_hint()
+            return
+
+        for sec in sorted(groups, key=SStore.sector_sort_key):
+            rows = groups[sec]
+            head = QListWidgetItem(f"— {sec}（{len(rows)}） —")
+            head.setFlags(Qt.NoItemFlags)
+            head.setData(Qt.UserRole, ("head", sec))
+            f = head.font()
+            f.setBold(True)
+            head.setFont(f)
+            head.setForeground(QColor(C_MUTED))
+            self.lst.addItem(head)
+            for cfg, tag, title in sorted(rows, key=lambda r: r[2]):
+                it = QListWidgetItem(f"　［{tag}］{title}")
+                it.setData(Qt.UserRole, cfg.sid)
+                it.setToolTip(cfg.describe())
+                self.lst.addItem(it)
+                if keep and cfg.sid == keep:
+                    self.lst.setCurrentItem(it)
+        if self.lst.currentRow() < 0:
+            # 默认落在第一条**可选**行（跳过分组标题）
+            for i in range(self.lst.count()):
+                if self.lst.item(i).flags() != Qt.NoItemFlags:
+                    self.lst.setCurrentRow(i)
+                    break
+        self._update_hint()
+
+    def _update_hint(self) -> None:
+        """底部小字加上「当前筛出几条 / 共几条」，搜索有没有生效一眼能看出来。"""
+        if not hasattr(self, "hint_lbl"):
+            return
+        base = ("加入组合会复制一份独立配置，之后在组合里改手数、改账户都不影响库里的模板。")
+        picked = sum(1 for i in range(self.lst.count())
+                     if self.lst.item(i).flags() != Qt.NoItemFlags)
+        self.hint_lbl.setText(f"{base}\n策略库共 {len(self._items)} 条，"
+                              f"当前列出 {picked} 条。")
+
     def sid(self) -> str:
         it = self.lst.currentItem()
-        return "" if it is None else str(it.data(Qt.UserRole))
+        if it is None:
+            return ""
+        d = it.data(Qt.UserRole)
+        return "" if d is None or isinstance(d, tuple) else str(d)
 
 
 def _hint(text: str) -> QLabel:
@@ -2433,6 +2577,10 @@ class PortfolioPage(QWidget):
 
     # 补完数据要让主窗口把 DataStore 的缓存丢掉，否则这一页还在用补之前那份
     data_updated = Signal()
+    # 当天还没更新宏观 / 基本面时，请主窗口转给 DataPage 起那条链
+    # （2026-12-11 用户：「启动全部 / 启动工作区时，如果当天还没更新就补一次」）。
+    # 参数是 `with_edb`：这次要不要顺带跑基本面。
+    macro_refresh_requested = Signal(bool)
 
     def __init__(self, loader=None, parent=None, universe=None, tail=None) -> None:
         super().__init__(parent)
@@ -3743,10 +3891,57 @@ class PortfolioPage(QWidget):
                 return one
         return None
 
-    def _merge_seg(self, base, live, title: str = ""):
-        """把实时段拼到本地历史后面。拼不上就**原样退回**，绝不硬拼。"""
+    def _attach_seg_aux(self, base, live, key: str, period: str, title: str = ""):
+        """给补数段挂衍生列（展期 / 期权），口径和 `DataStore._with_live_tail` 一致。
+
+        做法：**接在库尾后面一起挂，再拆回来**（2026-12-11）。
+        正段只有 1~6 根时单独 `attach_for_period` 不行 —— `attach_intraday`
+        要用「前一根 / 前几天」做 asof 定位，样本太少时那几列整列 NaN。
+        拼上库尾最后 300 根一起挂，挂完只取回补数段那几行；多算的 300 行只是
+        内存里的视图，不影响库。
+        """
+        try:
+            sym, _, ex = str(key or "").rpartition("_")
+            if not sym or not ex or not period:
+                return live
+            from ttrade.auxdata import attach_for_period, curve_source_of
+            from ttrade.paths import data_dir as _data_dir
+            aux_dir = _data_dir("aux")
+
+            pre = base.tail(300)
+            both = pd.concat([pre, live])
+            both = both[~both.index.duplicated(keep="last")].sort_index()
+            both.attrs = dict(getattr(base, "attrs", {}) or {})
+            att = attach_for_period(both, sym, ex, period, aux_dir,
+                                    curve_source=curve_source_of(period))
+            out = att[att.index.isin(live.index)]
+            return out if len(out) else live
+        except Exception as exc:                    # noqa: BLE001
+            # 不静默：挂不上就会让补数段的展期/期权因子整列 NaN，分数和实盘分叉
+            try:
+                self._on_log(f"{title} {key} {period}：补数段挂衍生列失败"
+                             f"（{type(exc).__name__}: {exc}）")
+            except Exception:                       # noqa: BLE001
+                pass
+            return live
+
+    def _merge_seg(self, base, live, title: str = "", key: str = "",
+                   period: str = ""):
+        """把实时段拼到本地历史后面。拼不上就**原样退回**，绝不硬拼。
+
+        🔴 补数段必须**先挂衍生列**再拼（2026-12-11 用户现场：「鸡蛋 / 镍 组合 1h，
+        补数段的期权值、展期值还是 NaN」）。
+
+        单品种「查看回测」走的是 `DataStore._with_live_tail()`，那里有
+        「接库尾 300 根一起 `attach_for_period` 再拆回来」这一步；而**多品种 /
+        组合**走的是组合页自己的 `_merge_seg()` —— 它直接 `merge_live(base, live)`，
+        `live` 是 `DataStore.fetch_tail()` 回来的**纯 OHLCV**，于是补数段那几根
+        的 `pcr` / `iv_near` / `roll_*` 全是 NaN，因子分数和信号跟着错
+        （光标框里就是「看跌看涨持仓比 NaN」「展期变化 OI6 NaN」）。
+        """
         if live is None or base is None or not len(base) or not len(live):
             return base
+        live = self._attach_seg_aux(base, live, key, period, title)
         try:
             merged = merge_live(base, live)
         except Exception as exc:      # noqa: BLE001
@@ -3773,7 +3968,10 @@ class PortfolioPage(QWidget):
     def _with_live(self, cfg, df):
         """单品种：库里那份 + 这个 sid 的实时段。"""
         return self._merge_seg(df, self._live_seg(getattr(cfg, "sid", "")),
-                               cfg.title())
+                               cfg.title(),
+                               key=f"{getattr(cfg, 'symbol', '')}_"
+                                   f"{getattr(cfg, 'exchange', '')}",
+                               period=getattr(cfg, "period", ""))
 
     def _with_live_frames(self, cfg, frames):
         """多品种 / 截面：逐品种拼。子槽位 sid 规则和 `children_of` 一致。"""
@@ -3782,7 +3980,8 @@ class PortfolioPage(QWidget):
         for key, one in (frames or {}).items():
             sid = f"{parent}#{key}" if parent else ""
             out[key] = self._merge_seg(one, self._live_seg(sid),
-                                       f"{cfg.title()} {key}")
+                                       f"{cfg.title()} {key}",
+                                       key=key, period=getattr(cfg, "period", ""))
         return out
 
     def _load_frames(self, cfg, need: int = 0) -> tuple[dict, str]:
@@ -4415,7 +4614,8 @@ class PortfolioPage(QWidget):
                 job["tail_ok"] = True
             if live is None or not len(live):
                 live = self._live_seg((self._live_syms or {}).get(key, ""))
-            merged = self._merge_seg(base, live, f"{cfg.title()} {key}")
+            merged = self._merge_seg(base, live, f"{cfg.title()} {key}",
+                                     key=key, period=job["period"])
             if merged is not base and len(merged) > len(base):
                 self._live_base[key] = merged
                 job["moved"] += 1
@@ -4511,6 +4711,14 @@ class PortfolioPage(QWidget):
         if cfg is None or live is None or live.empty:
             return
         try:
+            # 🔴 实时段必须先挂衍生列再拼（2026-12-11 用户现场：单品种「鸡蛋…
+            # 多因子组合1h」光标框里 raw pcr / iv_near / c1_close / roll_intra
+            # 全是 NaN）。`bars_of()` → `bars_from_serial()` 回来的是**纯天勤
+            # K 线**，只有 OHLCV；这里直接 `merge_live` 就等于把补数段那几根的
+            # aux 全留空。`_prepare` 那条路挂了 aux（`_with_live`），但**这个
+            # 每 5 秒跑一次的刷新**没挂 —— 于是图上最终看到的是这一份。
+            live = self._attach_seg_aux(
+                self._live_base, live, cfg.key(), cfg.period, cfg.title())
             df = merge_live(self._live_base, live)
             if df is None or df.empty:
                 return
@@ -4692,6 +4900,12 @@ class PortfolioPage(QWidget):
             slot = next(iter(by.values()), {}) if by else {}
         lots = _int(slot.get("lots"))
         is_cross = str(getattr(cfg, "family", "") or "") == "cross"
+        # 品种名同样按「这个品种当天最后一笔是开还是平」上色（2026-12-11 用户：
+        # 「多品种策略的话，除了策略名标志颜色，品种的行，也在品种名字标志颜色，
+        # 也是该策略的某个品种的当交易日开平仓来决定颜色」）。
+        # 截面对冲策略的子行**照样分开放**（用户：「品种名同样按照开仓平仓
+        # 标记颜色」）—— 只有它那一行策略名不分。
+        self._paint_trade_kind(t, i, slot)
         theo = _int(slot.get("theo", slot.get("target")))
         size = (_cross_child_size_text(cfg, slot) if is_cross
                 else _child_size_text(cfg)) + _lots_label(lots, theo)
@@ -5022,6 +5236,47 @@ class PortfolioPage(QWidget):
             if it0.toolTip() != tip0:
                 it0.setToolTip(tip0)
 
+    def _paint_trade_kind(self, t, row: int, slot: dict) -> None:
+        """把策略名称（第 0 列）按当日最后一笔交易着色。
+
+        `slot["last_trade"]` 是引擎给的 `"open"` / `"close"` / `""`。
+        子行（多品种展开）也照父策略的状态上色 —— 它本来就是同一条策略。
+        """
+        kind = str((slot or {}).get("last_trade") or "")
+        if kind not in ("open", "close"):
+            kind = ""
+        it = t.item(row, 0)
+        if it is None:
+            return
+        want = C_TRADE_OPEN if kind == "open" else C_TRADE_CLOSE
+        # 已是对的就不再 set：秒刷每轮都设一次会让表格重绘，白白闪
+        prev = getattr(it, "_trade_kind", "")
+        if prev == kind and prev:
+            return
+        if not kind:
+            # 换交易日 / 这条策略今天没动 ⇒ 把颜色还回去。
+            # 不还的话，昨天绿着的名字会一直绿到今天（秒刷只改不还原）。
+            if prev:
+                it.setForeground(QColor(C_TEXT))
+                try:
+                    it._trade_kind = ""
+                except Exception:                # noqa: BLE001
+                    pass
+            return
+        it.setForeground(QColor(want))
+        try:
+            it._trade_kind = kind
+        except Exception:                        # noqa: BLE001
+            pass
+        # tooltip 里也写一句，鼠标悬停能确认颜色含义。
+        # 先剥掉上一次写的那句，避免「开仓」「平仓」两句叠在一起。
+        base = it.toolTip() or ""
+        for old_note in ("今天最后一笔是开仓", "今天最后一笔是平仓"):
+            base = base.replace(old_note, "").replace("\n\n", "\n").strip("\n")
+        note = ("今天最后一笔是开仓" if kind == "open"
+                else "今天最后一笔是平仓")
+        it.setToolTip((base + "\n" if base else "") + note)
+
     def _render(self) -> None:
         self._render_ts = time.monotonic()
         # 「整个市场最新交易日」这一轮只算一次：每行都调一次会把 27 个品种的
@@ -5053,6 +5308,21 @@ class PortfolioPage(QWidget):
             self._render_pnl(t, i, self._merge_pnl(slots) if many else slot)
             # 理论持仓读 `theo`（普通策略它等于 target；K 线内那一族是
             # signal × lots，见 `_render_child` 上的注释）
+            # 名称按「当日最后一笔交易」上色（2026-12-11 用户）：
+            #   最后开仓 → 绿，最后平仓 → 橙，当天没动 → 保持默认色。
+            # 放在秒刷里而不是一次性填表里：`real_legs` 会随发单实时变化，
+            # 填表只跑一次，颜色就永远停在打开那一刻。
+            # 多账户时 `slot` 是空 dict（目标仓不唯一），颜色从任一账户取
+            # —— 同一条策略的 `real_legs` 在每个账户快照里是同一份
+            _sl = slot or next(iter(slots.values()), {}) or {}
+            if str(getattr(cfg, "family", "") or "") == "cross":
+                # 🔴 截面对冲策略是**同时多空调仓**，「开/平」没有单一含义
+                # （2026-12-11 用户：「只要当天有交易，策略名称就标志绿色，
+                # 不用区分开仓平仓」）。所以把 open/close 都折成「有交易」。
+                _sl = dict(_sl)
+                if _sl.get("last_trade"):
+                    _sl["last_trade"] = "open"
+            self._paint_trade_kind(t, i, _sl)
             theo = _int(slot.get("theo", slot.get("target")))
             multi = _int(slot.get("multi"))
             # 仓位列写「口径 → 手数」，手数的两种口径见 `_lots_label`
@@ -5198,13 +5468,20 @@ class PortfolioPage(QWidget):
         # 最后一行「合计」—— 和上面各行同一轮渲染，数字才会同步
         self._render_total(t, rows, len(rows))
 
-        rows = []
+        # 🔴 变量名不能复用（2026-12-11 现场：每 0.4 秒一次
+        # `ValueError: too many values to unpack (expected 2, got 6)`，日志刷了
+        # 6769 行、界面卡死）。上面那段为了算「日内额度」用过 `rows`，里面装的是
+        # `limit_rows` 的六元组 `(account, exchange, orders, …, cancels, …)`；
+        # 这里再拿它当「不一致列表」解包 `for _k, r in rows` 必然炸。
+        # 和 #320「`row` 被 Timestamp 覆盖」是同一类事故 —— 名字要区分开。
+        mis_rows = []
         for key, snap in self._snaps.items():
             if not self._in_watch(key):
                 continue                     # 没勾的账户不监控（见「监控账户」）
             for r in snap.get("mismatch") or []:
-                rows.append((key, r))
-        rows.sort(key=lambda kr: (not kr[1].get("managed"), kr[0], kr[1]["symbol"]))
+                mis_rows.append((key, r))
+        mis_rows.sort(key=lambda kr: (not kr[1].get("managed"), kr[0],
+                                      kr[1]["symbol"]))
         m = self.tbl_mon
         # 内容没变就不重建。重建一次要给每格新建 QTableWidgetItem，
         # 几十个合约不一致的时候这活儿一秒干一次，主线程就废了
@@ -5219,11 +5496,11 @@ class PortfolioPage(QWidget):
                      bool(self._snaps.get(k, {}).get("pos_synced", True)),
                      # 「用户主动登出」和「压根没接上」说明文字不一样，同样要进
                      bool(self._snaps.get(k, {}).get("user_detached", False)))
-                    for k, r in rows)
+                    for k, r in mis_rows)
         if sig != self._mon_sig:
             self._mon_sig = sig
-            m.setRowCount(len(rows))
-            for i, (key, r) in enumerate(rows):
+            m.setRowCount(len(mis_rows))
+            for i, (key, r) in enumerate(mis_rows):
                 managed = bool(r.get("managed"))
                 locked = bool(r.get("locked"))
                 snap = self._snaps.get(key, {})
@@ -5333,7 +5610,7 @@ class PortfolioPage(QWidget):
         if not self.ctl.running:
             self.lbl_mon.setText("未启动。策略跑起来之后这里才会比对。")
             self.lbl_mon.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
-        elif blind and not rows:
+        elif blind and not mis_rows:
             # 只有「一条不一致都列不出来、而且确实没读到」时才整条拦住。
             # 有别的账户算出了真正的不一致时，那些行比这句话有用得多 ——
             # 一个柜台不吐持仓，不该把另一个账户的问题一起盖掉
@@ -5349,13 +5626,13 @@ class PortfolioPage(QWidget):
                 "这期间策略不调仓，也不用再点。"
             )
             self.lbl_mon.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
-        elif not rows:
+        elif not mis_rows:
             self.lbl_mon.setText("账户仓位与策略理论持仓一致。" + idle_txt + scope_txt)
             self.lbl_mon.setStyleSheet(f"color: {C_OK}; font-size: 11px;")
         else:
-            n_managed = sum(1 for _k, r in rows if r.get("managed"))
-            n_orphan = len(rows) - n_managed
-            n_lock = sum(1 for _k, r in rows if r.get("locked"))
+            n_managed = sum(1 for _k, r in mis_rows if r.get("managed"))
+            n_orphan = len(mis_rows) - n_managed
+            n_lock = sum(1 for _k, r in mis_rows if r.get("locked"))
             bits = []
             if n_managed:
                 bits.append(f"{n_managed} 个合约与策略理论持仓不一致")
@@ -5525,6 +5802,8 @@ class PortfolioPage(QWidget):
         groups, warn = self._live_plan()
         if not self._check_plan(groups, warn, "所有工作区里都没有启用的策略"):
             return
+        # 当天还没更新过宏观 / 基本面就顺手补一次（不挡启动）
+        self._ensure_macro_fresh_hook()
         self._apply_plan(groups)
 
     def _start_workspace(self) -> None:
@@ -5551,6 +5830,8 @@ class PortfolioPage(QWidget):
         if not self._check_plan(groups, warn, f"工作区「{title}」里没有启用的策略"):
             return
 
+        # 同上：工作区启动也算「今天开工」，同样检查一次
+        self._ensure_macro_fresh_hook()
         self._apply_plan(groups)
         n = sum(len(v) for v in groups.values())
         self._on_log(f"工作区「{title}」：启动本工作区的 {n} 条策略"
@@ -5593,6 +5874,61 @@ class PortfolioPage(QWidget):
         self._on_log(f"工作区「{title}」：已停止 {stopped} 条策略"
                      "（撤在途单、保留理论仓；其他分页与账户连接不受影响）")
         self._refresh_conn_label()
+
+    def _ensure_macro_fresh(self) -> None:
+        """当天还没更新过宏观 / 基本面 ⇒ 顺手补一次（2026-12-11 用户要求）。
+
+        用户原话：「如果当天还没有更新过宏观和基本面，则在点击启动全部或者启动
+        工作区的时候更新下宏观和基本面；如果已经更新过一次了，则点击这两个地方，
+        不再重复更新，这个用来保证宏观和基本面数据的实时更新。」
+
+        🔴 **不阻塞启动**：策略该启还是立刻启。宏观/基本面更新那条链要跑十几秒
+        （Tushare + 东财 + EDB），卡在这里等于「点启动半天没反应」，比数据旧更糟。
+        所以这里只判一次、起一个后台线程，然后立刻返回。
+
+        🔴 **两条判据分别看**：宏观和基本面是同一条链的两步，但可能只跑成功一步
+        （比如宏观跑完 EDB 断网了）。某一条当天已更新、另一条没有时，仍然要补 ——
+        只看宏观那条会让基本面永久停在旧数据上。
+
+        🔴 已经在跑（`_macro_thread` 活着）就不重复起，否则连点两次启动会起两个
+        线程同时写同一个 duckdb。
+        """
+        try:
+            from ttrade import edb as EDB
+            from ttrade import macro as MAC
+
+            need_macro = not MAC.updated_today()
+            need_edb = not EDB.updated_today()
+        except Exception as exc:            # noqa: BLE001 - 判不出来就别拦启动
+            self._on_log(f"检查宏观/基本面是否当天已更新失败（不影响启动）：{exc}")
+            return
+        if not (need_macro or need_edb):
+            return                          # 今天都跑过了，不重复
+        th = getattr(self, "_macro_thread", None)
+        if th is not None and th.isRunning():
+            self._on_log("宏观 / 基本面正在更新中，这次不重复发起")
+            return
+        what = "、".join(x for x, n in (("宏观", need_macro),
+                                        ("基本面", need_edb)) if n)
+        self._on_log(f"今天还没更新{what}，后台补一次（不挡启动）")
+        # 🔴 本页**不自己起线程**：宏观/基本面那条链的 worker、取消、进度、
+        # 失败弹窗全在 `DataPage` 里（`MacroWorker` / `_start_macro`）。
+        # 在这边再造一套就是两份判据 —— 用户在数据管理页点了取消，这边还在跑。
+        # 发个信号让主窗口转给 DataPage，同一条链、同一个状态机。
+        self.macro_refresh_requested.emit(bool(need_edb))
+
+    def _ensure_macro_fresh_hook(self) -> None:
+        """给启动入口用的**一次性当日**闸门，防止同一天反复触发。
+
+        真正的「今天跑过没有」由库里的 `macro_last_update` / `last_update` 回答；
+        这里只挡「同一次程序会话里连点」的情况 —— 后台线程还没写库、或者写完
+        又被用户点了第二次。按 `当日` 记一个内存标记就够，重启后自然重置。
+        """
+        today = __import__("datetime").date.today().isoformat()
+        if getattr(self, "_macro_fresh_day", "") == today:
+            return
+        self._macro_fresh_day = today
+        self._ensure_macro_fresh()
 
     def _apply_plan(self, groups: dict) -> None:
         # 允许在「已经单独启动过某一条」的情况下再点：把其余补齐，不逼用户先停止全部

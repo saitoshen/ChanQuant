@@ -85,6 +85,32 @@ def _ctp_ts(day: str, hms: str) -> str:
     return f"{d}{str(hms or '').strip()}"
 
 
+def _ctp_ns(day: str, hms: str) -> float:
+    """`_ctp_ts` 的**数值版**（可排序的时间戳，秒）。
+
+    🔴 为什么还要一个数值版（2026-12-11 用户：「有些账户把夜盘的排序放在最前头，
+    应该按绝对日期最新排在最前」）：界面排序读的是 `insert_date_time` /
+    `trade_date_time`，而 CTP 那边原来**硬写 `0.0`** ⇒ 所有 CTP 委托 / 成交的
+    排序键都是 0，顺序退化成字典插入顺序，夜盘那笔就跑到日盘前面去了。
+    返回 0.0 表示「认不出时间」，界面要把它排到最后而不是最前。
+    """
+    s = _ctp_ts(day, hms)
+    # `_ctp_ts` 的格式是 `2026121109:30:00`（**没有空格**），日期是前 8 位
+    if len(s) < 8 or not s[:8].isdigit():
+        return 0.0
+    d = s[:8]
+    t = s[8:].strip()
+    try:
+        import datetime as _dt
+
+        base = _dt.datetime(int(d[0:4]), int(d[4:6]), int(d[6:8]))
+        hh, mm, ss = (t.split(":") + ["0", "0"])[:3]
+        return base.replace(hour=int(hh or 0), minute=int(mm or 0),
+                            second=int(float(ss or 0))).timestamp()
+    except Exception:                       # noqa: BLE001
+        return 0.0
+
+
 def variety_exchange(variety: str) -> str:
     """品种 → 交易所。扫本地 `data_futures/*.csv` 的文件名（`RB_SHFE.csv`）。
 
@@ -1453,7 +1479,10 @@ class CtpHub:
                 # `ctp_client` 那时根本没读 InsertTime。现在两个字段都落下来了：
                 # InsertTime 只有 HH:MM:SS，要配 TradingDay 才拼得出跨夜的
                 # 「MM-DD HH:MM:SS」
-                "insert_date_time": 0.0,
+                #
+                # 🔴 排序键必须落真值（2026-12-11）：原来是硬写的 `0.0`，界面按它
+                # 排序 ⇒ 全是 0 ⇒ 退化成字典顺序 ⇒ 夜盘那笔跑到日盘前面。
+                "insert_date_time": _ctp_ns(day, hms),
                 "time": _ctp_stamp(day, hms),
             }))
         # 未成交的排前面：撤单要点的就是它们；同类里时间新的在上。
@@ -1485,10 +1514,14 @@ class CtpHub:
                     str(t.get("offset")), str(t.get("offset") or "")),
                 "price": float(t.get("price") or 0.0),
                 "volume": int(t.get("volume") or 0),
-                "trade_date_time": 0.0,
+                # 🔴 同上：排序键要真值，否则夜盘成交排到日盘前面
+                "trade_date_time": _ctp_ns(str(t.get("trading_day") or ""),
+                                           str(t.get("time") or "")),
                 "time": str(t.get("time") or ""),
             })
-        out.sort(key=lambda r: r["time"], reverse=True)
+        # 内部排序也按绝对时间戳（原来按 `MM-DD HH:MM:SS` 字符串，跨月会错：
+        # 01-05 会排到 12-28 前面，因为缺年份）
+        out.sort(key=lambda r: r["trade_date_time"], reverse=True)
         return out
 
     def _account_row(self, name: str, account: dict, positions: list[dict],

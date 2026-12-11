@@ -427,6 +427,29 @@ def update(api, start: date | None = None, end: date | None = None,
 COLS_META = ["edb_id", "name", "variety", "variety_raw", "category", "unit", "freq"]
 
 
+def updated_today() -> bool:
+    """基本面（EDB）**今天**更新过没有（2026-12-11 用户要求）。
+
+    和 `macro.updated_today()` 一对：它们是同一条链上的两步（宏观 → 基本面），
+    「启动全部 / 启动工作区」时按这条判据决定要不要补，当天补过就不再跑。
+
+    读不到库 / 首次运行返回 `False` ⇒ 当作没更新过，正好该补。
+    """
+    if not exists():
+        return False
+    try:
+        with connect(read_only=True) as con:
+            row = con.execute(
+                "SELECT v FROM edb_meta_kv WHERE k='last_update'").fetchone()
+    except Exception:                       # noqa: BLE001
+        return False
+    if not row or not row[0]:
+        return False
+    import datetime as _dt
+
+    return str(row[0])[:10] == _dt.date.today().isoformat()
+
+
 def meta() -> pd.DataFrame:
     """指标定义表。`category_label` 是中文分类，界面直接用。"""
     if not exists():

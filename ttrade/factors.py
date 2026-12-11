@@ -1204,8 +1204,18 @@ _EXT_FACTORS = _FE.register_into(FACTORS, FactorSpec)
 _MACRO_FACTORS = _FM.register_into(FACTORS, FactorSpec)
 # A 股专属：基本面 / 资金流 / 概念板块 / 除权，全部标 markets=("cn_stock",)
 _STOCK_FACTORS = _FK.register_into(FACTORS, FactorSpec)
-# 汇率 5m：Dukascopy 分钟线，与日频 macro_usdcnh 并存对照（数据缺失则全 NaN）
-_FX5_FACTORS = _FFX.register_into(FACTORS, FactorSpec)
+# 汇率 5m：Dukascopy 分钟线，与日频 macro_usdcnh 并存对照。
+#
+# 🔴 **2026-12-11 用户要求下线，不再注册**：「把汇率5m的系列因子删除，这系列
+# 因子数据不全，放着意义不大，误导。」那 14 个（20 个 5m + 2 个日线聚合）在
+# 因子面板里常年一半 NaN，选中后分数被拉平，比没有更糟。
+# 模块文件保留（`factors_fx5.py` 里的取数逻辑和日线聚合还有参考价值，
+# `macro.*` 的日线口径也在那边对齐过），只是**不进 `FACTORS`**。
+# 顺带把 `strategy_templates_lib.py` 里 20 处模板的 `weights` 里那批键清掉，
+# 否则 `weight_of()` 会对不存在的键返回 1.0、白占一份权重。
+# 要恢复：把下面这行注释放开即可。
+# _FX5_FACTORS = _FFX.register_into(FACTORS, FactorSpec)
+_FX5_FACTORS: list = []
 # HL point 截面对冲的 42 个因子（MACD 风洞 / 缩量 / 持仓比 / 现货库存）
 _HL_FACTORS = _FHL.register_into(FACTORS, FactorSpec)
 # HL-Point（1h / 36 因子）里库里没有的那 33 个；另 3 个展期因子映射到

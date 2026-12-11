@@ -39,10 +39,58 @@ ROLL_PREFIXES = ("roll_", "near_oi_share")
 OPT_PREFIXES = ("iv_", "pcr", "skew", "curv", "opt_")
 
 
+def need_live_opt(period: str, factor_keys, trigger_keys=()) -> bool:
+    """**必须靠盘中期权报价现算**的因子组合：只有「不粗于 1h + IV 档仍是 1h」。
+
+    2026-12-11 用户把期权订阅规则定死了：
+
+    > 日线级别的期权因子，就没有必要订阅期权合约了，只需要同样的下载和计算来
+    > 补充就可以了。1h 级别的期权因子，判断下是不是过去一段时间 1h 数据断更了？
+    > 断更了就退档到日线级别，那也按照日线的同样下载处理即可，记得如果已经有
+    > 昨日的日线期权因子就是和展期因子一样，连下载都不需要了。只有一种情况需要
+    > 订阅，就是用 1h 级别以下的期权因子，而且 1h 期权因子的值没有断更的情况下。
+
+    拆成三条判据（全部满足才订阅）：
+
+    1. 这一族因子真的用到期权（`needed_aux()["opt"]`）；
+    2. 行情周期**不比 1h 更粗**（`1m` / `3m` / `5m` / `10m` / `15m` / `30m`
+       **以及 `1h` 本身**）。`2h` / `4h` / 日线及以上不订 —— 那些周期一根 bar
+       本来就跨过整个 1h，用 1h 档快照就够。
+       🔴 「1h 本身也算」（2026-12-11 用户明确纠正）：1h 策略如果 1h 档在更，
+       盘中那根活 bar 现算出来的 IV 比「上一根 1h 快照」新 —— 该订就订。
+    3. `iv_tier_of(period, symbol) == "1h"` —— 也就是 1h 档**没断更**、没退到 1d。
+       1h 档停更了就只能吃日频，订阅也没意义。
+
+    注意判据 3 需要品种名（期权库按品种查覆盖），所以签名里带 `symbol`。
+    """
+    if not needed_aux(period, factor_keys, trigger_keys).get("opt"):
+        return False
+    p = str(period or "1d").split("@")[0]
+    if p not in ("1m", "3m", "5m", "10m", "15m", "30m", "1h"):
+        return False                      # 2h/4h/日线及以上不订阅
+    return True                           # 档位判定由调用方用 iv_tier_of() 补
+
+
+def need_live_opt_tier(period: str, symbol: str, factor_keys,
+                       trigger_keys=()) -> bool:
+    """`need_live_opt()` 的完整版：连期权库覆盖一起判（要开 DuckDB，会慢一点）。"""
+    if not need_live_opt(period, factor_keys, trigger_keys):
+        return False
+    from ttrade import auxdata
+
+    try:
+        return auxdata.iv_tier_of(period, symbol) == "1h"
+    except Exception:                                   # noqa: BLE001
+        return False
+
+
 def needed_aux(period: str, factor_keys, trigger_keys=()) -> dict[str, bool]:
-    """这批因子在 `period` 上要哪些衍生数据源。
+    """这批因子在 `period` 上要哪些衍生数据源（**只回答「要不要这份数据」**）。
 
     因子 id 可能带周期后缀（`roll_main_oi@1d_tq`），比较前先剥掉。
+
+    🔴 这里的 `"curve": True` **不等于**「要订阅真实合约」。要订阅的只有
+    `need_live_curve()` 那一族（日内漂移）—— 见那里的说明。
     """
     keys = [str(k) for k in list(factor_keys or []) + list(trigger_keys or [])]
     keys = [k.split("@", 1)[0] for k in keys if k]
@@ -51,6 +99,30 @@ def needed_aux(period: str, factor_keys, trigger_keys=()) -> dict[str, bool]:
                      for k in keys),
         "opt": any(k.startswith(OPT_PREFIXES) for k in keys),
     }
+
+
+def need_live_curve(period: str, factor_keys, trigger_keys=()) -> bool:
+    """**必须靠盘中真实合约报价**才算得出来的展期因子：只有 `roll_intraday`。
+
+    为什么单独拎出来（2026-12-11 用户）：
+    「启动实时有展期因子的策略，其实有做展期因子的值，就是说展期因子日频够用了，
+    但是这个策略还是去订阅真实合约，这是浪费了 …… 只有一个展期日内漂移的因子
+    用到日内展期数据，这个要区分下」
+
+    其余 22 个展期族因子（`roll_yield` / `roll_annual` / `roll_change` /
+    `*_o3` / `*_o6` / `roll_main_*` / `term_slope` / `near_oi_share` …）读的都是
+    **日频快照**（`data_tq/curve/*.csv` 里 D-1 那一行），昨天的值已经有了，
+    订阅真实合约只是白烧订阅名额和 CPU。
+
+    `roll_intra`（`roll_intraday` 读它）虽然也是从 `curve` CSV 读，但那一列是
+    **当天**第一根到收盘的价差漂移 —— 不订阅就只能拿到 D-1 的，盘中那根会滞后
+    一整天，正是它需要现算。
+    """
+    if not is_intraday(period):
+        return False
+    keys = [str(k) for k in list(factor_keys or []) + list(trigger_keys or [])]
+    keys = [k.split("@", 1)[0] for k in keys if k]
+    return any(k == "roll_intraday" or k == "roll_intra" for k in keys)
 
 
 def is_intraday(period: str) -> bool:
@@ -178,7 +250,8 @@ def supplement(sym: str, ex: str, need: dict[str, bool], progress=None,
             from ttrade import tqfetch
 
             n = tqfetch.update_main(sym, ex,
-                                    need.get("price_period") or "5m")
+                                    need.get("price_period") or "5m",
+                                    who="live")
             out["price_tq"] = f"+{n} 根（天勤主连）"
         except Exception as exc:                        # noqa: BLE001
             out["price_tq"] = f"失败：{type(exc).__name__}: {str(exc)[:100]}"
@@ -378,6 +451,128 @@ def watch_symbols(sym: str, ex: str, need: dict[str, bool],
                     out["opt"].extend(str(c) for c in s["contract"])
     except Exception:                                   # noqa: BLE001
         pass
+    return out
+
+
+def live_aux_snapshot(sym: str, ex: str, period: str, factor_keys,
+                      spot: float = 0.0, wait: float = 1.5,
+                      feed=None) -> dict:
+    """**按需**订真实合约 / 期权合约，现算一份日内 aux（展期 / IV）。
+
+    🔴 **只在「盘中那根活 bar」上用**（2026-12-11 用户）：
+    「想起来了，这个补昨日数据是不需要订阅的，只需要下载来算好就行」
+
+    所以调用方必须先过 `aux_stale_days()` —— 昨天（D-1）的日频快照缺了，
+    正确动作是**下载**（`supplement()` 走天勤会话拉真实合约 / 期权再重算，
+    不属于实时订阅），不是在这里现算。这里现算的语义只有一种：
+    「今天这根还在走，昨天的快照已经有了，但盘中的变化要按当前 tick 更新」。
+
+    🔴🔴 **只加不减、绝不释放**（用户同日明确）：
+    「订阅了就不要释放，因为可能误操作释放了别的策略订阅的」
+
+    所以这里**只调 `feed.request_quote()`，没有任何退订动作**。
+    `request_quote` 天然幂等（同一合约重复请求不会多占名额），实盘的订阅因此
+    不会被查看回测踩掉；查看回测关掉之后，这些订阅继续留给下一次复用，
+    进程退出时随连接一起释放。
+
+    返回 `LiveAux.snapshot()` 那份 dict（写进最后那根 bar 用）；拿不到报价
+    返回空 dict —— 调用方据此保留日频快照，绝不因为现算失败把整列弄成 NaN。
+    """
+    from ttrade.market_feed import MarketFeed
+
+    need = needed_aux(period, factor_keys)
+    if not (need.get("curve") or need.get("opt")):
+        return {}
+    # 🔴 展期族里只有 `roll_intraday` 需要盘中真实合约报价；其余 22 个展期因子
+    # 读的是日频快照（D-1 已经有了），不订阅（2026-12-11 用户：「只有一个展期
+    # 日内漂移的因子用到日内展期数据」）。
+    curve_live = need_live_curve(period, factor_keys)
+    if not curve_live:
+        need = dict(need)
+        need["curve"] = False
+    # 期权同理：只有「不粗于 1h（含 1h）+ 1h 档没断更」才现算（2026-12-11）
+    if need.get("opt") and not need_live_opt_tier(period, sym, factor_keys):
+        need = dict(need)
+        need["opt"] = False
+    if not (need.get("curve") or need.get("opt")):
+        return {}
+    if feed is None:
+        try:
+            feed = MarketFeed.get()
+        except Exception:                               # noqa: BLE001
+            return {}
+    if feed is None:
+        return {}
+    watch = watch_symbols(sym, ex, need, period, source="tq")
+    # 关掉 curve 之后 watch["curve"] 本来就是空的；这里再兜一道，
+    # 防止 watch_symbols 内部的 need 字典被别处改过
+    syms = (watch["curve"] if curve_live else []) + list(watch["opt"])
+    if not syms:
+        return {}
+    aux = LiveAux()
+    aux.set_watch(syms, watch["curve"] if curve_live else [])
+
+    def _quotes() -> dict:
+        out: dict = {}
+        for s in syms:
+            try:
+                q = feed.peek_quote(s)
+            except Exception:                           # noqa: BLE001
+                q = None
+            if q is not None:
+                out[s] = q
+        return out
+
+    quotes = _quotes()
+    if not quotes:
+        # 一条报价都还没有 ⇒ 追加订阅（幂等、不释放），等第一笔
+        for s in syms:
+            try:
+                feed.request_quote(s)
+            except Exception:                           # noqa: BLE001
+                pass
+        deadline = time.monotonic() + max(0.0, float(wait))
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            quotes = _quotes()
+            if len(quotes) >= min(2, len(syms)):
+                break
+    if not quotes:
+        return {}
+    try:
+        return aux.snapshot(quotes, sym, ex, need, spot=float(spot or 0.0))
+    except Exception:                                   # noqa: BLE001
+        return {}
+
+
+def aux_stale_days(sym: str, ex: str, need: dict[str, bool]) -> dict:
+    """日频 aux 快照落后几天：`{"curve": n, "opt": n}`（缺的越大越旧）。
+
+    🔴 判据用「昨天」：分钟 bar 用 D-1 快照是 PIT 要求，不是缺陷。所以
+    `n <= 1` 算正常（昨天就有）；`n >= 2` 才是「昨天也缺」，这时该**下载**
+    （`supplement()`），不是订阅现算（2026-12-11 用户：「这个补昨日数据是不
+    需要订阅的，只需要下载来算好就行」）。
+
+    返回的 dict 只含 `need` 里要求的项；快照整天缺（文件都没有）给 `999`。
+    """
+    from ttrade import auxdata
+
+    want = prev_trading_day()
+    out: dict = {}
+    aux_dir = auxdata._default_dir()
+    for k, loader in (("curve", lambda: auxdata.load_curve(aux_dir, sym, ex, "tq")),
+                      ("opt", lambda: auxdata.load_opt(aux_dir, sym, ex, "1d",
+                                                       source="tq"))):
+        if not need.get(k):
+            continue
+        try:
+            last = _last_date(loader())
+        except Exception:                               # noqa: BLE001
+            last = None
+        if last is None:
+            out[k] = 999
+        else:
+            out[k] = int((want - last).days)
     return out
 
 

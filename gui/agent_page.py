@@ -1232,6 +1232,16 @@ class AgentPage(QWidget):
         lay.setContentsMargins(0, 6, 0, 0)
         lay.setSpacing(4)
 
+        # 🔴 搜索框（2026-12-11 用户：「ChanAgent 页面的策略库页增加搜索功能」）。
+        # 和因子库那个 `ed_factor` 同一套做法：命中范围含策略名 / 品种 / 板块，
+        # 分组标题本身也参与匹配 —— 输「黑色」就等于只看黑色系那一组。
+        self.ed_strat = QLineEdit()
+        self.ed_strat.setPlaceholderText(
+            "过滤：策略名 / 品种 / 板块，比如「IC」「黑色」「多因子」")
+        self.ed_strat.setClearButtonEnabled(True)
+        self.ed_strat.textChanged.connect(lambda _t: self._fill_strategies())
+        lay.addWidget(self.ed_strat)
+
         self.lst_strat = QListWidget()
         self.lst_strat.currentItemChanged.connect(self._show_strategy)
         lay.addWidget(self.lst_strat, 1)
@@ -1522,47 +1532,91 @@ class AgentPage(QWidget):
         规则策略挤成一列，用户看不出「这几条是一组的、那几条是另一回事」——
         而这批模板的意义恰恰是「一组一组对比着看」。
 
-        「我的」那一组里，原来的 `· 我的` 尾巴换成了组标题：名字本身就是用户起的，
-        后面挂个后缀，他在搜索框里照着抄就永远对不上（`norm_name` 得专门剥这截）。
+        🔴 2026-12-11 加搜索（用户：「ChanAgent 页面的策略库页增加搜索功能」）：
+        `ed_strat` 有词就**只列命中的**，分组标题跟着只保留还有内容的组。
+        命中范围：策略名 / 品种 / 板块（`SStore.sector_of_config` 现算）/ 描述。
+        和因子库那个过滤框同一套判据，两页的手感一致。
         """
+        q = ""
+        if hasattr(self, "ed_strat"):
+            q = self.ed_strat.text().strip().lower()
+
+        def _hit(*texts) -> bool:
+            if not q:
+                return True
+            return any(q in str(t or "").lower() for t in texts)
+
+        def _sec_of(cfg) -> str:
+            try:
+                return SStore.sector_of_config(cfg)
+            except Exception:              # noqa: BLE001 - 认不出就归「其他」
+                return ""
+
         self.lst_strat.clear()
+        any_hit = False
         for gkey, glabel, tkeys in TPL.groups_with_items():
-            self._add_group_row(glabel, TPL.GROUP_DESC.get(gkey, ""))
+            rows = []
             for k in tkeys:
                 cfg = TPL.to_config(k)
                 if cfg is None:
                     continue
+                if not _hit(cfg.title(), TPL.summary(k), TPL.teach(k),
+                            _sec_of(cfg), gkey, glabel,
+                            " ".join(str(s) for s in (cfg.symbols or []))):
+                    continue
+                rows.append((k, cfg))
+            if q and not rows:
+                continue                   # 搜索时不留空分组
+            any_hit = any_hit or bool(rows)
+            self._add_group_row(glabel, TPL.GROUP_DESC.get(gkey, ""))
+            for k, cfg in rows:
                 it = QListWidgetItem(f"　{cfg.title()}")
                 it.setData(Qt.UserRole, ("tpl", k))
                 it.setToolTip(f"{TPL.summary(k)}\n\n{TPL.teach(k)}")
                 self.lst_strat.addItem(it)
 
-        self._add_group_row("规则策略", "不用因子，纯规则。内置的改代码才会消失，"
-                                       "自定义的可以删。")
+        rules = []
         for d in L.all_strategy_docs():
             tag = "自定义" if _is_user_strategy(d.key) else "内置"
+            if not _hit(d.label, d.desc, tag):
+                continue
+            rules.append((d, tag))
+        if rules or not q:
+            any_hit = any_hit or bool(rules)
+            self._add_group_row("规则策略", "不用因子，纯规则。内置的改代码才会消失，"
+                                           "自定义的可以删。")
+        for d, tag in rules:
             it = QListWidgetItem(f"　{d.label}　·　{tag}")
             it.setData(Qt.UserRole, ("rule", d.key))
             it.setToolTip(d.desc)
             self.lst_strat.addItem(it)
 
         mine = SStore.load_library()
-        self._add_group_row(
-            "我的策略库",
-            "自己存下来的配置。内置模板载入研究页、改完参数点「存入策略库」，"
-            "副本就落在这里。",
-        )
-        if not mine:
+        mine_rows = [c for c in mine
+                     if _hit(c.title(), c.describe(), _sec_of(c),
+                             " ".join(str(s) for s in (c.symbols or [])))]
+        if not q or mine_rows:
+            any_hit = any_hit or bool(mine_rows)
+            self._add_group_row(
+                "我的策略库",
+                "自己存下来的配置。内置模板载入研究页、改完参数点「存入策略库」，"
+                "副本就落在这里。",
+            )
+        if not mine and not q:
             self._add_group_row(
                 "（还是空的。选一条内置模板，点下面的「回测」载入研究页改）",
                 "载入只是填界面，不会改模板；改完想留住就点「存入策略库」。",
                 hint=True,
             )
-        for cfg in mine:
+        for cfg in mine_rows:
             it = QListWidgetItem(f"　{cfg.title()}")
             it.setData(Qt.UserRole, ("cfg", cfg.sid))
             it.setToolTip(cfg.describe())
             self.lst_strat.addItem(it)
+
+        if q and not any_hit:
+            self._add_group_row(f"（没有匹配「{self.ed_strat.text().strip()}」的策略）",
+                                "换个关键词试试，或者清空过滤框。", hint=True)
 
     def _add_group_row(self, label: str, tip: str = "", hint: bool = False,
                        lst: QListWidget | None = None) -> None:

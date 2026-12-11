@@ -101,6 +101,36 @@ def _pnl(v) -> str:
     return "—" if f is None else f"{f:+,.2f}"
 
 
+def _order_note(r: dict) -> str:
+    """委托表「说明」列：**发出委托的来源**（2026-12-11 用户要求）。
+
+    优先级：
+      ① 拒单理由（`last_msg` 里有真内容且状态不是正常结束时）—— 比来源重要，
+         用户最想知道「为什么没成交」；
+      ② 来源：策略名 / 「手动下单」/「一键对齐」，从 `orderbook` 按订单号查；
+      ③ 空串。
+
+    柜台回报里根本没有「谁发的这笔单」字段，来源只能靠本程序下单时记一笔
+    （`orderbook.remember(..., source=)`）。
+    """
+    msg = str(r.get("last_msg") or "").strip()
+    oid = str(r.get("order_id") or "")
+    acc = str(r.get("account") or "")
+    src = ""
+    if oid:
+        try:
+            from ttrade import orderbook
+            src = orderbook.source_of(acc, oid)
+        except Exception:                        # noqa: BLE001
+            src = ""
+    # 柜台给的 `last_msg` 有时就是「已提交」「已成交」这类正常播报，
+    # 那种不算拒单理由，让位给来源
+    benign = ("已提交", "已成交", "全部成交", "已撤销", "已被撤单", "")
+    if msg and msg not in benign and not msg.startswith("已"):
+        return f"{msg}（{src}）" if src else msg
+    return src
+
+
 def _fee_text(fee, est=False) -> str:
     """一笔成交的手续费。
 
@@ -207,6 +237,76 @@ _CLOSE_PX_SRC_LABEL = {
     "variety": "具体合约取不到，退回**品种指数**日线（差一个基差）",
     "": "没有持仓，不需要昨收",
 }
+
+
+def _settle_eq_tip(row: dict) -> str:
+    """「昨日结算权益 / 当日盈亏（按结算）」两格的 tooltip（2026-12-11 用户要求）。
+
+    这两列是**参考口径**：直接吃柜台给的昨结算权益，不做任何本机推导，
+    所以它一定能和柜台对上，适合用来核对本机「昨收盘权益」那套算得对不对。
+    """
+    settle = float(row.get("settle_equity") or 0.0)
+    bal = float(row.get("balance") or 0.0)
+    lines = [
+        "参考口径：直接用柜台给的「昨日结算权益」，不经过本机推导。",
+        "  为什么加这两列：本机的「昨收盘权益」要拿昨日持仓 ×（昨收 − 昨结算）"
+        "补一段价差，\n  而 CTP / 融航的昨收 / 昨结算在盘中会变（昨日收盘权益"
+        "今天不该变），\n  导致当日盈亏跟着跳。这一对数字不吃那套推导，"
+        "只用来对账。",
+    ]
+    if settle > 0:
+        lines.append(f"昨日结算权益 {settle:,.2f}")
+        lines.append(f"当日盈亏（按结算）= 最新权益 {bal:,.2f} − {settle:,.2f} "
+                     f"= {bal - settle:+,.2f}")
+        lines.append("口径差异：昨结算用结算价，昨收盘用收盘价，两者差的那段是"
+                     "昨天的钱。")
+    else:
+        lines.append("柜台没给昨结算权益（刚连上 / 该柜台不提供）⇒ 画「—」")
+    return "\n".join(lines)
+
+
+def _abs_ts(row: dict, field: str) -> float:
+    """这一行的**绝对时间戳**，给委托 / 成交表排序用（2026-12-11）。
+
+    为什么不能直接比 `time` 字符串：它是 `MM-DD HH:MM:SS`，**没有年份**，
+    跨年时 `01-05` 会排到 `12-28` 前面；而且各柜台格式还不统一。
+
+    优先级：
+      ① `field` 里那个数值时间戳（天勤给纳秒、CTP/融航给秒 —— 都当"越大越新"
+         用，同一账户内量纲一致就够排序；跨账户时量纲不同会导致顺序错乱，
+         所以下面还要换算）；
+      ② 反推 `time` 字符串（`MM-DD HH:MM:SS` / `YYYY-MM-DD HH:MM:SS`）。
+
+    量纲归一：天勤的纳秒 > 1e15，换算成秒。
+    """
+    import datetime as _dt
+
+    v = row.get(field)
+    try:
+        f = float(v or 0.0)
+    except (TypeError, ValueError):
+        f = 0.0
+    if f > 1e15:                 # 纳秒 → 秒
+        f = f / 1e9
+    if f > 0:
+        return f
+    s = str(row.get("time") or "").strip()
+    if not s:
+        return 0.0
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%m-%d %H:%M:%S", "%Y%m%d %H:%M:%S",
+                "%Y-%m-%d %H:%M", "%m-%d %H:%M"):
+        try:
+            t = _dt.datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+        # 只有月日 ⇒ 补今年；但 12 月看到的 `01-05` 其实是明年，往前推一年
+        if "%Y" not in fmt:
+            now = _dt.datetime.now()
+            t = t.replace(year=now.year)
+            if t > now + _dt.timedelta(days=180):
+                t = t.replace(year=now.year - 1)
+        return t.timestamp()
+    return 0.0
 
 
 def _close_eq_tip(row: dict) -> str:
@@ -664,6 +764,8 @@ class TradePage(QWidget):
         # 定时登录是异步的：发出 connect_requested 时账户还没连上。等 `started`
         # 真的到了再启策略，这个标志就是「这一场登录之后要补一次启动全部」。
         self._acc_start_all_pending = False
+        #: 这一批的「启动全部」是否已经由 `feed_ready`（天勤就绪）触发过
+        self._started_by_feed_ready = False
         self._build()
         # 默认全勾：以前是「下拉框选中谁就连谁」，现在多个账户并存，全勾等于
         # 保持原来的行为；用户想只连一个，取消其余勾选即可
@@ -674,7 +776,12 @@ class TradePage(QWidget):
         live.log.connect(self.on_log)
         live.started.connect(self._on_started)
         live.stopped.connect(self._on_stopped)
-        # 串行登录排完队（全部连上或失败）—— 定时登录要等这一刻再启动策略
+        # 天勤就绪就把策略拉起来（2026-12-10 用户）：策略只需要天勤的行情源，
+        # 不必等 CTP 三户串行登录排完 —— 那能拖几分钟，界面上就是「账户都登录
+        # 好了、策略一条没起」。
+        live.feed_ready.connect(self._on_feed_ready)
+        # 串行登录排完队（全部连上或失败）—— 兜底：万一这一批没有天勤账户，
+        # 或者天勤迟迟不就绪，排完之后仍然按老逻辑启动一次。
         live.all_ready.connect(self._on_all_ready)
         live.sessions.connect(self._on_sessions)
         live.order_sent.connect(self._on_order_sent)
@@ -949,9 +1056,21 @@ class TradePage(QWidget):
         self.tbl_accts = self._table(
             ["账户", "连接", "账户平台", "资金账户", "最新权益", "昨收盘权益",
              "当日盈亏", "净杠杆", "总杠杆", "可用资金", "成交金额",
-             "持仓保证金", "手续费"],
+             "持仓保证金", "手续费",
+             # 🔴 这两列是**参考口径**（2026-12-11 用户要求）：直接吃柜台的
+             # 昨结算权益，不再经过本机那套「昨收盘权益 + 持仓价差」的推导。
+             # 天勤两户算得对，但 CTP / 融航的推导在盘中会跳（昨日收盘权益今天
+             # 不该变），用户被那个数看着头昏，先给一对"一定能对上柜台"的数。
+             "昨日结算权益", "当日盈亏（按结算）"],
             check=True,
         )
+        # 🔴 横向滚动条（2026-12-11 用户：「列太多了，没有滚动装不下」）。
+        # 表宽是卡片宽度、列又是按内容撑开的，默认关掉横条的话右边几列直接
+        # 看不见也摸不到。`ScrollBarAsNeeded` + 允许横向滚动 = 需要时才出现。
+        self.tbl_accts.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tbl_accts.setHorizontalScrollMode(
+            QAbstractItemView.ScrollPerPixel)
+        self.tbl_accts.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.tbl_accts.setMaximumHeight(150)
         self.tbl_accts.setToolTip(
             "昨收盘权益 = 上一个交易日**收盘那一刻**的动态权益（本机收盘时记下的，\n"
@@ -959,6 +1078,8 @@ class TradePage(QWidget):
             "当日盈亏 = 最新权益 − 昨收盘权益（不再是柜台那个按昨结算算的值）。\n"
             "净杠杆 = |多头市值 − 空头市值| / 权益；总杠杆 =（多头 + 空头市值）/ 权益。\n"
             "市值按「开仓成本 × 合约乘数 + 浮盈」推算，不订阅盘口。\n"
+            "「昨日结算权益 / 当日盈亏（按结算）」是**参考口径**：\n"
+            "直接用柜台给的昨结算权益，不做本机推导，拿来核对上一对数字。\n"
             "「连接」列每行一个按钮：单独登录 / 登出这一个账户，不影响其它账户。"
         )
         # **勾选状态存在 Python 集合里，不存在表格里**：表格每 0.4 秒刷一次数字，
@@ -1472,6 +1593,14 @@ class TradePage(QWidget):
         self._filling = False
         self._fit_columns(t, skip=0)
         t.setColumnWidth(1, 66)      # 按钮列按内容算会太窄，钉一下
+        # 🔴 全部列都用 `Interactive` 定宽（`_table(stretch=0)` 会把第 0 列设成
+        # Stretch，那它就会吃掉剩余宽度、横向永远不溢出 ⇒ 滚动条出不来）。
+        # 这里显式把每一列都设成 Interactive，让总宽自然超出卡片宽度，
+        # 横向滚动条才有东西可滚（2026-12-11 用户：「列太多了，装不下」）。
+        hh = t.horizontalHeader()
+        for j in range(t.columnCount()):
+            hh.setSectionResizeMode(j, QHeaderView.Interactive)
+        t.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._sync_conn_buttons()
         self._sync_stock_mode()
         self._sync_feed_box()
@@ -1908,6 +2037,7 @@ class TradePage(QWidget):
             self.connect_requested.emit((todo, self.cb_feed.currentData() or ""))
             start_all = bool(self._acc_cfg.get("start_all_on_login"))
             self._acc_start_all_pending = start_all
+            self._started_by_feed_ready = False     # 新一批，重新计
             self.on_log(f"账户定时：{label} {hhmm} 自动登录（{len(todo)} 个账户）"
                         + ("，连接成功后启动全部策略" if start_all else ""))
         else:
@@ -1929,13 +2059,51 @@ class TradePage(QWidget):
         # `started` 每连上一户就发一次；在第一个上就启策略，等于让策略对着
         # 还没连上的柜台下单。改成等 `all_ready`（队列排空那一刻），见下。
 
+    def _on_feed_ready(self) -> None:
+        """天勤那一户就绪：立刻启动全部策略（2026-12-10 用户）。
+
+        「只要天勤行情源的账户登录成功，就可以启动全部策略了，因为策略可能要
+        用到天勤的行情源来补数据」。
+
+        为什么以前不行：等的是 `all_ready` = **整批串行登录排完**。CTP 三户串行
+        每户十几秒到几十秒，加起来能拖几分钟；而那几分钟里策略一条都没起，
+        界面上一片「未连接」—— 用户看到的就是「账户都登录好了，策略没自动启动」。
+
+        策略启动**不依赖 CTP**：它先连行情源、补历史、算信号，下单是之后的事
+        （`_start_all` 内部自己按账户起会话）。所以天勤一到就能起。
+
+        只在这一批勾了「登录后启动全部」时才动（`_acc_start_all_pending`）；
+        手动点「连接」不触发 —— 那个语义是「就连账户」，不是「顺便跑策略」。
+        """
+        if not self._acc_start_all_pending or self._started_by_feed_ready:
+            return
+        self._started_by_feed_ready = True
+        self.on_log("账户定时：天勤行情源已就绪，先启动全部策略"
+                    "（CTP 等柜台继续在后台登录）")
+        self.start_all_requested.emit()
+
     def _on_all_ready(self) -> None:
         """串行登录全部排完：这一刻才启动全部策略。
 
         以前是「第一个连上就启」—— 那时多账户是一批同时连的，没有可靠的
         「全部完成」信号，早一点比晚一点安全。现在串行之后这个时刻是确定的。
         一个都没连上就不启（`running` 为假），`_on_stopped` 也会清掉这个标记。
+
+        🔴 每一步都写日志（2026-12-10 用户报「账户自动登录了，策略没自动启动」）：
+        原来三个 `return` 分支里有**两个是静默的**（`not pending` 直接返回、
+        `not running` 只写一句），出了事只能靠猜「信号没发到」还是「标记不对」。
+        这个函数一天只在定时那一刻跑一次，多写一行日志的成本可以忽略。
         """
+        self.on_log(
+            f"账户定时：串行登录排完（待启动标记={self._acc_start_all_pending}，"
+            f"running={bool(self.live.running)}）")
+        if self._started_by_feed_ready:
+            # 天勤那一户先就绪时已经启动过了（见 `_on_feed_ready`），
+            # 这里不能再启一遍 —— 重复 `_start_all` 会把已在跑的槽位重建，
+            # 首屏白白卡一次
+            self.on_log("账户定时：策略已在天勤就绪时启动，跳过")
+            self._acc_start_all_pending = False
+            return
         if not self._acc_start_all_pending:
             # 手动点「连接」也要有收尾结算：漏了谁、谁没连上，必须在日志里
             # 说清楚 —— 用户 2026-12-09 的原话是「界面上看不出少了谁」
@@ -2103,8 +2271,16 @@ class TradePage(QWidget):
                         r["account"] = name
                     rows_out.append(r)
         pos.sort(key=lambda r: (r.get("account", ""), r.get("symbol", "")))
-        ords.sort(key=lambda r: (r.get("status") != "ALIVE", -(r.get("insert_date_time") or 0)))
-        trds.sort(key=lambda r: -(r.get("trade_date_time") or 0))
+        # 🔴 排序一律按**绝对时间最新在最前**（2026-12-11 用户：「有些账户把夜盘的
+        # 排序放在最前头，应该按照绝对日期的最新排在最前」）。
+        # 原来直接比 `insert_date_time` / `trade_date_time`，而 CTP 那边这两个
+        # 字段是硬写的 `0.0` ⇒ 排序键全是 0 ⇒ 退化成字典插入顺序，夜盘那笔就
+        # 跑到日盘前面去了。这里再加两层兜底：
+        #   ① 拿不到时间戳（0）就用 `_abs_ts()` 从 `time` 字符串反推；
+        #   ② 还认不出 ⇒ 排到最后（0 会被当成"很旧"，比"最新"更不容易误导）。
+        ords.sort(key=lambda r: (r.get("status") != "ALIVE",
+                                 -_abs_ts(r, "insert_date_time")))
+        trds.sort(key=lambda r: -_abs_ts(r, "trade_date_time"))
 
         # 表格每 0.4 秒重建一次，一天几百条委托时一次要几百毫秒 —— 切到本页
         # 第一帧就得摆几千个单元格，看着就是「一切过来就卡住」。内容没变就跳过。
@@ -2161,6 +2337,12 @@ class TradePage(QWidget):
         out["close_equity"] = sum(bases) if rows and all(bases) else 0.0
         out["day_profit"] = (eq - out["close_equity"]
                              if eq > 0 and out["close_equity"] > 0 else None)
+        # 参考口径的合计（2026-12-11）：同样只在「每户都拿得到」时给值，
+        # 否则留 None 让卡片画「—」—— 半截合计比不给更容易误导。
+        s_eq = [float(r.get("settle_equity") or 0.0) for r in rows]
+        out["settle_equity"] = sum(s_eq) if rows and all(s_eq) else 0.0
+        out["settle_pnl"] = (eq - out["settle_equity"]
+                             if eq > 0 and out["settle_equity"] > 0 else None)
         return out
 
     def _fill_accounts(self, rows: list[dict]) -> None:
@@ -2182,6 +2364,15 @@ class TradePage(QWidget):
                 continue
             base = r.get("close_equity")
             day = r.get("day_profit")
+            # 🔴 参考口径（2026-12-11 用户要求）：直接吃柜台的**昨结算权益**，
+            # 不做任何推导。这一对数字的优点是「一定能和柜台对上」——
+            # 本机那套「昨收盘权益 + 昨日持仓 ×（昨收−昨结算）」在 CTP / 融航
+            # 上会盘中跳动（昨日收盘权益今天不该变），一时半会儿查不清，
+            # 先给一对稳的数当参考，避免看错方向。
+            # 值在 `_close_eq` 里算好挂在行上（`settle_equity` / `settle_pnl`），
+            # 这里只画 —— 两处各算一遍就是两份判据。
+            settle_eq = float(r.get("settle_equity") or 0.0)
+            settle_pnl = r.get("settle_pnl")
             vals = [
                 (2, r.get("platform") or ""),
                 (3, r.get("account_id") or ""),
@@ -2194,6 +2385,8 @@ class TradePage(QWidget):
                 (10, _money(r.get("turnover"))),
                 (11, _money(r.get("margin"))),
                 (12, _money(r.get("commission"))),
+                (13, "—" if settle_eq <= 0 else _money(settle_eq)),
+                (14, "—" if settle_pnl is None else _pnl(settle_pnl)),
             ]
             for j, v in vals:
                 it = self.tbl_accts.item(i, j)
@@ -2206,6 +2399,10 @@ class TradePage(QWidget):
                     it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if j == 6:
                     it.setForeground(QColor(_color(day)))
+                elif j == 14:
+                    # 参考口径的「当日盈亏（按结算）」也用红绿，但**不加粗**
+                    # （本机口径那列才是主判据，别让人以为两个都算权威）
+                    it.setForeground(QColor(_color(settle_pnl)))
                 elif j == 5:
                     # 基准是按「柜台昨结算」兜底来的就标灰：口径不同，用户要能看见
                     it.setForeground(QColor(
@@ -2214,6 +2411,10 @@ class TradePage(QWidget):
             it5 = self.tbl_accts.item(i, 5)
             if it5 is not None:
                 it5.setToolTip(_close_eq_tip(r))
+            for j in (13, 14):
+                itj = self.tbl_accts.item(i, j)
+                if itj is not None:
+                    itj.setToolTip(_settle_eq_tip(r))
         self._filling = False
         self._sync_conn_buttons()
 
@@ -2266,6 +2467,12 @@ class TradePage(QWidget):
             # variety=品指数兜底（差一个基差），tooltip 里要说给用户听
             r["close_px_src"] = getattr(self, "_px_src", "") if adj else ""
             r["day_profit"] = closeeq.day_profit(eq, base)
+            # 🔴 参考口径（2026-12-11 用户要求）：不推导、直接用柜台昨结算。
+            # 这两个字段只给界面显示 / 合计用，**不参与任何决策**（不进 `_sum`
+            # 的 day_profit、不影响策略、不落盘）—— 它就是一个对账用的旁证。
+            r["settle_equity"] = float(r.get("pre_balance_equity") or 0.0)
+            r["settle_pnl"] = (eq - r["settle_equity"]
+                               if eq > 0 and r["settle_equity"] > 0 else None)
             # 收盘那一刻的最新权益记一份（换程序 / 次日兜底用）
             _b, _s, should = closeeq.close_equity(
                 name, eq, 0.0, day=today, data=book)
@@ -2437,7 +2644,7 @@ class TradePage(QWidget):
                 str(r["volume_orign"]), str(r["volume_left"]),
                 f"{r['limit_price']:.2f}" if r["limit_price"] else "市价",
                 "未成交" if r["status"] == "ALIVE" else "已结束",
-                r["last_msg"] or "",
+                _order_note(r),
             ]
             for j, v in enumerate(vals):
                 item = QTableWidgetItem(v)

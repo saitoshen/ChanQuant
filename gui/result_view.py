@@ -198,6 +198,38 @@ def _lots_text(v: float) -> str:
     return f"{v:,.0f}" if abs(v - round(v)) < 1e-6 else f"{v:,.2f}"
 
 
+def _short_factor(key: str) -> str:
+    """因子实例 id 的**中文可读名**，给 K 线光标那个透明框用。
+
+    用户 2026-12-10：「因子名字目前用了系统里头的英文代码名字，改成显示因子对应的
+    中文名字」。中文名在 `factors.FACTORS[键].label` 里本来就有（248 个全齐），
+    不用另建一张表 —— 另建就等于多一份要维护的名单，早晚和策略对不上。
+
+    周期必须留着：同一个 `mom_60` 在 5m 和 1w 上是两行不同的因子（配置里也是
+    按实例分开勾选、分开反用的），省掉就分不清是哪一份。数据源后缀（`_tq`）砍掉，
+    那是实现细节。
+
+        `mom_60@1w_tq` → `动量 60 日@1w`
+        `vol_20`       → `波动率 20`
+
+    查不到中文名（自定义因子还没注册、键写错）就原样返回键 —— 宁可显示英文，
+    也不能显示空白，那会让人以为这一行坏了。
+    """
+    s = str(key or "")
+    head, sep, tail = s.partition("@")
+    for suf in ("_tq", "_ts"):
+        if tail.endswith(suf):
+            tail = tail[: -len(suf)]
+    base = head
+    try:
+        spec = factors.FACTORS.get(head)
+        if spec is not None and getattr(spec, "label", ""):
+            base = str(spec.label)
+    except Exception:                    # noqa: BLE001 - 查不到就用原键
+        base = head
+    return f"{base}@{tail}" if (sep and tail) else base
+
+
 def _all_positive(series) -> bool:
     """这条曲线能不能画在对数轴上（每个点都得 > 0）。
 
@@ -553,6 +585,8 @@ class ResultView(QObject):
         # 十字光标：双击开/关，鼠标扫到哪根读哪根
         self._k_cross = False
         self._k_hover = -1
+        # 信息框停靠侧：左侧是默认（最新 K 线在右边，框别挡它）
+        self._k_tip_side = "left"
         self._k_axes: list = []
         self._k_cross_v: list = []
         self._k_cross_h = None
@@ -1787,7 +1821,15 @@ class ResultView(QObject):
 
         # 因子模式下多画一行分数曲线：能直接看到「分数在哪里穿过阈值、
         # 穿过去之后策略怎么走」，比只看三角标记有用得多。
-        has_score = "factor_score" in view_all.columns
+        # 🔴 「这块策略到底有没有用因子」（2026-12-11 用户：LI 是纯规则策略，
+        # 透明框和图上却列着一堆没用到的因子值）。
+        # `selected_keys` 由调用方按配置给：规则策略没勾因子过滤时是空表。
+        # 判据要**同时**看两件事：
+        #   ① `selected_keys` 非空（这次真的在算因子）；
+        #   ② 数据里确实有 `factor_score` 列。
+        # 只看 ② 的话，回测帧里本来就带这列（历史遗留），规则策略也会多画一格。
+        _has_keys = bool(getattr(self, "selected_keys", None))
+        has_score = _has_keys and "factor_score" in view_all.columns
         score_full = (
             view_all["factor_score"].to_numpy(float) if has_score else None
         )
@@ -1892,6 +1934,15 @@ class ResultView(QObject):
         # 盈利红、亏损绿（A 股习惯）。只在开仓点可见时才画——否则好几笔交易会
         # 全都从窗口左边缘起笔，看着像凭空冒出来的一堆线。平仓在窗口外时线画到
         # 右边缘，正好表示「还持有」。
+        #
+        # 🔴 **起点高度 = 开仓价，终点高度 = 平仓价**（用户 2026-12-10 明确）：
+        # 「持仓的 k 线的开始高度和结束高度，应该分别对应开仓价格和平仓价格」。
+        # 这是这条线的**信息价值**所在 —— 它就是这段持仓的盈亏，画在价格轴上才能
+        # 和 K 线比。取三角位置（`l-off` / `h+off`）等于把盈亏抹掉，是错的。
+        #
+        # ⚠ 之前有一版为了「线贴住三角」改成三角坐标，那是把这段线的语义改坏了。
+        # 要让线和标记连成一体，正确做法是**移动标记**（见下面 `marks` 的
+        # 绘制：开/平仓三角贴在连线的端点外侧），不是移动线。
         for e_i, x_i, d, p0, p1 in k_lines:
             if e_i < start or e_i >= start + win:
                 continue
@@ -1900,11 +1951,13 @@ class ResultView(QObject):
                 continue
             # 两头都用**真实成交价**（交易记录里的），不是窗口内某根的开盘价：
             # K 线内策略是在 bar 中间触价成交的，拿开盘价画线会在跳空那几笔上
-            # 画错方向，看着像盈利的其实是亏的
-            y1 = p1 if b == x_i else c[b - start]
+            # 画错方向，看着像盈利的其实是亏的。
+            # 平仓在窗口右侧之外时，右端落到窗口最后一根的收盘价（「还持有」）
+            ja, jb = e_i - start, b - start
+            y1 = p1 if b == x_i else c[jb]
             gain = (y1 - p0) * d
             ax.plot(
-                [e_i - start, b - start], [p0, y1],
+                [ja, jb], [p0, y1],
                 color=C_PROFIT if gain >= 0 else C_LOSSLINE,
                 ls=(0, (4, 3)), lw=1.15, alpha=0.88, zorder=5,
             )
@@ -1928,7 +1981,7 @@ class ResultView(QObject):
                 open_l[i_e - start] = open_l[i_e - start] or d > 0
                 open_s[i_e - start] = open_s[i_e - start] or d < 0
                 if lots > 0:
-                    lots_at.append((i_e - start, d, lots))
+                    lots_at.append((i_e - start, d, lots, float(_px)))
         for i_x, items in k_ext.items():
             if not (start <= i_x < start + win) or i_x in k_ent:
                 continue
@@ -1936,27 +1989,50 @@ class ResultView(QObject):
                 shut_l[i_x - start] = shut_l[i_x - start] or d > 0
                 shut_s[i_x - start] = shut_s[i_x - start] or d < 0
 
-        off = (h.max() - l.min()) * 0.028
+        # 🔴 三角标记**画在成交价上**，和持仓连线的端点重合（2026-12-11 用户：
+        # 「持仓连线没有在进出场价格上面」）。
+        #
+        # 以前三角画在 `l - off` / `h + off`（K 线外侧），线画在成交价，
+        # 两者分离 —— 图上看着「线悬在半空、三角浮在 K 线上方」，看不出这笔
+        # 到底在哪进出。现在统一到成交价：线连接两端，三角贴在两端外侧一丁点
+        # （`off` 只用来避免和线端重叠，不是「K 线外侧」那个偏移）。
+        off = (h.max() - l.min()) * 0.012
+        # 每根 bar 上该画的三角：取**该槽位记录的成交价**，同一根多笔取最后一笔
+        def _px_at(items_map, i_abs):
+            got = items_map.get(i_abs)
+            if not got:
+                return None
+            return float(got[-1][2])
         marks = [
-            (open_l, "^", C_LONG_SIG, -1, "开多"),
-            (shut_l, "v", C_LONG_SIG, +1, "平多"),
-            (open_s, "v", C_SHORT_SIG, +1, "开空"),
-            (shut_s, "^", C_SHORT_SIG, -1, "平空"),
+            (k_ent, "^", C_LONG_SIG, -1, "开多", 1),
+            (k_ext, "v", C_LONG_SIG, +1, "平多", 1),
+            (k_ent, "v", C_SHORT_SIG, +1, "开空", -1),
+            (k_ext, "^", C_SHORT_SIG, -1, "平空", -1),
         ]
-        for cond, marker, color, side, label in marks:
-            idxs = np.where(cond)[0]
-            if not len(idxs):
+        for items_map, marker, color, side, label, want_dir in marks:
+            xs, ys = [], []
+            for i_abs in range(start, start + win):
+                got = items_map.get(i_abs)
+                if not got:
+                    continue
+                for d, _lots, px in got:
+                    if int(d) != want_dir:
+                        continue
+                    xs.append(i_abs - start)
+                    ys.append(float(px) + (off if side > 0 else -off))
+                    break                       # 同一根同方向只画一个
+            if not xs:
                 continue
-            y = l[idxs] - off if side < 0 else h[idxs] + off
-            ax.scatter(idxs, y, marker=marker, s=72, c=color,
+            ax.scatter(xs, ys, marker=marker, s=72, c=color,
                        edgecolors="white", linewidths=0.9, zorder=6, label=label)
 
         # 手数标注。只在开仓那一侧写：平仓的手数和开仓一样，写两遍只会把图糊住。
         # 窗口里开仓太密（>30 笔）时不写 —— 那样每根旁边都挤一个数字，反而读不出
         # 任何东西；这种情况下把鼠标停在那一根上，信息框里照样有手数。
         if lots_at and len(lots_at) <= 30:
-            for j, d, lots in lots_at:
-                y = l[j] - off * 1.9 if d > 0 else h[j] + off * 1.9
+            for j, d, lots, px in lots_at:
+                # 贴在**成交价**三角的外侧（和三角同一个锚点，往外再让开一点）
+                y = float(px) - off * 3.2 if d > 0 else float(px) + off * 3.2
                 ax.annotate(
                     f"{_lots_text(lots)}手", (j, y),
                     ha="center", va="top" if d > 0 else "bottom",
@@ -2121,11 +2197,18 @@ class ResultView(QObject):
             float(c[0]), color="#64748b", lw=0.7, alpha=0.7, zorder=9, visible=False
         )
         # 压在「最新价」那个色块下面一行：两者都在右上角，贴太近会互相盖住
+        # 光标信息框的锚点。**默认贴左上角**（用户 2026-12-10：「透明框在右边，
+        # 而最新 k 线通常在右边，会挡住最新 k 线的图形」）——实时看盘时人盯的
+        # 就是最右边那几根，框压在右上角等于把要看的东西盖住。
+        # 落到左侧还有个好处：价格轴在左，人眼从轴往右扫，框先出现、不挡读价。
+        # 光标跑到左半边时再翻到右边（见 `_show_cross` 里的 `_k_tip_side`），
+        # 免得「框盖住正在看的那一根」这种事换个方向又发生一遍。
         self._k_tip = ax.text(
-            0.995, 0.875, "", transform=ax.transAxes, ha="right", va="top",
+            0.012, 0.985, "", transform=ax.transAxes, ha="left", va="top",
             fontsize=8.5, color="#e2e8f0", linespacing=1.5, zorder=10,
             bbox=dict(boxstyle="round,pad=0.42", fc="#0f172a", ec="#475569", alpha=0.78),
         )
+        self._k_tip_side = "left"
         self._k_tip.set_visible(False)
         self._k_hover = -1
         if self._k_cross:
@@ -2220,12 +2303,42 @@ class ResultView(QObject):
         return notes
 
     def _on_kline_click(self, ev) -> None:
-        """双击开/关十字光标。"""
-        if not getattr(ev, "dblclick", False) or ev.inaxes not in self._k_axes:
+        """双击开/关十字光标。
+
+        🔴 兜底要**宽**（2026-12-10 用户报「双击没法显示十字线和透明框」）：
+        原来只有 `ev.dblclick` 为真且 `ev.inaxes in self._k_axes` 才认，而
+        `self._k_axes` 是**上一次成功渲染**时建的列表 —— 重画被 `_defer_draw`
+        推迟、或渲染中途出过错，它就可能是空的/旧的，双击从此静默失效，
+        而且没有任何日志可查（用户只看到"双击没反应"）。
+
+        现在：`inaxes` 认不出时退回「画布里有这张图」这个更宽的判据；真出错
+        就写一行日志，别让交互功能悄悄失效。
+        """
+        if not getattr(ev, "dblclick", False):
             return
+        axes = ev.inaxes
+        ok = axes in self._k_axes if self._k_axes else (axes is not None)
+        if not ok:
+            # 双击落在图外（坐标轴边距、图例）时不算 —— 那是误触
+            if axes is None:
+                return
+            # 但在图内却认不出：说明 `_k_axes` 过期了，就地重建一次再放行，
+            # 不要因此让双击整个失效
+            try:
+                self._k_axes = list(self.canvas_k.fig.axes)
+            except Exception:                    # noqa: BLE001
+                pass
+            if axes not in self._k_axes:
+                return
         self._k_cross = not self._k_cross
         if self._k_cross and ev.xdata is not None:
-            self._show_cross(int(round(ev.xdata)))
+            try:
+                self._show_cross(int(round(ev.xdata)))
+            except Exception as exc:              # noqa: BLE001 - Qt 回调不能抛
+                # PySide6 里虚方法冒异常会 qFatal 直接把程序带走；而这里只是
+                # 「画一根十字线」，赔上整个交易终端不值。写一行状态让人知道。
+                traceback.print_exc()
+                self.status.emit(f"十字光标绘制失败：{type(exc).__name__}: {exc}")
         else:
             self._hide_cross()
 
@@ -2243,8 +2356,15 @@ class ResultView(QObject):
         if view is None or not len(view):
             return
         i = max(0, min(len(view) - 1, int(i)))
-        if draw and i == self._k_hover:
-            return              # 同一根不重画：鼠标横扫时会连着触发几十次
+        # 🔴 短路只在「光标本来就亮着、且还是同一根」时才成立（2026-12-10）。
+        # 原来只判 `i == self._k_hover`：双击时光标刚从隐藏翻成可见，而
+        # `_k_hover` 可能还残留着同一个下标（鼠标划过、或 `_hide_cross` 没被
+        # 调用）⇒ 这里直接 return，十字线和透明框都不出来，界面上就是
+        # 「双击没反应」。鼠标横扫的节流目的是省重画，不是省「让它可见」。
+        if (draw and self._k_hover == i
+                and any(bool(getattr(l, "get_visible", lambda: False)())
+                        for l in self._k_cross_v)):
+            return              # 同一根且已经亮着，不重画
         self._k_hover = i
         for ln in self._k_cross_v:
             ln.set_xdata([i, i])
@@ -2254,9 +2374,42 @@ class ResultView(QObject):
             self._k_cross_h.set_visible(True)
         if self._k_tip is not None:
             self._k_tip.set_text(self._bar_text(i))
+            self._k_tip_side = self._place_tip(i, len(view))
             self._k_tip.set_visible(True)
         if draw:
             self.canvas_k.draw_idle()
+
+    def _place_tip(self, i: int, n: int) -> str:
+        """把信息框挪到**光标对面那一侧**，别盖住正在看的那一根。
+
+        用户 2026-12-10：「透明框的位置在右边，而最新 k 线的位置通常在右边，
+        这样会挡住最新 k 线的图形」。
+
+        规则很简单但够用：
+          · 光标落在右半边（≥60%）⇒ 框贴左     ← 日常看盘就是这个位置
+          · 光标落在左半边        ⇒ 框贴右
+          · 中间一段维持原状（左），避免在 50% 附近抖动得像抽筋
+
+        阈值取 0.6 不是 0.5：实时盯盘时光标几乎总在右侧 20% 以内，用 0.5 会在
+        「稍微往中间拖一点」时来回翻面。0.6 给中间留出缓冲，翻面次数少一半。
+
+        返回实际停靠侧（"left" / "right"），调用方记下来，下次同样的侧不必重设 ——
+        `set_position` 会标脏、触发一帧重排，鼠标横扫时那是每秒几十次的白活。
+        """
+        frac = (i / max(1, n - 1)) if n > 1 else 1.0
+        want = "left" if frac >= 0.6 else "right"
+        if want == getattr(self, "_k_tip_side", "left"):
+            return want
+        try:
+            if want == "left":
+                self._k_tip.set_position((0.012, 0.985))
+                self._k_tip.set_horizontalalignment("left")
+            else:
+                self._k_tip.set_position((0.988, 0.985))
+                self._k_tip.set_horizontalalignment("right")
+        except Exception:                    # noqa: BLE001 - 挪不动就留在原处
+            pass
+        return want
 
     def _hide_cross(self) -> None:
         self._k_hover = -1
@@ -2303,14 +2456,168 @@ class ResultView(QObject):
             if not lab:
                 continue
             try:
-                row = factors_macro.asof_row(code, ts)
+                # 🔴 变量名不能叫 `row`（2026-12-10 现场：双击报
+                # `'Timestamp' object has no attribute 'index'`）。上面那个 `row`
+                # 是 `view.iloc[i]` 的**整行 K 线**，后面 `_k_factor_lines(row, ts)`
+                # 还要按列名读 `f_<因子id>`；这里一旦覆盖成 asof 的日期，
+                # 整个透明框就废了 —— 而且只在「配了宏观因子」时才复现。
+                #
+                # 🔴 **必须传 `self.df`**（2026-12-11 现场：IC 日线 bar 是 12-02，
+                # 光标却写「取自 2026-11-30」，而 12-01 才是它前一天）。不传 df
+                # 就只能拿日线的 00:00 当日线基准，`avail_hour=8` 一减落到
+                # **前天 16:00** ⇒ 报出来的日期比实际取数早一天。
+                # 取值路径（`_make`）一直传 df，所以是"报错日期"不是"取错值"，
+                # 但用户照这个日期判断对错，等于给了假证据。
+                asof_day = factors_macro.asof_row(code, ts, df=self.df)
             except Exception:  # noqa: BLE001 - 光标不该因为查日期而报错
                 continue
-            if row is not None and not pd.isna(row):
-                lines.append(f"{lab} 取自 {row:%Y-%m-%d}")
+            if asof_day is not None and not pd.isna(asof_day):
+                lines.append(f"{lab} 取自 {asof_day:%Y-%m-%d}")
+        # 逐因子明细：分数 / 权重 / 正用还是反用（2026-12-10 用户要求）。
+        # 光标上只给「综合分」看不出这一根到底是哪几个因子在推；调参时最想知道的
+        # 正是「这根 mom_20 是 +1.8，权重 1.0、正用」这种明细。
+        lines.extend(self._k_factor_lines(row, ts))
         for note in self._k_notes.get(ts, []) or []:
             lines.append(note)
+        lines.extend(self._k_aux_debug(row, ts))
         return "\n".join(lines)
+
+    def _k_aux_debug(self, row, ts) -> list[str]:
+        """`CHANQUANT_AUXDBG=1` 时在光标框末尾打 aux 诊断（2026-12-11）。
+
+        为什么加它：查看回测里补数段的期权/展期因子反复显示 NaN，进程内复现
+        却是通的 —— 说明差异在**用户那个进程里的帧**，不在代码逻辑。与其继续
+        猜，不如把「这一根上 raw 值到底有没有、`f_`/`s_` 列在不在、柱子里有没有
+        aux 原始列」直接写到光标框上，一张截图就能定位。
+
+        默认关（不加环境变量时返回空表），不影响日常。
+        """
+        import os as _os
+
+        if not str(_os.environ.get("CHANQUANT_AUXDBG", "")).strip() in ("1", "true"):
+            return []
+        keys = [str(k) for k in (self.selected_keys or []) if str(k)]
+        aux_raw = [c for c in ("pcr", "iv_near", "iv_next", "skew", "curv",
+                               "c1_close", "c2_close", "roll_intra")
+                   if c in getattr(row, "index", [])]
+        out = [f"—— aux 诊断 {ts} ——"]
+        for c in aux_raw:
+            v = row.get(c)
+            out.append(f"raw {c} = {'NaN' if pd.isna(v) else f'{float(v):.6g}'}")
+        for k in keys:
+            bits = []
+            for pref in ("s_", "f_"):
+                col = f"{pref}{k}"
+                if col in row.index:
+                    v = row.get(col)
+                    bits.append(f"{col}={'NaN' if pd.isna(v) else f'{float(v):+.4f}'}")
+                else:
+                    bits.append(f"{col}=缺列")
+            out.append(" ".join(bits))
+        return out
+
+    def _k_factor_lines(self, row, ts) -> list[str]:
+        """这一根上**策略用到的每个因子**：分数 / 权重 / 正反用。
+
+        数据从哪来：
+          · 分数 —— `df` 里的 `f_<因子实例 id>` 列（`ScorePack.raw`，和合成
+            综合分用的是同一份标准化值，不是另算一遍）
+          · 权重 —— `factor_cfg.weight_of(key)`（自定权重才有意义，其余口径返回 1.0）
+          · 正反 —— `factor_cfg.is_reversed(key)`（按实例 id 先查、退回纯键，
+            和周线那一份是不是一起反了的口径完全一致）
+
+        没有值的写 `NaN`（用户明确要求），不要留空 —— 空着看不出「没算」还是
+        「这段没数据」，而这两个的处理方式完全不同。
+
+        🔴 只列**策略真正用到的**因子：`selected_keys` 才是当前配置的因子集。
+        因子分析页那 200 个候选因子不能都塞进光标框 —— 那是另一页的事。
+        """
+        keys = [str(k) for k in (self.selected_keys or []) if str(k)]
+        if not keys:
+            return []
+        cfg = self.factor_cfg
+        out: list[str] = []
+        # 按当前配置逐条查。`row` 是这一根 bar 的 Series，缺列就写 NaN，
+        # 绝不能在这里 `.get()` 出一个 0 冒充「因子值为 0」
+        #
+        # 🔴 读 **`s_`（按策略口径标准化后的值）不是 `f_`（原始值）**
+        # （2026-12-10 用户报「所有因子分都是正数，可综合分是负的」）。
+        # `f_` 存的是原始量 —— vol_20 是波动率 0.03、illq 是流动性 1.12、
+        # atr_pct 是振幅 —— **天然非负**，所以光标上永远带 `+`，而综合分是
+        # 标准化后加权（有正有负），两者不在一个量纲上，并排看必然矛盾。
+        #
+        # 🔴 `s_` 的**口径跟着策略本身走**，不是写死 z-score：`FactorConfig`
+        # 允许给每个因子单独指定 `z` 或 `rank`（分位），`pack.fmat` 就是按
+        # `cfg.method_for(实例id)` 算的。这里原样读那列，再按实际口径标注，
+        # 让人一眼知道这个数是「几倍标准差」还是「分位百分位」。
+        for key in keys:
+            v = float("nan")
+            used = ""
+            # 🔴 列名用**字面量**，不引用 `fstrat.FCOL_STD` 那组常量（2026-12-11）：
+            # 回退到 0c4bf5b 之后 `factor_strategy` 里没有那两个常量了，而这段
+            # 代码是新版带过来的 —— 双击光标时抛
+            # `AttributeError: module 'ttrade.factor_strategy' has no attribute
+            # 'FCOL_STD'`，整条 `_show_cross` 被 except 吞掉，界面上就是
+            # 「双击没反应」。
+            #
+            # 🔴 优先读 `s_`（**标准化后**的值 = 参与合成综合分的那个数），
+            # 再退 `f_`（原始量）。2026-12-11 用户在光标框里看到
+            # 「布林带宽 1 分位 / 波动率突破 1 分位 / 日内区间 4 分位」——
+            # 全是极小值，因为 `f_` 存的是 `pack.raw` 原始量（0.03、1.12…），
+            # 不是标准化后的 z / 分位。两者的量纲完全不同，混着看必然矛盾。
+            for pref in ("s_", "f_", "f_std_", "f_raw_"):
+                col = f"{pref}{key}"
+                if col in row.index:
+                    try:
+                        v = float(row[col])
+                    except (TypeError, ValueError):
+                        v = float("nan")
+                    used = pref
+                    break
+            v_txt = "NaN" if not np.isfinite(v) else f"{v:+.2f}"
+            w_txt = ""
+            rev_txt = ""
+            if cfg is not None:
+                # 权重只有在「自定权重」口径下才有意义。其余口径（等权 / 滚动 IC /
+                # 因子与 / 因子或）根本没有「每个因子的权重」这回事，一律写 1.0
+                # 只会让人以为「都是 1 倍权重」—— 那和等权是一回事，但 IC 加权
+                # 明明在按 IC 调，写 1.0 就是假信息。所以这里按口径分开说。
+                mode = str(getattr(cfg, "weight_mode", "") or "equal").lower()
+                if mode == "custom":
+                    try:
+                        w_txt = f"  w={float(cfg.weight_of(key)):g}"
+                    except Exception:       # noqa: BLE001
+                        w_txt = "  w=NaN"
+                elif mode == "ic":
+                    w_txt = "  w=IC"
+                elif mode in ("and", "or"):
+                    w_txt = f"  {mode.upper()}"
+                # equal：不写 —— 等权是默认，写出来只是噪音
+                try:
+                    rev = bool(cfg.is_reversed(key))
+                    rev_txt = "  反用" if rev else "  正用"
+                    # 反用的因子，进综合分时**符号要翻**。只写「+0.39 反用」
+                    # 很容易读成「它贡献了 +0.39」—— 实际贡献是 −0.39。
+                    # 这里把翻完之后的贡献也标出来，省得自己脑内取反。
+                    if rev and np.isfinite(v):
+                        rev_txt += f"（贡献 {-v:+.2f}）"
+                except Exception:           # noqa: BLE001
+                    rev_txt = ""
+            # 口径标注：这个数是「几倍标准差」还是「分位百分位」，由策略自己
+            # 决定（`FactorConfig.method_for`，每个因子可以不同）。不写出来，
+            # 看到 +0.38 和 +38 会以为是同一个量纲的两种精度。
+            unit_txt = ""
+            if used in ("s_", "f_", "f_std_") and cfg is not None:
+                try:
+                    m = str(cfg.method_for(key) or "z").lower()
+                    unit_txt = " σ" if m == "z" else (" 分位" if m == "rank" else "")
+                except Exception:           # noqa: BLE001
+                    unit_txt = ""
+            out.append(f"{_short_factor(key)} {v_txt}{unit_txt}{w_txt}{rev_txt}")
+        if out:
+            # 和上面那几行隔开，一眼能看出这是「因子明细」而不是又一条行情读数
+            out.insert(0, "— 因子（分/w/方向）—")
+        return out
 
     # ---------------------------------------------------------- 窗口滚动 / 缩放
 
@@ -3840,6 +4147,26 @@ class ResultView(QObject):
             return
         self._render_kline()
 
+    def _blit_miss(self, why: str) -> None:
+        """记一次 blit 回落（排障用）。
+
+        blit 失败就等于整图重建（实测 168ms），3 次/秒就吃掉一半主线程 ——
+        用户看到的就是「切到研究页就卡」。这里按原因计数，累计 20 次打一行，
+        既能看到「压根没成功过」，也不会每帧刷屏。
+        """
+        try:
+            st = getattr(self, "_blit_stat", None)
+            if st is None:
+                st = self._blit_stat = {}
+            st[why] = st.get(why, 0) + 1
+            total = sum(st.values())
+            if total % 20 == 0:
+                top = sorted(st.items(), key=lambda kv: -kv[1])[:3]
+                print(f"[BLIT] 累计回落 {total} 次："
+                      + "、".join(f"{k}×{v}" for k, v in top), flush=True)
+        except Exception:                    # noqa: BLE001
+            pass
+
     def _k_prepare_blit(self) -> None:
         """整图重建之后存背景 + 记下最后一根的坐标范围，供同根内 blit。"""
         self._k_bg = None
@@ -3872,9 +4199,12 @@ class ResultView(QObject):
         """
         st = self._k_live
         if not st or self._k_bg is None:
+            self._blit_miss("no-bg")
             return False
         view = self._k_bars
         if view is None or len(view) != st["n"] or not len(view):
+            self._blit_miss(f"n-changed {len(view) if view is not None else 'None'}"
+                            f"!={st.get('n')}")
             return False
         i = len(view) - 1
         try:
@@ -3887,6 +4217,7 @@ class ResultView(QObject):
             return False
         lo, hi = st["ylim"]
         if not (lo <= l and h <= hi):
+            self._blit_miss(f"out-of-range l={l:.1f} h={h:.1f} ylim=({lo:.1f},{hi:.1f})")
             return False           # 出界要重算 y 轴，只能整图重建
         half = 0.31 if len(view) < 400 else (0.375 if len(view) < 1200 else 0.45)
         span = max(float(hi - lo), 1e-9)
@@ -3917,7 +4248,8 @@ class ResultView(QObject):
             cv.blit(fig.bbox)
             return True
         except Exception as exc:                       # noqa: BLE001
-            # 只在 DEBUG 下说：正常回落是设计，不该刷屏；但排查「怎么没变快」
-            # 时需要知道是哪一个图元改不动
+            # 正常回落是设计，不刷屏；但要能统计到 —— 「怎么没变快」的排查
+            # 全靠这个计数（2026-12-11「切到研究页就卡」）。
             logging.getLogger("ttrade.result_view").debug("blit 回落：%r", exc)
+            self._blit_miss(f"exc {type(exc).__name__}")
             return False

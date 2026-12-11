@@ -194,17 +194,57 @@ def _hour_has_session(m: int, segs) -> bool:
     return False
 
 
-def has_session(t, symbol: str, exchange: str) -> bool:
-    """`t` 所在的这一小时里有没有交易（按这个品种的时段表）。
+def _in_segment(m: int, segs) -> bool:
+    """`m`（相对基准日 0 点的分钟数）**是否落在**某个交易时段内（左闭右开）。
 
-    1h bar 按钟表整点切，起点**可以落在休市里**（上期所 13:00 那根只含
-    13:30-14:00 的数据），所以判「有交集」而不是「起点在时段内」。
+    跨零点的夜盘（`b < a`）把结束时刻补到第二天；凌晨那几小时折到 +1440 再比。
+    """
+    for a, b in segs:
+        end = b if b > a else b + 1440
+        for mm in (m, m + 1440, m - 1440):
+            if a <= mm < end:
+                return True
+    return False
+
+
+def has_session(t, symbol: str, exchange: str, period: str | None = None) -> bool:
+    """`t` 这根 bar 该不该存在（按这个品种的时段表）。
+
+    🔴 **必须按周期分开判**（2026-12-11 用户：「10点15到10点25本来就是商品停市
+    时间，这个在品种信息表里面有」）：
+
+      · **按钟表切的周期**（1h / 2h / 4h / 日线）⇒ 判「这一小时与时段**有交集**」。
+        上期所 13:00 那根 1h 只含 13:30-14:00 的数据，起点落在休市里也必须算存在。
+
+      · **自然切分的分钟周期**（5m / 15m / 30m）⇒ 判「**起点落在时段内**」。
+        纸浆 09:00-10:15、10:30-11:30，5m 的 10:20 / 10:25 两根**根本不存在**；
+        用「有交集」判会把它们当成「缺了 3 根」（现场 12-11 10:15/10:20/10:25），
+        于是冷启动那条策略永远卡在「先补历史再算信号」，一颗信号都不出。
+
+    `period=None` 时按老口径（有交集）—— 兼容只在 1h 语境下调用它的老代码。
     """
     try:
         ts = pd.Timestamp(t)
     except (TypeError, ValueError):
         return False
-    return _hour_has_session(ts.hour * 60 + ts.minute, _sessions(symbol, exchange))
+    segs = _sessions(symbol, exchange)
+    m = ts.hour * 60 + ts.minute
+    if period is not None and _is_clock_aligned(period):
+        return _hour_has_session(m, segs)
+    if period is not None:
+        return _in_segment(m, segs)
+    return _hour_has_session(m, segs)
+
+
+def _is_clock_aligned(period: str) -> bool:
+    """这个周期是不是按「钟表整点」切的（1h 及以上）。
+
+    分钟周期从 09:00 起算、按 5/15/30 分钟自然切，每根 bar 的区间都在
+    `[t, t+周期)` 之内，起点不在时段里就说明这根不存在。
+    1h 及以上的起点可能落在休市里而内容仍跨到开盘后（13:00 那根）。
+    """
+    sec = rt_sec(period)
+    return sec >= 3600 or sec <= 0
 
 
 def night_dead(t) -> bool:

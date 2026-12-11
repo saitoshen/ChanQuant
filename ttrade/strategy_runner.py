@@ -60,7 +60,7 @@ from ttrade import strategy_store as SStore
 from ttrade import specs, symbols_info
 from ttrade.market_feed import MarketFeed
 from ttrade.backtest import size_lots_intrabar, size_plan
-from ttrade.strategies import STRATEGIES, next_levels, run_strategy, lookback_bars
+from ttrade.strategies import STRATEGIES, next_levels, run_strategy
 from ttrade.tqfetch import PERIOD_SEC
 from ttrade.tqlive import (BACKEND_LABELS, AccountSpec, bars_from_serial,
                            merge_live)
@@ -554,10 +554,6 @@ class SlotState:
     #: 历史遗留：账本均价。去台账后引擎既不读也不写；留着字段只是为了不牵动
     #: 自检里「改均价不许影响两列盈亏」那条护栏（它正是当年跟错账的证据）。
     cost: dict = field(default_factory=dict)
-    #: 因子 raw 值的增量缓存（2026-12-09）。一条策略一份：配置不同别混用。
-    #: 每条新 bar 只重算尾巴，而不是把整段历史重跑一遍 —— 72 因子实测
-    #: 521ms → 105ms（4.9×），100 条策略一根 bar 省 40 秒。
-    fac_cache: object = None
     #: 本交易日**已经落袋**的平仓盈亏（元）。当日盈亏 = 这个 + 持仓盈亏。
     #: 🔴 2026-11-29 用户定稿口径（三轮）：
     #:   「当日平仓盈亏不是应该就看实时和历史数据拼接的回测记录就好了吗？」
@@ -941,21 +937,6 @@ class MlSignals:
         self._q: queue.Queue = queue.Queue()
         self._queued: set[str] = set()
         self._stop = False
-        self._t: threading.Thread | None = None
-
-    def _ensure_thread(self) -> None:
-        """**懒启动**泵线程（2026-12-09）。
-
-        🔴 原来在 `__init__` 里就 `threading.Thread(...).start()`：每 new 一个
-        `MlSignals` 就多一条**永不退出**的 daemon 线程，而 `PortfolioRunner`
-        每造一次就 new 一个。自检跑完一轮攒了 11 条 `ml-live` 在空转等队列，
-        主线程随后在 Qt 里等事件时被拖到假死（py-spy 抓到主线程停在
-        `PortfolioPage._build_strategy_card`，11 条 ml-live 全挂在 `Queue.get`）。
-        绝大多数策略根本不是 ML —— 没提交过任务就不该有这条线程。
-        """
-        if self._t is not None and self._t.is_alive():
-            return
-        self._stop = False
         self._t = threading.Thread(target=self._loop, daemon=True, name="ml-live")
         self._t.start()
 
@@ -973,7 +954,6 @@ class MlSignals:
         """
         if df is None or len(df) < FACTOR_MIN_BARS:
             return
-        self._ensure_thread()
         with self._lock:
             self._jobs[key] = {"df": df, "cfg": cfg, "keys": list(keys),
                                "predictor": predictor, "extra": dict(extra or {})}
@@ -2841,12 +2821,6 @@ class PortfolioRunner:
         的那根，再交给 `CrossLive`。
         """
         out: dict = {}
-        # 🔴 **要么全带实时段、要么全不带**（2026-12-10 用户现场：截面对冲策略大面积
-        # 仓位不一致）。截面是「同一时刻的横截面排序」—— 一条腿带着实时 bar、另一条
-        # 退回「库尾为止」，两条腿的末根差一根，算出来的强弱排名就是假的，整篮权重
-        # 跟着错。所以先扫一遍：只要有**任何一条**腿用不了实时帧，整篮统一退回
-        # 库尾历史（价格链连续、不会造假跳空），保证所有腿的末根对齐。
-        use_hist_only = self._cross_any_degraded(x, sts)
         for st in sts:
             _subscribe_slot(self, st)
             key = self._skey(st.cfg)
@@ -2859,10 +2833,7 @@ class PortfolioRunner:
             got = x.frames.get(k)
             if got is None or got[0] != last:
                 self._sync_underlying(st, key)
-                if use_hist_only:
-                    df = pd.DataFrame()          # 整篮统一走库尾历史
-                else:
-                    df = self._signal_frame(st, kl)
+                df = self._signal_frame(st, kl)
                 if df is None or df.empty or not st.frame_ok:
                     # 🔴 **换月不许整篮停**（2026-12-04 用户：截面策略里一个品种换月，
                     # 整条截面就不算了）。截面是一篮子同时刻的横截面，缺一条腿本来
@@ -2890,41 +2861,6 @@ class PortfolioRunner:
                 st.last_bar = last
             out[k] = x.get(k)
         return out, ""
-
-    def _cross_any_degraded(self, x, sts: list) -> bool:
-        """这一篮子里**有没有任何一条腿**拿不到实时 bar。
-
-        有就整篮退回「库尾为止」的前复权历史（见 `_cross_frames` 里的注释：
-        横截面必须末根对齐，腿之间差一根排名就错）。
-
-        🔴 判据只查「有没有实时 bar」，不查 `build_frame` 的结论（2026-12-10）：
-        ① 这正是导致**末根不齐**的唯一原因 —— 其它降级（换月 / 缺交易日）是
-           整条腿都没有可用帧，`_cross_frames` 里本来就会连带处理；
-        ② 查 `build_frame` 要对每条腿多跑一次装配，一篮十几条腿等于算两遍，
-           截面在调仓时刻本来就紧；
-        ③ 一根 bar 上结论稳定，不需要预演。
-        """
-        for st in sts:
-            key = self._skey(st.cfg)
-            kl = self._klines.get(key)
-            if kl is None or not len(kl):
-                continue                    # 没订阅上，后面会返回「等齐一篮子」
-            last = int(kl["datetime"].iloc[-1])
-            got = x.frames.get(st.cfg.key())
-            if got is not None and got[0] == last:
-                continue                    # 这根 bar 已经算过，不重复判
-            n = int(tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[1])
-            if n > 1:
-                continue                    # 合成周期由源周期决定，下面按源段判
-            try:
-                from ttrade.tqlive import bars_from_serial
-
-                live = bars_from_serial(kl, st.cfg.period)
-            except Exception:               # noqa: BLE001
-                return True
-            if live is None or live.empty:
-                return True                 # 这一腿没有实时段 ⇒ 整篮都别带
-        return False
 
     def _cross_history_only(self, st: SlotState) -> pd.DataFrame | None:
         """该腿拿不到可用帧时，退回「库尾为止」的前复权历史。
@@ -4017,125 +3953,6 @@ class PortfolioRunner:
         return out
 
     def _signal_frame(self, st: SlotState, kl) -> pd.DataFrame:
-        """算信号用的行情 —— **走公共装配器 `frame_build.build_frame()`**。
-
-        🔴 2026-12-09 用户第三次提同一个病：研究页 / 查看回测 / 实盘三处的
-        「数据获取和加载方式」不一样，信号经常不一致。根因是这三处各写了一套
-        装配（读库 / 补数 / 挂衍生列 / 拼帧 / 切窗口），改一处忘另两处就分叉。
-        现在装配只有一份实现，这里只负责把引擎的状态翻成 `FrameReq`，再把
-        `Frame.status` 翻回 `st.frame_ok / st.frame_note`。
-
-        引擎**独有**的东西留在这里，不进公共层：`_degrade` 的「丢 last_bar 重试」
-        节流、`st.based` 门栓（同日缺 bar 只在冷启动判）、`_maybe_switch_topup`
-        催补库。这些都是「实盘怎么用这一帧」的策略，不是「这一帧怎么装配」。
-        """
-        from ttrade import frame_build as FB
-
-        if not FB.USE_FRAME_BUILD:
-            return self._signal_frame_legacy(st, kl)
-        key = self._skey(st.cfg)
-        try:
-            live = bars_from_serial(kl, st.cfg.period)
-        except Exception:                     # noqa: BLE001
-            live = pd.DataFrame()
-        if live is None or live.empty:
-            st.frame_ok = False
-            st.frame_note = "实时 bar 序列为空（订阅还没回填）"
-            return pd.DataFrame()
-
-        n = tqdata.PERIODS.get(st.cfg.period, (st.cfg.period, 1))[1]
-
-        def _degrade(note: str, out=None, *, retry: bool = True):
-            """降级帧：打标记，并按节流丢掉 `last_bar` 让下一轮重读。
-
-            🔴 为什么必须丢 `last_bar`：`_refresh_signal()` 是**先**把
-            `st.last_bar = last` 写掉、**再**调这里的。不丢的话「同一根 bar 不
-            重算」那道闸门会把这条策略**永久**钉在降级帧上（2026-11-23 白银）。
-            节流 5 秒：真·没有历史时不能每个 tick 都去读几十万行。
-            """
-            st.frame_ok = False
-            st.frame_note = note
-            if retry:
-                now = time.time()
-                seen = getattr(self, "_frame_retry", None)
-                if seen is None:
-                    seen = self._frame_retry = {}
-                if now - seen.get(key, 0.0) > 5.0:
-                    seen[key] = now
-                    st.last_bar = None
-            return pd.DataFrame() if out is None else out
-
-        # 🔴 柜台源要带 feed（基础行情补数用）；天勤源的 live 本来就带历史，
-        # 补数段会被 `build_frame` 自动跳过（`_base_segment` 自己判 `need_feed`）
-        feed = None if getattr(self, "_feed_is_tq", True) else self.feed
-        f = FB.build_frame(FB.FrameReq(
-            symbol=st.cfg.symbol, exchange=st.cfg.exchange, period=st.cfg.period,
-            live=live, live_mode=True, need_feed=feed is not None, feed=feed,
-            curve_source="tq", tag=st.cfg.sid or ""))
-        if f.reloaded:
-            # 库变了：引擎自己那份 `_qfq_base` 快照也一起作废，别留着旧副本
-            # （研究页要读它算历史信号，两处不能一新一旧）
-            self._qfq_base.pop(key, None)
-        if f.status == FB.OK:
-            out = self._with_aux(st, f.df) if n else self._with_aux(st, f.df)
-            # 合成周期已在公共层里做完（先补数再合成），这里只叠衍生列 + 现算
-            self._overlay_live_aux(st, out)
-            st.frame_ok = True
-            st.frame_note = f.note
-            self._gap_note.pop(key, None)
-            return out
-        # ---- 降级分支：逐种翻成人话，并保留引擎专属的补救动作 ----
-        if f.status == FB.SWITCH:
-            # 换月只能写库让因子整段重刷 —— 催一次补库（一天一户最多一次）
-            self._base_note(st, f.note)
-            try:
-                self._maybe_switch_topup(st)
-            except Exception:                 # noqa: BLE001
-                pass
-            return _degrade(f.note)
-        if f.status == FB.LATE:
-            # 本地库可能已经补上了（历史缓存是读那一刻的快照）—— 但**不许每根
-            # bar 都去清缓存重读**：`late` 在午休 / 收盘后是常态，每 tick 重读
-            # 几万行会让整个引擎停摆（2026-12-09 自检就是这么卡到 5 分钟的）。
-            # 只有「库里最后一根比自己手上这份新」时才清，和旧实现一个口径。
-            try:
-                db_last = tqstore.last_dt(st.cfg.symbol, st.cfg.exchange,
-                                          st.cfg.period)
-            except Exception:                 # noqa: BLE001
-                db_last = None
-            cur = self._qfq_base.get(key)
-            cur_last = None if cur is None else cur.index[-1]
-            if db_last is not None and (cur_last is None or db_last > cur_last):
-                FB.clear_cache()
-                self._qfq_base.pop(key, None)
-                self._log(f"{st.title()}：本地库已补到 {db_last:%m-%d %H:%M}，"
-                          "重读前复权历史（不用重启）")
-                return _degrade(f.note)
-            return _degrade(f.note, retry=False)
-        if f.status == FB.HOLE:
-            # 🔴 同一天内部的缺口**只在冷启动、还没播种时**拦（用户 2026-12-09
-            # 第二次强调：「补数据一次之后，数据就在实盘的策略数据内存里头了」）。
-            # 播种之后「数据到齐没」由帧尾闸继续管，两道闸分工不重叠。
-            if getattr(st, "based", False):
-                st.frame_ok = True
-                st.frame_note = f.note
-                return self._with_aux(st, f.df) if not f.df.empty else live
-            self._base_note(st, f.note)
-            return _degrade(f.note, retry=False)
-        if f.status == FB.NO_HISTORY:
-            # 读不到前复权历史也别把策略打死：退回实时原始价，至少还出得了信号
-            if getattr(self, "_gap_note", {}).get(key) != f.note:
-                self._gap_note[key] = f.note
-                self._log(f"{st.title()}：{f.note}")
-            return _degrade(f"没有本地历史，用实时原始价 {len(live)} 根")
-        # GAP 及其它
-        if getattr(self, "_gap_note", {}).get(key) != f.note:
-            self._gap_note[key] = f.note
-            st.last_action = f.note
-            self._log(f"{st.title()}：{f.note}")
-        return _degrade(f.note)
-
-    def _signal_frame_legacy(self, st: SlotState, kl) -> pd.DataFrame:
         """算信号用的行情：**本地前复权历史 + 实时 bar**。
 
         回测（详情页）走 `tqdata.load_main(adjust="qfq")`，实盘必须同一份口径 ——
@@ -4414,35 +4231,13 @@ class PortfolioRunner:
             out = fstrat.run_factor_strategy(
                 df, mode or "single", list(st.cfg.factor_keys or []),
                 fc, extra=self._period_extra(st, fc), base_period=st.cfg.period,
-                raw_cache=self._fac_cache(st),
             )
             self._note_dropped(st, list(st.cfg.factor_keys or []), out)
             self._note_theo_entry(st, df, out.df["signal"])
             sig = out.df["signal"].iloc[-1]
             return 0 if pd.isna(sig) else int(sig)
 
-        # 🔴 **规则策略只喂尾部一段**（2026-12-10）。原来每根 bar 都拿整段
-        # 26 万根进去，而 `cta_break` 只关心最近 `hold_bars` 根 —— 实测 AG 5m
-        # 整段 178ms、尾窗 3000 根 5.3ms（33 倍）。27 品种一根 bar 就差 4.7 秒，
-        # 正是「发单比理论晚 20~30 秒」的一部分。
-        #
-        # 长度由 `lookback_bars()` 从参数推算（取最大整数 × 3 + 64，下限 600）。
-        # 不写死固定值：`sbbox_mini` 的 `exit_n=747` 这类参数会超过 600，
-        # 切短了会把入场点切在窗口外，末根信号直接算错（实测 300 根时
-        # `cta_break` 末根 −1、全量 0）。
-        #
-        # ⚠ 只在**实盘算信号**这条路上裁。回测 / 研究页 / 查看回测都要整段 ——
-        # 它们要的是完整曲线，不是「只要最后一根」。
-        # 🔴 「规则 + 因子过滤」这条**不许裁**：`run_rule_with_filter` 要拿整段 df
-        # 的因子分数和规则信号逐根对齐，裁了长度就对不上（自检当场报
-        # `Length of values (600) does not match length of index (5064)`）。
-        # 只有纯规则那条路才裁 —— 它只要最后一根。
-        n_lb = lookback_bars(st.cfg.rule_key, st.cfg.rule_params)
-        if needs_factor:
-            rule_df = df
-        else:
-            rule_df = df if len(df) <= n_lb else df.tail(n_lb)
-        rule = run_strategy(rule_df, st.cfg.rule_key, st.cfg.rule_params,
+        rule = run_strategy(df, st.cfg.rule_key, st.cfg.rule_params,
                             reverse=bool(getattr(st.cfg, "rule_reverse", False)))
         if not needs_factor:
             # K 线内那一族要带上策略自己给的止损距离、触发价和出场标志：
@@ -4450,11 +4245,8 @@ class PortfolioRunner:
             # 反推要求两个配置和策略参数一字不差），开仓那一根也要按回测那台
             # 状态机找（进出场都会改变「当前这笔是哪根开的」），不能假设
             # 「信号下一根就成交」，也不能只看 signal 列
-            # 传入的行情必须是**规则真正吃的那一份**（`rule_df`），不能是整段 df：
-            # 裁了尾窗时两者长度不同，`_note_theo_entry` 内部按位置找开仓那根，
-            # 长度一错就整体错位
             self._note_theo_entry(
-                st, rule_df, rule["signal"],
+                st, df, rule["signal"],
                 rule["stop_dist"] if "stop_dist" in rule.columns else None,
                 rule["entry_long"] if "entry_long" in rule.columns else None,
                 rule["entry_short"] if "entry_short" in rule.columns else None,
@@ -4469,30 +4261,11 @@ class PortfolioRunner:
             df, rule["signal"].to_numpy(int), mode or "single",
             list(st.cfg.factor_keys or []), fc,
             extra=self._period_extra(st, fc), base_period=st.cfg.period,
-            raw_cache=self._fac_cache(st),
         )
         self._note_dropped(st, list(st.cfg.factor_keys or []), out)
         self._note_theo_entry(st, df, out.df["signal"])
         sig = out.df["signal"].iloc[-1]
         return 0 if pd.isna(sig) else int(sig)
-
-    def _fac_cache(self, st: SlotState):
-        """这条策略的因子增量缓存（懒建）。
-
-        用 `getattr` 取：自检 / 脚本里的轻量桩（`SimpleNamespace` 之类）不一定
-        带这个字段，缺了就当场建一个挂上去 —— 不该因为一个可选优化让整条信号
-        链路炸掉（2026-12-09 自检就是这么红的）。
-        """
-        c = getattr(st, "fac_cache", None)
-        if c is None:
-            from ttrade.factor_cache import FactorCache
-
-            c = FactorCache()
-            try:
-                st.fac_cache = c
-            except Exception:          # noqa: BLE001 - 桩是只读的也无所谓
-                pass
-        return c
 
     def _period_extra(self, st: SlotState, fc) -> dict:
         """跨周期因子要用的别的周期行情：`{周期: DataFrame}`。
@@ -4637,32 +4410,6 @@ class PortfolioRunner:
         回测（`DataStore` 挂过）显示空仓、实盘显示 +1 手，而日志里没有任何线索。
         现在失败会写一行原因（每槽位每周期只报一次），下次一眼能看到。
         """
-        # 🔴 **必须走同一个缓存**（2026-12-10）：`attach_for_period` 单次 20+ms，
-        # 而这里每帧每个品种都会调一次 —— 实测一条 27 品种的 5m 策略每帧白花
-        # 0.6 秒。`_aux_frame` 早就按 (品种, 交易所, 周期, 末根, 根数) 缓存了，
-        # 只是 `_with_aux` 当时没接上（它是另一条历史更久的路径）。
-        #
-        # 缓存键和 `_aux_frame` 完全一致，两边共用一份 `_aux_cache`：同一份行情
-        # 从哪条路进来都命中同一格，不会算出两份口径。
-        #
-        # ⚠ 只缓存 `attach_for_period` 这一段。下面的 `_overlay_live_aux` 用实时
-        # 报价覆盖**最后一根活 bar**，那是每 tick 都要重做的 —— 连它一起缓存，
-        # 盘中价差就永远停在第一帧。
-        cache = getattr(self, "_aux_cache", None)
-        if cache is None:
-            cache = self._aux_cache = {}
-        ckey = None
-        try:
-            ckey = (st.cfg.symbol, st.cfg.exchange, st.cfg.period,
-                    df.index[-1], len(df))
-            hit = cache.get(ckey)
-            if hit is not None:
-                out = hit.copy()          # 调用方会就地改列，给副本
-                self._check_aux_fresh(st, out)
-                self._overlay_live_aux(st, out)
-                return out
-        except Exception:                  # noqa: BLE001
-            ckey = None
         try:
             from ttrade.auxdata import attach_for_period
 
@@ -4673,14 +4420,6 @@ class PortfolioRunner:
                 st, f"衍生列挂不上（{type(exc).__name__}: {exc}）⇒ 展期 / 期权那几个"
                     "因子本轮没有值，信号会比回测少几票 —— 回测是挂过衍生列的")
             return df
-        if ckey is not None:
-            try:
-                cache[ckey] = out.copy()
-                if len(cache) > self.AUX_CACHE_MAX:
-                    cache.clear()
-                    cache[ckey] = out.copy()
-            except Exception:              # noqa: BLE001
-                pass
         if len(out.columns) <= len(df.columns):
             # 不报错但也没挂上：品种没有衍生文件，或文件里没有重叠的交易日。
             # 前者正常（纯价格因子照样能跑），后者是数据没更新 —— 说清楚是哪种

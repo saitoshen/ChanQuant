@@ -16,6 +16,7 @@ import copy
 import os
 import re
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -977,6 +978,12 @@ class DataStore:
         self._cache[ck] = df
         return self._with_live_tail(df, key, period)
 
+    #: 主线程是否允许阻塞式补数。默认 **False**（「没启动实时也卡」的根治）。
+    #: 只有**明确知道要等**的场合才临时打开 —— 目前只有组合页「查看回测」的
+    #: 后台预取（`_prepare` 虽然跑在主线程，但它本来就是「点了按钮在等结果」，
+    #: 不是「随手看一眼就卡住」那种）。
+    _allow_tail_on_main = False
+
     def set_live_api_provider(self, fn) -> None:
         """注入「拿已有会话 api」的函数（由主窗口接到 LiveController）。
 
@@ -1009,9 +1016,25 @@ class DataStore:
 
         只在**本地库尾明显落后**（今天这根还没落库）且**有会话**时才动手；
         补不到就返回 None，调用方照旧用本地帧 —— 绝不因为补数失败让回测打不开。
+
+        🔴 **绝不在 GUI 主线程上调用**（2026-12-10 用户：「策略研究页没启动实时
+        也经常卡住」）。`get_kline_serial` 是同步阻塞的 —— 它内部要等天勤那边
+        把这一段数据准备好，网络慢时几秒到十几秒。而这个方法被
+        `DataStore.get()` 调用，`get()` 又在研究页的取数链上跑在主线程：
+        只要交易页连着账户（`_live_api_provider` 会优先借它的 api），
+        **没点「启动实时」也照样卡**。
+
+        所以主线程一律不连网，直接返回 None 让调用方用本地帧 ——
+        少几根跟卡死比，后者严重得多。要补数请到后台线程里调
+        `fetch_tail()`（组合页逐腿补数就是这么走的）。
         """
         import time as _t
 
+        if (threading.current_thread() is threading.main_thread()
+                and not self._allow_tail_on_main):
+            # 记一次原因，界面上要能看出「这段是没补，不是没有」
+            self.last_error = "库尾补数已跳过（GUI 主线程不做阻塞式取数）"
+            return None
         api = self._live_api()
         if api is None or df is None or not len(df):
             return None
@@ -1079,10 +1102,71 @@ class DataStore:
             try:
                 from ttrade.auxdata import attach_for_period, curve_source_of
 
-                tail = attach_for_period(tail, sym, ex, period, AUX_DIR,
-                                         curve_source=curve_source_of(period))
-            except Exception:                    # noqa: BLE001
-                pass
+                # 🔴 **接在库尾后面一起挂，再拆回来**（2026-12-11）。
+                #
+                # 直接把 1~6 根补数段单独丢给 `attach_for_period` 不行：
+                # `attach_intraday` 要用「前一根/前几天」做 asof 定位，样本太少时
+                # 期权 / 展期那几列**整列 NaN**（用户现场：查看回测的补数段
+                # 其余因子都有值，只有「隐含波动率(主力)」是 NaN，于是分数不同
+                # ⇒ 查看回测「当前状态：空仓」，而研究页和实盘都还持着空单）。
+                #
+                # 拼上库尾最后 300 根一起挂，挂完只取回补数段那几行 —— 行数够，
+                # asof 能对上；多算的 300 行是内存里的视图，不影响库。
+                _pre = df.tail(300) if df is not None and len(df) else None
+                if _pre is not None and len(_pre):
+                    _both = pd.concat([_pre, tail])
+                    _both = _both[~_both.index.duplicated(keep="last")]
+                    _both = _both.sort_index()
+                    _att = attach_for_period(_both, sym, ex, period, AUX_DIR,
+                                             curve_source=curve_source_of(period))
+                    _tail_idx = tail.index
+                    tail = _att[_att.index.isin(_tail_idx)]
+                else:
+                    tail = attach_for_period(tail, sym, ex, period, AUX_DIR,
+                                             curve_source=curve_source_of(period))
+            except Exception as exc:                    # noqa: BLE001
+                # 不静默：挂不上 aux 会让期权/展期因子整列 NaN，进而分数不同、
+                # 信号与实盘分叉。至少留一行日志能查。
+                try:
+                    print(f"[补数] 挂衍生列失败 {sym}_{ex} {period}："
+                          f"{type(exc).__name__}: {exc}", flush=True)
+                except Exception:                       # noqa: BLE001
+                    pass
+            # 🔴 日频快照补不上时（补数段跨了周末 / 衍生文件本身停更），
+            # **下载来算**，不是订阅现算（2026-12-11 用户定）：
+            #   「想起来了，这个补昨日数据是不需要订阅的，只需要下载来算好就行」
+            #   「实盘没跑的时候就查看回测这边自己订阅吧 …… 看信号就要看到准确信号」
+            #
+            # 分两层：
+            #   · 昨天（D-1）**有**快照 ⇒ 上面 `attach` 已经铺上了，什么都不做；
+            #   · 昨天**缺**（`aux_stale_days() >= 2`）⇒ 走 `supplement()`，
+            #     天勤会话拉真实合约 → 重算展期 CSV / 期权库。这是下载 + 落盘，
+            #     不是实时订阅，也不会碰实盘引擎的任何订阅。
+            #
+            # 🔴 这里**绝不调用** `live_aux_snapshot()`（那是给「盘中活 bar」用的，
+            # 会 request_quote 订阅合约）。用户明确：「补昨日数据不需要订阅」。
+            try:
+                from ttrade import live_data as _LD
+
+                _need = {"curve": True, "opt": True}
+                _stale = _LD.aux_stale_days(sym, ex, _need)
+                if any(v >= 2 for v in _stale.values()):
+                    # 只补真正缺的那几样；补数慢，放后台线程，不堵界面。
+                    # `source="tq"` 必传：实盘/分钟周期一律天勤源，不传会被
+                    # 当成 "both" 连带跑一遍 Tushare 全市场 update_aux。
+                    _todo = {k: True for k, v in _stale.items() if v >= 2}
+                    _todo["source"] = "tq"
+                    print(f"[补数] {sym}_{ex} 日频 aux 落后 {_stale} ⇒ 下载重算",
+                          flush=True)
+                    _LD.SupplementThread.get().submit(
+                        sym, ex, _todo,
+                        log=lambda m: print(f"[补数] {sym}_{ex} {m}", flush=True))
+            except Exception as exc:                    # noqa: BLE001
+                try:
+                    print(f"[补数] aux 补齐判定失败 {sym}_{ex} {period}："
+                          f"{type(exc).__name__}: {exc}", flush=True)
+                except Exception:                       # noqa: BLE001
+                    pass
             out = tqlive.merge_live(df, tail)
             return out if out is not None and len(out) else df
         except Exception:                        # noqa: BLE001
@@ -1757,6 +1841,12 @@ class MainWindow(QMainWindow):
         # 数据补完之后标的池可能变了（新上市品种、刚补的分钟线），主窗口要重读
         self.data_page.data_changed.connect(self._on_data_changed)
         self.data_page.cost_changed.connect(self._on_global_cost_changed)
+        # 组合页点「启动全部 / 启动工作区」时，如果今天还没更新过宏观 / 基本面，
+        # 就转给 DataPage 起那条链（2026-12-11 用户要求，保证数据当天是新的）。
+        # 走 DataPage 的入口而不是在组合页自己起线程：取消、进度、失败弹窗都在
+        # 那一边，同一套状态机才不会被两个页面各按各的节奏推。
+        self.portfolio_page.macro_refresh_requested.connect(
+            self._on_macro_refresh_requested)
 
         self.agent_page.study_requested.connect(self._on_agent_study)
         self.agent_page.trade_requested.connect(self._on_agent_trade)
@@ -1915,11 +2005,29 @@ class MainWindow(QMainWindow):
         self.portfolio_page.accept(cfg)
 
     def _load_bars(self, market: str, key: str, period: str):
-        """给「策略交易和组合」取行情。走主窗口的 DataStore，共用同一份缓存。"""
+        """给「策略交易和组合」取行情。走主窗口的 DataStore，共用同一份缓存。
+
+        🔴 这条路上**允许**主线程阻塞式补数（2026-12-11）：组合页「查看回测」
+        本来就是一按按钮在等结果的动作，不是「随手切页就卡住」那种。而它取数
+        确实在主线程（`_prepare` 的注释写着「取数留在主线程」）。
+
+        不开这个口子的话，`_fetch_tail` 的主线程闸门会把补数段整段跳过
+        ⇒ 补数的那几根**没有衍生列** ⇒ 期权因子（`iv_near` / `pcr`）整列 NaN
+        ⇒ 分数和策略研究页不一致 ⇒ **信号一边出场、一边还持空单**
+        （用户 2026-12-11 现场：查看回测「当前状态：空仓」、研究页「空头持仓」、
+        实盘理论仓也还持着空单）。
+        """
         store = self.stores.get(market)
         if store is None:
             return None
-        return store.get(key, period or PERIOD_1D)
+        prev = getattr(store, "_allow_tail_on_main", False)
+        if hasattr(store, "_allow_tail_on_main"):
+            store._allow_tail_on_main = True
+        try:
+            return store.get(key, period or PERIOD_1D)
+        finally:
+            if hasattr(store, "_allow_tail_on_main"):
+                store._allow_tail_on_main = prev
 
     def _load_tail(self, market: str, key: str, period: str, df):
         """给「策略交易和组合」补「库尾 → 现在」：和单品种同一条路。
@@ -1932,7 +2040,15 @@ class MainWindow(QMainWindow):
         store = self.stores.get(market)
         if store is None or not hasattr(store, "fetch_tail"):
             return None
-        return store.fetch_tail(key, period or PERIOD_1D, df)
+        # 同 `_load_bars`：这是「点了按钮在等」的路径，允许主线程补数。
+        prev = getattr(store, "_allow_tail_on_main", False)
+        if hasattr(store, "_allow_tail_on_main"):
+            store._allow_tail_on_main = True
+        try:
+            return store.fetch_tail(key, period or PERIOD_1D, df)
+        finally:
+            if hasattr(store, "_allow_tail_on_main"):
+                store._allow_tail_on_main = prev
 
     def _agent_config(self, p: dict, note: str = ""):
         """把 Agent 的动作块翻成一份配置。翻不出来返回 `(None, 原因)`。
@@ -4173,6 +4289,24 @@ class MainWindow(QMainWindow):
         if self.market == "cn":
             self._apply_cost(self.cfg)
         self._schedule(immediate=True)
+
+    def _on_macro_refresh_requested(self, with_edb: bool = True) -> None:
+        """组合页说「今天还没更新宏观 / 基本面」⇒ 交给数据页那条链去跑。
+
+        2026-12-11 用户原话：「如果当天还没有更新过宏观和基本面，则在点击启动
+        全部或者启动工作区的时候更新下宏观和基本面；如果已经更新过一次了，则
+        点击这两个地方，不再重复更新」。
+
+        🔴 自己**不再判一次**「今天更新过没有」：判据在 `DataPage._start_macro`
+        和库里那两个时间戳上，这里再判一遍就多一份会分叉的判据。
+        组合页只负责「我发现可能过期了」，跑不跑由数据页的状态机决定（它 `busy()`
+        时自己会退出去并写日志）。
+        """
+        try:
+            self.data_page._start_macro(with_edb=bool(with_edb))
+        except Exception as exc:            # noqa: BLE001 - 不能因此拦住启动
+            self.data_page._log(
+                f"起宏观/基本面更新失败（不影响策略启动）：{type(exc).__name__}: {exc}")
 
     def _on_global_cost_changed(self) -> None:
         """数据页里改了成本档位 / 品种信息：把研究页的下拉对齐，然后重算。"""
@@ -6709,12 +6843,7 @@ class MainWindow(QMainWindow):
         # 实时推送时由调用方把「本地历史 + 实时段」拼好的表递进来，
         # 否则从本地仓库读。
         _stage(f"回测-读行情（{skey} {period}）")
-        # 🔴 研究页 / 查看回测的行情**也走 `frame_build`**（2026-12-09 重构）：
-        # 和实盘引擎同一个函数读历史、挂衍生列、切窗口，只是 `live=False`
-        # （不判帧尾落后、忽略 bt_end）。原来这里走 `DataStore.get()`，它自己
-        # 判周期挂衍生列、自己切片 —— 任何一处和引擎漂了，信号就分叉。
-        # `df_override` 是实时那条路已经拼好的表，不再重复装配。
-        df = df_override if df_override is not None else self._frame_df(skey, period)
+        df = df_override if df_override is not None else self.store.get(skey, period)
         if df is None or df.empty:
             why = getattr(self.store, "last_error", "")
             if "另一个程序正在使用" in why or "Cannot open file" in why:
@@ -7560,6 +7689,33 @@ class MainWindow(QMainWindow):
         seq = self._f_seq
         # 崩在这里时能从心跳看出「在等因子计算」，而不是只看到 `exec()`
         _stage(f"回测-因子计算中（{len(keys)} 因子 / {self.factor_mode}）")
+        # 排障用：喂进来的行情有多长、起止在哪。「补数段因子 NaN」那类问题
+        # 先看这一行就知道是「数据没到」还是「算了但没传出去」。
+        try:
+            _n = 0 if df is None else len(df)
+            _rng = (f"{df.index[0]:%m-%d %H:%M} ~ {df.index[-1]:%m-%d %H:%M}"
+                    if _n else "-")
+            _diag = getattr(self, "_log", None)
+            # 补数段判据：`_live_base` 是启动实时那一刻的纯本地帧，比它新的行
+            # 就是「补数段」。这几个数一起打出来，才能分清是数据没到、
+            # 还是算完没传。
+            _lb = getattr(self, "_live_base", None)
+            _lb_n = 0 if _lb is None else len(_lb)
+            _lb_end = (f"{_lb.index[-1]:%m-%d %H:%M}"
+                       if _lb is not None and len(_lb) else "-")
+            _tail_n = 0
+            if _lb is not None and len(_lb) and _n:
+                try:
+                    _tail_n = int((df.index > _lb.index[-1]).sum())
+                except Exception:            # noqa: BLE001
+                    _tail_n = -1
+            _msg = (f"因子计算输入 {_n} 根（{_rng}）"
+                    f"｜库尾 {_lb_n} 根到 {_lb_end}｜补数段 {_tail_n} 根")
+            if callable(_diag):
+                _diag(_msg)
+            print(f"[因子] {_msg}", flush=True)
+        except Exception:                    # noqa: BLE001 - 排障不许影响主流程
+            pass
 
         worker = FactorWorker(df, self.factor_mode, keys, cfg, rule_signal,
                               extra=extra, base_period=base_period)
@@ -7659,7 +7815,18 @@ class MainWindow(QMainWindow):
             bars_per_year=self.cfg.bars_per_year,
             factor_cfg=self._factor_cfg(),
             filter_active=self._filter_active(),
-            selected_keys=self._selected_factor_keys(),
+            # 🔴 只有**真的在用因子**时才把因子列表传下去（2026-12-11 用户：
+            # 「LI 的策略在策略研究页的透明框，显示了没有用到的因子值，这个策略
+            # 没有选中用因子过滤规则，所以其实没必要显示因子的值。有选择因子
+            # 过滤才显示」）。
+            #
+            # 判据是 `_filter_active()`（规则 + 勾了「因子过滤」）或者是因子族
+            # 本身（`family == factor`：单因子/多因子/机器学习，它们本来就靠因子
+            # 出信号）。规则策略没勾过滤 ⇒ 传空表 ⇒ 光标框不再列那一堆没人看的数。
+            selected_keys=(
+                self._selected_factor_keys()
+                if (self.family == FAMILY_FACTOR or self._filter_active())
+                else []),
             outcome=self.factor_outcome,
         )
 
@@ -7980,15 +8147,6 @@ class MainWindow(QMainWindow):
         # 工作线程刚把缺口补进库，缓存里的旧数据要作废，否则实时段会接在旧尾巴上
         self.store.invalidate(key, self._live_period)
         self._live_base = self.store.get(key, self._live_period)
-        # 实时帧装配走线程池（2026-12-09 用户：图形刷新别卡主程序）。
-        # 装配一帧实测 0.3~0.9 秒，原来跑在主线程里 ⇒ 0.4 秒一帧的推送必然堆积。
-        if getattr(self, "_frame_worker", None) is None:
-            from gui.frame_job import FrameWorker
-
-            self._frame_worker = FrameWorker(self, max_threads=1)
-            self._frame_worker.frame_ready.connect(self._on_frame_ready)
-        self._frame_worker.cancel_pending()
-        self._live_frame_tok = 0
         # 从交易页连的账户不补历史（见 `_on_trade_connect`），这时本地一根都没有。
         # 写「0 根历史」看着像出错，直接说清楚是没补。
         n_base = 0 if self._live_base is None else len(self._live_base)
@@ -8166,134 +8324,12 @@ class MainWindow(QMainWindow):
             return
         self._live_px = px_now
         self._live_patch_ts = now
-        # 🔴 装配交给 `frame_build`（2026-12-09 重构）：历史 + 柜台补数 +
-        # 衍生列 + 拼帧 + 三道可信度闸 + 切窗口，全系统只有这一份实现。
-        # 这里**只**投递，不装配 —— 一帧 0.3~0.9 秒，在主线程做就是卡顿本身。
-        # 回来的那一帧走 `_on_frame_ready`，主线程才做「算末根信号 + 画图」。
-        self._live_push = (live_df, key, ts_new)
-        self._submit_live_frame(live_df, key)
-        return
-
-    def _apply_live_bars_legacy(self, live_df, key) -> None:
-        """**旧路径**（主线程就地拼帧）。只在 `CHANQUANT_FRAME_BUILD=0` 时用。
-
-        留它是为了可回退：新装配万一在某个品种上出问题，用户设个环境变量就回到
-        这套已知能跑的行为，不必回滚代码。逐行照搬原来 `_apply_live_bars_impl`
-        里装配那一段，**不要再往里加功能** —— 新功能一律进 `frame_build`。
-        """
+        # 本地一根都没有（这个周期还没补过历史，或者补历史失败了）时也要画：
+        # 实时段自己就是全部行情，3000 根 1h 足够算指标。早先这里在
+        # `_live_base is None` 上直接 return，表现是「标签写着实时中、图一动不动」
         merged = tqlive.merge_live(self._live_base, live_df)
-        if merged is None or merged.empty:
+        if merged.empty:
             return
-        tqlive.set_live_tail(self._live_key,
-                             self._live_period or self._period(), merged)
-        if self._live_aux_snap:
-            merged = live_data.overlay_snapshot(
-                merged, self._live_aux_snap, self._live_period or self._period())
-        prev = self._live_bar_key
-        self._live_bar_key = key
-        if prev is not None and key < prev:
-            return
-        new_bar = prev is not None and key != prev
-        first = prev is None
-        self._live_last = live_df.index[-1]
-        if not (first or new_bar):
-            self._patch_live_bar(merged)
-            return
-        if self.family == FAMILY_CROSS or self._multi_symbols():
-            return
-        self._live_refresh(merged)
-
-    def _submit_live_frame(self, live_df, key) -> None:
-        """把一帧实时行情交给装配槽（同一时刻只算一个，新帧覆盖旧帧）。"""
-        from ttrade import frame_build as FB
-
-        if not FB.USE_FRAME_BUILD:
-            # 退回旧路径：主线程里就地拼帧（老行为，慢但已知能跑）
-            self._apply_live_bars_legacy(live_df, key)
-            return
-        sym, _ex = split_key(self._live_key) if self._live_key else ("", "")
-        worker = getattr(self, "_frame_worker", None)
-        if worker is None or not sym:
-            return
-        req = FB.FrameReq(
-            symbol=sym, exchange=_ex, period=self._live_period or self._period(),
-            live=live_df, live_mode=True,
-            # 研究页**也要用基础行情补数**：否则库停在昨天、实时段从今天开始，
-            # 中间那一截直接判 GAP —— 而实盘引擎会把这段补上，两边又不一致
-            need_feed=True, feed=self._market_feed(),
-            curve_source="tq", tag="study",
-            aux_snapshot=getattr(self, "_live_aux_snap", None))
-        self._live_frame_tok = worker.submit(req)
-
-    def _frame_df(self, skey: str, period: str):
-        """用公共装配器取一份**纯历史**帧（回测 / 查看回测 / 研究页首屏）。
-
-        走 `frame_build.build_frame(live=None, live_mode=False)`，和实盘引擎读的是
-        同一份历史、同一套衍生列、同一个窗口函数。失败时退回老路
-        （`DataStore.get`），保证「库被锁 / 轻量库缺表」时不至于白屏。
-        """
-        from ttrade import frame_build as FB
-
-        sym, _, ex = skey.rpartition("_")
-        if not sym:
-            return self.store.get(skey, period)
-        try:
-            f = FB.build_frame(FB.FrameReq(symbol=sym, exchange=ex, period=period,
-                                           live=None, live_mode=False,
-                                           need_feed=False, curve_source="tq",
-                                           tag="replay"))
-            if f.ok:
-                return f.df
-        except Exception:                # noqa: BLE001 - 退回老路，别白屏
-            pass
-        return self.store.get(skey, period)
-
-    def _market_feed(self):
-        """行情源对象（`MarketFeed`）。**只 peek 不 get** —— 登录 / 画图都不许
-        顺手把行情连起来（2026-12-04 用户：行情与账户解耦）。拿不到就返回 None，
-        `build_frame` 会跳过「基础行情补数」这一段。"""
-        try:
-            from ttrade.market_feed import MarketFeed
-
-            return MarketFeed.peek()
-        except Exception:                # noqa: BLE001
-            return None
-
-    def _on_frame_ready(self, tok: int, frame) -> None:
-        """装配完成（主线程）。**status 不是 ok 就只更新提示，不画、不算信号。**"""
-        if tok != getattr(self, "_live_frame_tok", -1):
-            return                       # 旧帧的结果，丢掉
-        if not frame.ok:
-            if frame.note:
-                self.lbl_live_msg.setText(f"实时中 · {frame.note}")
-            return
-        self._live_stage = "signal+render"
-        merged = frame.df
-        # 日内现算（展期 / IV）：只覆盖最后那根活 bar，历史段仍是上一交易日快照。
-        # 和实盘 `_overlay_live_aux` 同一个函数、同一个时机 —— 两边口径对齐
-        if self._live_aux_snap:
-            merged = live_data.overlay_snapshot(
-                merged, self._live_aux_snap, self._live_period or self._period())
-        # 登记一份给「查看回测」用（零请求复用这条会话已经推下来的行情）
-        key = live_bar_key(merged.index[-1],
-                           self._live_period or self._period())
-        tqlive.set_live_tail(self._live_key,
-                             self._live_period or self._period(), merged)
-        prev = self._live_bar_key
-        self._live_bar_key = key
-        if prev is not None and key < prev:
-            return          # 晚到的旧帧：拿它重算会把新 bar 顶回去
-        new_bar = prev is not None and key != prev
-        first = prev is None
-        self._live_last = merged.index[-1]
-        if not (first or new_bar):
-            self._patch_live_bar(merged)
-            return
-        # 多品种 / 截面没有「这一根主连 K 线」的单一视图：研究页的实时只订了当前
-        # 主连那一条会话，拿它去重跑 N 条腿的组合回测纯属把界面拖死
-        if self.family == FAMILY_CROSS or self._multi_symbols():
-            return
-        self._live_refresh(merged)
         # 登记一份给「查看回测」用（零请求复用这条会话已经推下来的行情）
         tqlive.set_live_tail(self._live_key,
                              self._live_period or self._period(), merged)
@@ -8323,7 +8359,10 @@ class MainWindow(QMainWindow):
 
     # 实时只算最后一根的信号：走实盘引擎 `_refresh_signal` 那套思路 ——
     # 不回放、不回测、不重建结果页；历史 signal 一根都不重算。
-    _LIVE_SIGNAL_TAIL = 600        # 因子只在这点尾窗上算，够暖 252 根窗口
+    # 🔴 `_LIVE_SIGNAL_TAIL` 已删除（2026-12-11）：原来实时帧只在最后 600 根上
+    # 算因子，而实测 600 根上 IM 5m 多因子 `factor_score` **整列 NaN**，
+    # 要 15,000 根才和整段一致。整段 51,096 根只要 87ms（新 bar 才触发一次，
+    # 5 分钟一回），没有理由截。见 `_live_signal_only`。「补数完后重新回测一遍」。
 
     def _live_refresh(self, merged: pd.DataFrame) -> None:
         """把实时价接到**已有那份带信号行情**上，只重算末根信号后刷画布。"""
@@ -8337,7 +8376,34 @@ class MainWindow(QMainWindow):
         show = tqlive.merge_live(base, merged)
         if show is None or show.empty:
             return
-        show = self._live_signal_only(show)
+        # 🔴 **算因子必须喂全量历史**（2026-12-11 定位到的真因）。
+        #
+        # `base = self.view.df` 是**上一次回测的结果**，可能已经被回测区间
+        # 裁过 —— 用户设「2026-12-07 ~ 2026-12-11」时它只有 216 根。
+        # 而因子标准化要 252 根窗口，216 根上 `factor_score` **整列 NaN**
+        # （实测 IF 5m：216 根 → 非空 0/216）。现象就是「启动实时后中间那段
+        # 因子全 NaN，只有最后一根有值」—— 因为最后一根是 `out.loc[last]`
+        # 强制写进去的。
+        #
+        # 现在从仓库拿全量（`store.get()` 有缓存，命中是零成本），把实时段
+        # 接在全量后面算。图上仍然只画 `base` 那一段 —— 算的范围和画的范围
+        # 本来就该分开：算要长历史预热，画要用户选的区间。
+        calc = show
+        try:
+            full_base = self.store.get(self._live_key,
+                                       self._live_period or self._period())
+            if full_base is not None and len(full_base) > len(base):
+                calc = tqlive.merge_live(full_base, merged)
+                if calc is None or calc.empty:
+                    calc = show
+        except Exception:                    # noqa: BLE001 - 拿不到全量就按老路走
+            calc = show
+        calc = self._live_signal_only(calc)
+        # 只把**图上要画的那几根**（`show` 的索引）取回来，历史预热段不留
+        try:
+            show = calc.reindex(show.index)
+        except Exception:                    # noqa: BLE001
+            show = calc
         self.view.update_kline(show)
 
     def _live_signal_only(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -8353,16 +8419,30 @@ class MainWindow(QMainWindow):
                 rk = self.cb_strategy.currentData()
                 if not rk:
                     return out
-                tail = out.tail(self._LIVE_SIGNAL_TAIL)
-                sig = run_strategy(tail, rk, self._current_params(),
+                # 规则策略同样**整段**重算：递归状态机（SBBox 那族）的
+                # `pos` / `epx` / `entry_bar` 要一路带到今天，实测 sbbox_mini LC 5m
+                # 一笔持仓 4316 根 > 尾窗 600 根，从空仓起步会直接算错。
+                # 用户 2026-12-11：「其实应该是补数完后，重新回测一遍」。
+                sig = run_strategy(out, rk, self._current_params(),
                                    reverse=self._rule_reverse())
-                last = out.index[-1]
+                # 补数段整段回填（同因子分支）：只写最后一根会让中间几根
+                # 留着完整回测时的旧值，和补进来的行情对不上。
+                # 只有**确知库尾**时才回填补数段；不知道库尾（还没取过本地帧）
+                # 就只写最后一根 —— 否则会把整段历史 signal 一起改写，
+                # 那等于用实时参数覆盖回测结果（自检当场抓到：12-11）。
+                base = getattr(self, "_live_base", None)
+                if base is not None and len(base):
+                    patch_idx = [i for i in out.index[out.index > base.index[-1]]
+                                 if i in sig.index] or [out.index[-1]]
+                else:
+                    patch_idx = [out.index[-1]]
                 for c in ("signal", "entry_long", "entry_short", "exit_long",
                           "exit_short", "stop_dist"):
-                    if c in sig.columns:
-                        if c not in out.columns:
-                            out[c] = False if c != "stop_dist" else float("nan")
-                        out.loc[last, c] = sig[c].iloc[-1]
+                    if c not in sig.columns:
+                        continue
+                    if c not in out.columns:
+                        out[c] = False if c != "stop_dist" else float("nan")
+                    out.loc[patch_idx, c] = sig.loc[patch_idx, c].to_numpy()
                 return out
 
             cfg = self._factor_cfg()
@@ -8383,10 +8463,20 @@ class MainWindow(QMainWindow):
                     new_sig = sig[-1]
                 out.loc[last, "signal"] = 0 if pd.isna(new_sig) else new_sig
                 return out
-            tail = out.tail(self._LIVE_SIGNAL_TAIL)
+            # 🔴 **整段重算，不再截尾窗**（2026-12-11 用户：「其实应该是补数完后，
+            # 重新回测一遍」）。
+            #
+            # 原来 `tail = out.tail(600)` —— 实测 600 根上 `factor_score` **整列
+            # NaN**（IM 5m 多因子），要 **15,000 根**才和整段算的一致。
+            # 而整段（51,096 根）只要 **87ms**，尾窗 15,000 根是 32ms，只省 55ms。
+            # 也就是说：截尾窗既算不对、也没省到多少 —— 用户看到的
+            # 「补数段因子 NaN」就是这么来的。
+            #
+            # 现在整段算。触发条件是「新 bar 到达」（5m 周期 = 5 分钟一次），
+            # 不是每 tick，87ms 完全跟得上。
+            tail = out
             extra = self._extra_periods(cfg, keys, period, self._live_key)
-            extra = {p: d.tail(self._LIVE_SIGNAL_TAIL)
-                     for p, d in (extra or {}).items()}
+            # 副周期（周线等）同样整段，理由同上：截了会和主周期口径不一致
             if self._filter_active():
                 rk = self.cb_strategy.currentData()
                 rule = run_strategy(tail, rk, self._current_params(),
@@ -8402,16 +8492,88 @@ class MainWindow(QMainWindow):
             last = out.index[-1]
             if res.df is None or res.df.empty:
                 return out
+            # 🔴 **补数段整段回填**，不只是最后一根（2026-12-11 用户：
+            # 「补进来的这些因子值算出来，也要用于策略的信号生成，这样才完整」）。
+            #
+            # `res` 是在 `tail`（最后 600 根，含补数段）上算的，所以 `res.df`
+            # 里补数段那些行**已经有按新因子算出来的 signal 和 factor_score** ——
+            # 原来只取 `iloc[-1]` 一根，中间几根全丢了，图上就出现「补数段
+            # 因子 NaN、信号也是旧的」。
+            #
+            # 现在按索引交集整段写。历史段（`<= 库尾`）不覆盖：那段的 signal
+            # 来自完整回测，重算一遍只会引入口径差异。
+            # 🔴 回填范围**不看库尾，看「out 里这一行的因子值是不是空的」**
+            # （2026-12-11 用户连报三次「补数段还是 NaN」）。
+            #
+            # 原来按 `out.index > _live_base.index[-1]` 判补数段，两个坑：
+            #   ① `_live_base` 是**启动实时那一刻**读的，如果那时库里已经含了
+            #      补数段，`index[-1]` 就等于补数段末尾 ⇒ 判空 ⇒ 只剩 `[last]`；
+            #   ② 库里原本有值、但被 merge 覆盖成 NaN 的行，永远进不了范围。
+            # 两种都会让「明明算了却显示 NaN」。
+            #
+            # 现在的判据只看结果：`res.df` 里**算出来有值**、而 `out` 里
+            # **还是空**的行，一律补上。这是「补数段该有什么」最直接的定义，
+            # 不依赖任何时序假设。历史段天然不会被碰（那里本来就有值）。
+            patch_idx = []
+            _out_idx_set = set(out.index)
+            for i in res.df.index:
+                if i not in _out_idx_set:
+                    continue
+                _cur = out.at[i, "factor_score"] if "factor_score" in out.columns else None
+                _new = (res.df.at[i, "factor_score"]
+                        if "factor_score" in res.df.columns else None)
+                _cur_empty = True if _cur is None else bool(pd.isna(_cur))
+                _new_ok = not (_new is None or pd.isna(_new))
+                if _cur_empty and _new_ok:
+                    patch_idx.append(i)
+            if not patch_idx:
+                patch_idx = [last]
             for c in ("signal", "factor_score", "entry_note", "exit_note"):
                 if c not in res.df.columns:
                     continue
                 if c not in out.columns:
-                    out[c] = float("nan")
-                out.loc[last, c] = res.df[c].iloc[-1]
+                    out[c] = ("" if c.endswith("_note") else float("nan"))
+                if out[c].dtype == object or c.endswith("_note"):
+                    out.loc[patch_idx, c] = res.df.loc[patch_idx, c].to_numpy()
+                else:
+                    out.loc[patch_idx, c] = res.df.loc[patch_idx, c].astype(float).to_numpy()
+            # 因子列同样整段回填：`f_` 是原始量、`s_` 是标准化值（参与合成
+            # 综合分的那个）。不补的话光标框落在补数段上就是 NaN。
+            fcols = [c for c in res.df.columns
+                     if c.startswith(("f_", "s_")) or c == "factor_score"]
+            if fcols:
+                take = patch_idx
+                if take:
+                    for c in fcols:
+                        if c not in out.columns:
+                            out[c] = float("nan")
+                        out.loc[take, c] = res.df.loc[take, c].to_numpy()
+            # 排障：回填了几行、还剩几行是空的。这两个数决定「图上还看不看得到 NaN」。
+            try:
+                _tot = len(out)
+                _nan = (int(out["factor_score"].isna().sum())
+                        if "factor_score" in out.columns else -1)
+                print(f"[实时] 整段重算 {len(res.df)} 根，回填 {len(patch_idx)} 行，"
+                      f"回填后仍 NaN {_nan}/{_tot}", flush=True)
+            except Exception:                # noqa: BLE001
+                pass
             return out
         except Exception as exc:                         # noqa: BLE001
-            self.lbl_status.setText(
-                f"实时信号刷新失败：{type(exc).__name__}: {exc}")
+            # 🔴 异常必须**落到日志**，不能只在状态栏一闪（2026-12-11）：
+            # 「补数段因子 NaN」查了半天，所有链路看着都对，实际是这里抛了
+            # 异常被静默吞掉、原样返回没算因子的 `out`。状态栏那行字几秒后
+            # 就被下一个操作盖掉了，没人看得到。
+            import traceback as _tb
+            _msg = f"实时信号刷新失败：{type(exc).__name__}: {exc}"
+            self.lbl_status.setText(_msg)
+            try:
+                print(f"[实时] {_msg}", flush=True)
+                _tb.print_exc()
+                _log = getattr(self, "_log", None)
+                if callable(_log):
+                    _log(f"{_msg}（详见控制台堆栈）")
+            except Exception:                # noqa: BLE001
+                pass
             return out
 
     def _patch_live_bar(self, merged: pd.DataFrame) -> None:
@@ -8502,15 +8664,6 @@ class MainWindow(QMainWindow):
                 ctp_client.APP_EXITING = True
             except Exception:      # noqa: BLE001
                 pass
-        # 实时帧装配槽（线程池）：不关的话它的工作线程会活到解释器收尾，
-        # 而自检在 `win.close()` 之后还要继续跑几十项 —— 池子在那儿
-        # `waitForDone` 会一直等（2026-12-09 自检就卡在「品种信息弹窗」那项）
-        fw = getattr(self, "_frame_worker", None)
-        if fw is not None:
-            fw.cancel_pending()
-            fw.wait(3000)
-            fw.deleteLater()
-            self._frame_worker = None
         self.data_page.shutdown()
         self._cancel_factor_worker()
         self._cancel_cross_worker()

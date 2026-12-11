@@ -55,6 +55,12 @@ _LABEL = {
     "us_y10": "美债10年",
     "us_10y2y": "美债10Y-2Y",
     "us_real10": "美债实际10年",
+    "us_real5": "美债实际5年",
+    "us_real10_5": "美债实际10Y-5Y",
+    "us_real30": "美债实际30年",
+    "us_real30_10": "美债实际30Y-10Y",
+    "us_fed_target": "美联储目标利率",
+    "us_effr": "联邦基金有效利率",
     "dxy": "美元指数",
     "usdcnh": "美元兑离岸人民币",
     "dxy_em": "美元指数·东财",
@@ -83,6 +89,15 @@ _DESC = {
     "us_y10": "美债 10 年期收益率分位，全球风险资产的贴现率锚。",
     "us_10y2y": "10Y−2Y 利差分位，倒挂（分位极低）是衰退的经典先行指标。",
     "us_real10": "美债 10 年期实际收益率分位，黄金的机会成本。",
+    "us_real5": "美债 5 年期实际收益率分位。实际利率曲线的短端。",
+    "us_real10_5": ("美债实际利率曲线斜率（10Y−5Y）分位。实际利率曲线走陡/走平。"
+                    "⚠ 不是 10Y−2Y：实际利率曲线只覆盖 5/7/10/20/30，没有 2Y。"),
+    "us_real30": "美债 30 年期实际收益率分位。实际利率曲线的长端。",
+    "us_real30_10": "美债实际利率长端斜率（30Y−10Y）分位。与 10Y−5Y 一起看能分清"
+                    "「整条曲线平移」还是「某一段变形」。",
+    "us_fed_target": ("美联储目标利率区间中值的分位。加息周期里分位持续走高、"
+                      "降息走低 —— 货币政策方向本身是个慢变量因子。"),
+    "us_effr": "联邦基金有效利率（EFFR）分位。市场实际成交的隔夜资金成本。",
     "dxy": "美元指数分位，商品的计价货币，高位通常压制商品。",
     "usdcnh": "美元兑离岸人民币分位，高位＝人民币贬值。",
     "dxy_em": "美元指数分位（东财日线口径）。与 `macro_dxy` 并存，用来核对主源的标签偏移。",
@@ -179,14 +194,102 @@ def _pct_series(code: str) -> pd.Series:
     return s
 
 
-def _target(index, lag_days: int = 1, avail_hour: int = 0) -> pd.DatetimeIndex:
+def _bar_open_time(df) -> pd.DatetimeIndex:
+    """每根 bar **实际覆盖的最早时刻** —— 宏观取数必须按它算，不能按 index。
+
+    🔴 为什么（2026-12-10 用户报「股指和 AD 这种有夜盘的用了一模一样的口径」）：
+
+    **日线的 `index` 是当日 `00:00`**，它对两种品种的含义完全不同：
+
+        无夜盘（IC / TL / LH）：bar 覆盖 09:30~15:00      ⇒ 最早是 D 09:30
+        有夜盘（AD / rb / cu）：bar 覆盖 D-1 21:00~D 15:00 ⇒ 最早是 **D-1 21:00**
+
+    老代码直接拿 `index` 减 8 小时再减 1 天：
+
+        bar 12-08 00:00  −8h → 12-07 16:00  −1d → 12-06 16:00  → 取到 12-04
+
+    两步都撞在「子夜」上，于是**有无夜盘被拉平成了同一个结果**。而正确口径是
+    「这根 bar 最早能拿到什么」——有夜盘的 12-08 那根从 12-07 21:00 就开始了，
+    那时美股 12-07 还没开盘（21:30 冬令时才开），只能取 12-04；而无夜盘的
+    IC 12-08 早上 09:30 开盘，12-07 的收盘（北京 12-08 05:00）已经可见。
+
+    所以：
+      · 分钟线：`index` 就是 bar 起点，原样返回；
+      · 日线（含 2d/1w 这类以收盘日为 index 的合成周期）：无夜盘 → 当日开盘时刻；
+        有夜盘 → **前一晚 21:00**（取该品种夜盘段的最早开始时刻）。
+
+    认品种靠 `df.attrs`（`load_main` 挂的 `symbol` / `exchange`）。**认不出就退回
+    当日开盘时刻**，也就是「当作无夜盘」——那是保守方向（更早取数只会用更旧的值，
+    不会前视）。
+    """
+    import pandas as pd
+
+    if df is None or not isinstance(getattr(df, "index", None), pd.DatetimeIndex):
+        return None
+    idx = pd.DatetimeIndex(df.index)
+    # 分钟线：index 本身就是 bar 起点，不用换算
+    if len(idx) >= 2:
+        step = (idx[-1] - idx[-2])
+        if step < pd.Timedelta(hours=20):
+            return idx
+
+    sym = str(getattr(df, "attrs", {}).get("symbol", "") or "")
+    ex = str(getattr(df, "attrs", {}).get("exchange", "") or "")
+    segs = []
+    if sym:
+        try:
+            from ttrade import barclock
+
+            segs = barclock._sessions(sym, ex) or []
+        except Exception:                    # noqa: BLE001 - 认不出就按无夜盘
+            segs = []
+    # 夜盘段：开始分钟 ≥ 18:00 的都算（21:00 居多，个别品种 20:00）
+    night_starts = [a for a, _b in segs if a >= 18 * 60]
+    if not night_starts:
+        # 无夜盘：当日开盘。用该品种日盘第一段的开始时刻，取不到就用 09:30
+        day_starts = [a for a, _b in segs if a < 18 * 60]
+        start_min = min(day_starts) if day_starts else 9 * 60 + 30
+        return idx.normalize() + pd.Timedelta(minutes=int(start_min))
+    # 有夜盘：最早那一段的开始落在**前一个自然日**（21:00 → D-1 21:00）
+    earliest = min(night_starts)
+    base = idx.normalize() + pd.Timedelta(minutes=int(earliest))
+    return base - pd.Timedelta(days=1)
+
+
+def _target(index, lag_days: int = 1, avail_hour: int = 0,
+            df=None) -> pd.DatetimeIndex:
     """每根 bar 的「取数时刻」：先按可用时刻往前推，再退日历日。
+
+    🔴 `df` 给了就用 `_bar_open_time(df)` 当基准（**bar 实际覆盖的最早时刻**），
+    否则退回 `index` 原值。日线必须传 `df`：它的 `index` 是 00:00，对有夜盘的
+    品种差了一整个夜盘（见 `_bar_open_time` 的说明）。
 
     `_asof()` 和 `asof_rows()` **共用这一个函数**。以前这四行写在 `_asof` 里，
     想在界面上显示「这根取的是哪一行」就得再抄一遍 —— 抄一遍就多一份判据，
     改一处忘一处正是这个项目的第一类 bug（#145）。
     """
-    target = pd.DatetimeIndex(index)
+    base = None
+    if df is not None:
+        try:
+            raw = _bar_open_time(df)
+            # 🔴 **必须按 `index` 对齐**（2026-12-11 血案）：`_bar_open_time(df)`
+            # 返回的是**整份 df** 那一条序列（长度 = len(df)），而 `index` 常常是
+            # 它的子集（回测只取一段区间、界面光标只问一根）。直接把 base 当
+            # index 用，长度不一样时 pandas 按**位置**对，取数时刻会错位到十几年
+            # 前（实测 IC 日线取到 2016-10-30）—— 而且不报错，只是宏观因子全线
+            # 取错日期。
+            if raw is not None and len(raw) == len(getattr(df, "index", ())):
+                m = pd.Series(np.asarray(raw, dtype="datetime64[ns]"),
+                              index=pd.DatetimeIndex(df.index))
+                m = m[~m.index.duplicated(keep="last")]
+                got = m.reindex(pd.DatetimeIndex(index))
+                if not got.isna().any():
+                    base = pd.DatetimeIndex(got.to_numpy())
+            elif raw is not None and len(raw) == len(index):
+                base = pd.DatetimeIndex(raw)   # 已经对齐过了
+        except Exception:                    # noqa: BLE001 - 算不出来就用 index
+            base = None
+    target = pd.DatetimeIndex(base if base is not None else index)
     if avail_hour:
         target = target - pd.Timedelta(hours=int(avail_hour))
     if lag_days:
@@ -194,8 +297,58 @@ def _target(index, lag_days: int = 1, avail_hour: int = 0) -> pd.DatetimeIndex:
     return target
 
 
+def _target_bars(code: str, index, df=None) -> pd.DatetimeIndex:
+    """`_BUFFER_2_BARS` 那两条专用：**按交易日历回退 N 根**（2026-12-11 用户）。
+
+    用户原话：「美债实际10年延迟一天，纳斯达克延迟一天，就是所有品种所有周期，
+    不管日盘品种还是夜盘品种，不管日线还是分钟级别，全部只取前两天的值 ——
+    12月2日的交易日取11月30日的值，12月11日的交易日取12月9日的值。」
+
+    注意是「前两个**交易日**」不是「往前推 2 个自然日」：12-02(周三) 往前两个
+    交易日是 11-30(周一)，要跳过 12-01 和周末；12-11(周五) → 12-09(周三)。
+
+    做法：拿这份 `df`（或它的索引）的**去重交易日序列**，每根 bar 找到自己那一天
+    的位置，回退 N 格 → 得到「目标交易日」，再取该交易日**开始时刻之前**的最近
+    一行宏观快照（交易日当天不能取当天）。
+
+    为什么不用 `AVAIL_08` + 日历日：夜盘品种的日线起点被 `_bar_open_time` 算成
+    D-1 21:00，再叠加 08:00 的可用时刻，会**自动多退一天**，正好违反用户
+    「所有品种一样」的要求。这里按 bar 序列数，品种/周期/有无夜盘全部一视同仁。
+    """
+    n = int(_BUFFER_2_BARS.get(code, 0) or 0)
+    idx = pd.DatetimeIndex(index)
+    if n <= 0:
+        return idx
+    # 交易日序列：优先用 df 自己的索引（含跨周期），否则用传进来的 index
+    src = pd.DatetimeIndex(getattr(df, "index", idx)) if df is not None else idx
+    if not len(src):
+        return idx
+    days = pd.DatetimeIndex(sorted({pd.Timestamp(t).normalize() for t in src}))
+    # 每根 bar 属于哪个交易日（夜盘 20:00 后归下一工作日，与全项目同一口径）
+    try:
+        from ttrade import daylimit
+
+        td_of = {d: daylimit.trading_day(d.to_pydatetime()) for d in days}
+    except Exception:                        # noqa: BLE001 - 算不出就按自然日
+        td_of = {d: d.strftime("%Y-%m-%d") for d in days}
+    uniq = pd.DatetimeIndex(sorted({v for v in td_of.values()}))
+    uniq = pd.DatetimeIndex([pd.Timestamp(v) for v in uniq])
+    pos = {d.strftime("%Y-%m-%d"): i for i, d in enumerate(uniq)}
+
+    def _back(t) -> pd.Timestamp:
+        key = str(td_of.get(pd.Timestamp(t).normalize())
+                  or pd.Timestamp(t).strftime("%Y-%m-%d"))
+        i = pos.get(key)
+        if i is None:                        # 这一天不在交易日历里（极少）
+            return pd.Timestamp(t) - pd.Timedelta(days=n)
+        j = max(0, i - n)
+        return uniq[j]
+
+    return pd.DatetimeIndex([_back(t) for t in idx])
+
+
 def asof_rows(code: str, index, lag_days: int = 1,
-              avail_hour: int = 0) -> pd.DatetimeIndex:
+              avail_hour: int = 0, df=None) -> pd.DatetimeIndex:
     """每根 bar 实际取到的是**哪一天的那一行**（取不到的写 NaT）。
 
     只给界面和自检用：`_asof()` 返回的是值，问「这个值是哪天的」看不出来，
@@ -211,7 +364,11 @@ def asof_rows(code: str, index, lag_days: int = 1,
     rows = pd.DatetimeIndex(s.index).normalize()
     # 同一行出现多次（宏观库补过数）只认最后一次，与 `_asof` 的 groupby.last 对齐
     rows = pd.DatetimeIndex(pd.unique(rows.sort_values()))
-    t = _target(index, lag_days, avail_hour)
+    if code in _BUFFER_2_BARS:
+        # 2026-12-11 用户钉死的两条：一律「前两个交易日」，不分品种 / 周期 / 夜盘
+        t = _target_bars(code, index, df=df)
+    else:
+        t = _target(index, lag_days, avail_hour, df=df)
     pos = np.searchsorted(rows.values, t.values, side="right") - 1
     out = np.where(pos >= 0, rows.values[np.clip(pos, 0, None)],
                    np.datetime64("NaT"))
@@ -219,7 +376,7 @@ def asof_rows(code: str, index, lag_days: int = 1,
 
 
 def _asof(series: pd.Series, index, lag_days: int = 1,
-          avail_hour: int = 0) -> pd.Series:
+          avail_hour: int = 0, df=None, code: str = "") -> pd.Series:
     """把分位序列 as-of 铺到 bar 上。宏观数据没有品种维度，所有品种同值。
 
     `lag_days` 是**日历日**滞后：宏观数据存的是发布日，再退一天把「当天发布当天
@@ -247,7 +404,11 @@ def _asof(series: pd.Series, index, lag_days: int = 1,
     """
     if series is None or len(series) == 0:
         return pd.Series(np.nan, index=index, dtype=float)
-    target = _target(index, lag_days, avail_hour)
+    if code and code in _BUFFER_2_BARS:
+        # 2026-12-11 用户钉死的两条：一律「前两个交易日」，不分品种 / 周期 / 夜盘
+        target = _target_bars(code, index, df=df)
+    else:
+        target = _target(index, lag_days, avail_hour, df=df)
     left = pd.DataFrame({"t": target}, index=np.arange(len(target)))
     right = pd.DataFrame({
         "t": pd.DatetimeIndex(series.index).normalize(),
@@ -263,15 +424,22 @@ def _asof(series: pd.Series, index, lag_days: int = 1,
                      index=index)
 
 
-def asof_row(code: str, ts) -> pd.Timestamp:
+def asof_row(code: str, ts, df=None) -> pd.Timestamp:
     """某一根 bar 上，这个宏观因子取自**哪一天的那一行**（取不到返回 NaT）。
 
     可用时刻与滞后天数都只在这里各定义一次（`_avail_hour` / `_lag_days`），
     `_make` 和界面都调它 —— 界面上显示的「取自 11-16」与实际取数用的是同一条
     判据，不可能各说一套。
+
+    🔴 **`df` 必须传**（2026-12-11 现场：IC 中证500 的日线策略光标显示
+    「美债实际利率 取自 2026-11-30」，而 bar 是 12-02 —— 12-01 才是前一天）。
+    不传 `df` 时 `_target` 只能拿日线的 `index`（00:00）当基准，`avail_hour=8`
+    一减就落到**前天 16:00**，于是界面报出来的日期比真正用的早一天。
+    取值路径（`_make`）一直是传 `df` 的，所以这不是"取错值"，是"报错日期" ——
+    但用户按这个日期判断对错，等于给了假证据。
     """
     got = asof_rows(code, [pd.Timestamp(ts)], lag_days=_lag_days(code),
-                    avail_hour=_avail_hour(code))
+                    avail_hour=_avail_hour(code), df=df)
     return got[0]
 
 
@@ -329,7 +497,24 @@ def _avail_hour(code: str) -> int:
 # 最近 8 行的逐值对照（2026-11-20 实测，Tushare 行 D 对东财 D+1，差 ≤0.0001）：
 #     TS 11-12 6.67474 ↔ 东财 11-13 6.67470      TS 11-17 6.66925 ↔ 东财 11-18 6.66920
 #     TS 11-16 6.66689 ↔ 东财 11-17 6.66700      TS 11-18 6.69335 ↔ 东财 11-19 6.69240
-_LABEL_LAG = {"usdcnh": 1, "dxy": 1}      # 额外的「标签比真实交易日早」天数
+_LABEL_LAG = {"usdcnh": 1, "dxy": 1,
+              # 🔴 2026-12-11 用户定的硬口径：「美债实际10年延迟一天、纳斯达克
+              # 延迟一天，**所有品种所有周期**，不管日盘夜盘、不管日线分钟，
+              # 全部只取前两个交易日的值」——
+              #   交易日 12-02 取 11-30 的值；交易日 12-11 取 12-09 的值。
+              # 注意用户说的是「**交易日**」不是自然日：12-02(周三) 往前数两个
+              # **交易日**是 11-30(周一)，跳过 12-01 和周末。所以不能简单
+              # `- 2 天`，必须按 K 线交易日历跳。
+              # 实现见 `_lag_bars()`：这两条走「按 bar 序列回退 2 根」，其余仍走
+              # 原来的日历日滞后。为什么不用 `_LABEL_LAG` 的日历日：用户要的是
+              # 「不管有没有夜盘都一样」，而日历日 + `AVAIL_08` 在夜盘品种上会
+              # 自动多退一天（`_bar_open_time` 把日线起点算成 D-1 21:00），
+              # 正好违反「所有品种一样」。
+              "us_real10": 1, "ixic": 1}   # 额外的「标签比真实交易日早」天数
+
+#: 用户 2026-12-11 定死：这两条**不按小时/夜盘判断**，一律「前两个交易日」。
+#: 值 = 要回退的**交易日根数**（2 = 前两个交易日）。
+_BUFFER_2_BARS = {"us_real10": 2, "ixic": 2}
 
 
 def _lag_days(code: str) -> int:
@@ -347,7 +532,11 @@ def _make(code: str):
     lag = _lag_days(code)
 
     def f(df: pd.DataFrame) -> pd.Series:
-        return _asof(_pct_series(code), df.index, lag_days=lag, avail_hour=avail)
+        # 🔴 传 `df` 而不是只传 `df.index`：日线的 index 是 00:00，对有夜盘的
+        # 品种要换算成「前一晚 21:00」才是这根 bar 真正的起点（见 `_bar_open_time`）
+        return _asof(_pct_series(code), df.index, lag_days=lag, avail_hour=avail,
+                     code=code,
+                     df=df)
 
     f.__name__ = f"f_macro_{code}"
     f.__doc__ = _DESC.get(code, "")
