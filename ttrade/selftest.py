@@ -5647,6 +5647,7 @@ def _run() -> tuple[bool, list[str]]:
             probe = pd.DatetimeIndex([dd[250] + pd.Timedelta(hours=2),
                                       dd[250] + pd.Timedelta(hours=10)])
             for code in ("usdcnh", "dxy", "us_real10", "ixic",
+                         "us_real10_lag1", "ixic_lag1",
                          "usdcnh_em", "dxy_em"):
                 got_by_code[code] = FM._make(code)(
                     pd.DataFrame(index=probe)).to_numpy(float)
@@ -5666,11 +5667,17 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("_make('usdcnh') 没把 avail_hour=8 / lag_days 传下去")
         if np.allclose(got, w0, equal_nan=True):
             raise RuntimeError("_make('usdcnh') 的结果与 avail_hour=0 相同 —— 参数没生效")
-        for code in ("us_real10", "ixic"):
-            # 🔴 这两条 2026-12-11 起改成「一律前两个**交易日**」，不再走
-            # `avail_hour` / `lag_days` 那条日历日通路（用户：「不管日盘品种还是
-            # 夜盘品种，不管日线还是分钟级别，全部只取前两天的值」）。
-            # 判据换成 `_target_bars`：拿探针那天的位置往前数 2 格。
+        # 🔴 2026-12-11：`us_real10` / `ixic` 的**老行为恢复了**（用户纠正：
+        # 不要改老的，要**新增**两条「延迟一天」的变体）。所以这里仍然按
+        # `avail_hour` / `lag_days` 那条日历日通路验它们，和 `dxy` 一组。
+        for code in ("dxy", "us_real10", "ixic"):
+            g = got_by_code[code]
+            want = FM._asof(pct, probe, lag_days=FM._lag_days(code),
+                            avail_hour=8).to_numpy(float)
+            if not np.allclose(g, want, equal_nan=True):
+                raise RuntimeError(f"_make('{code}') 没把 avail_hour/lag_days 传下去")
+        # 变体因子走 `_target_bars`：按交易日历回退 2 格（不分品种/周期/夜盘）
+        for code in ("us_real10_lag1", "ixic_lag1"):
             g = got_by_code[code]
             want = FM._asof(pct, probe,
                             df=pd.DataFrame(index=probe),
