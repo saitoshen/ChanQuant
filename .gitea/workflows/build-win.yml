@@ -1,0 +1,187 @@
+name: build-win
+
+# 本机 Windows 构建（Gitea Actions，host 模式 runner = win-local，2026-12-14 建）
+#
+# 和 `.github/workflows/build.yml` 的分工：
+#   · 这里只出 Windows x64 包（本机只有 Windows，macOS 两档必须靠 GitHub 的 Mac 机器）
+#   · 那边靠 `github.server_url` 判断宿主，在 Gitea 上一律 skip，不会重复构建、
+#     也不会留下永远 queued 的 macos job
+#
+# 刻意**不用任何 JS action**（checkout / setup-python / upload-artifact 全不用）：
+#   ① 本机 runner 是 host 模式，没装 node，JS action 跑不起来；
+#   ② action 要从外网下载，本机到 github 不通、到 gitea.com 时好时坏；
+#   ③ 检出、取数据包、发版本来就是几条 git / curl 的事，省掉一层依赖更好查。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-local
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+      GITEA: http://127.0.0.1:3000
+    steps:
+      - name: 检出代码
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          git init -q .
+          git remote add origin "http://x-access-token:${TOKEN}@127.0.0.1:3000/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          echo "HEAD: $(git log --oneline -1)"
+          echo "工作区: $GITHUB_WORKSPACE"
+
+      # 与 GitHub 那套同一份判据：tag 必须和两处版本号一致，否则 CI 立刻红。
+      # 这条在 GitHub 上救过一次（v1.0.1 打出来的包里还写着 1.0.0）。
+      - name: 校验版本号与 tag 一致
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          spec=$(grep -E '^VERSION = ' packaging/ChanQuant.spec | head -1 | sed -E 's/.*"(.*)".*/\1/')
+          pkg=$(grep -E '^__version__ = ' ttrade/__init__.py | head -1 | sed -E 's/.*"(.*)".*/\1/')
+          tag="${GITHUB_REF_NAME#v}"
+          echo "tag=$tag spec=$spec ttrade=$pkg"
+          [ "$spec" = "$tag" ] || { echo "spec VERSION=$spec 与 tag v$tag 不一致"; exit 1; }
+          [ "$pkg" = "$tag" ] || { echo "__version__=$pkg 与 tag v$tag 不一致"; exit 1; }
+
+      - name: 安装依赖
+        run: |
+          set -euo pipefail
+          PY="$(python -c 'import sys; print(sys.executable)')"
+          echo "解释器：$PY ($(python -V 2>&1))"
+          python -m pip install --upgrade pip -q
+          # Windows 上只许装轮子：漏钉的包若没有 cp314 轮子，pip 会去源码编译，
+          # 而本机没有 MSVC —— 报出来是「构建失败」，其实原因是缺轮子（见 build.yml 的长注释）
+          python -m pip install -q --only-binary=:all: -r requirements.txt
+          python -m pip install -q pyinstaller
+          python -c "import numpy, pandas, sklearn, PySide6; print('依赖 OK')"
+
+      - name: 安装 CTP / 确认可加载
+        continue-on-error: true
+        run: |
+          python -m pip install -q openctp-ctp || echo "openctp-ctp 装不上，包内将没有 CTP"
+          python -c "from ttrade import ctp_channel as C; ok, why = C.available('ctp'); print('CTP 可用:', ok, '|', why)"
+
+      # 打包机是**干净克隆**，没有 data_tq/tq_lite.duckdb（它不进 git，288MB）。
+      # 从本实例的 data-2026-10 release 取，和 GitHub 那边取的是同一份内容。
+      - name: 取天勤轻量库
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p data_tq
+          python - "$TOKEN" <<'PY'
+          import json, os, sys, urllib.request
+
+          tok, repo = sys.argv[1], os.environ["GITHUB_REPOSITORY"]
+          base = "http://127.0.0.1:3000/api/v1/repos/" + repo
+          hdr = {"Authorization": "token " + tok}
+
+          def get(url):
+              return urllib.request.urlopen(
+                  urllib.request.Request(url, headers=hdr), timeout=60).read()
+
+          rel = json.loads(get(base + "/releases/tags/data-2026-10"))
+          asset = next(a for a in rel["assets"] if a["name"] == "tq_lite.duckdb")
+          out = os.path.join("data_tq", "tq_lite.duckdb")
+          print("下载", asset["name"], asset["size"] // (1024 * 1024), "MB")
+          with urllib.request.urlopen(
+                  urllib.request.Request(asset["browser_download_url"], headers=hdr),
+                  timeout=600) as r, open(out, "wb") as fh:
+              while True:
+                  buf = r.read(1 << 20)
+                  if not buf:
+                      break
+                  fh.write(buf)
+          print("落盘", out, os.path.getsize(out) // (1024 * 1024), "MB")
+          PY
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          python build.py
+          ls -lh dist/
+
+      # 打包版必须**单独**再跑一次自检：源码自检全绿、包里少 DLL 照样能用
+      # （v4.0.6 就是这样，204 个 DLL 只剩 115 个）。这里不重试、不吞错误。
+      - name: 自检（打包版）
+        run: |
+          set -euo pipefail
+          exe=./dist/ChanQuant/ChanQuant.exe
+          log="$LOCALAPPDATA/ChanQuant/logs/selftest.log"
+          rm -f "$log"
+          if "$exe" --selftest; then
+            rc=0
+          else
+            rc=$?
+          fi
+          echo "退出码=$rc 日志=$log"
+          if [ "$rc" -ne 0 ]; then
+            echo "===== 自检日志（尾部 60 行）====="
+            tail -n 60 "$log" 2>/dev/null || echo "日志不存在：进程在写第一项之前就死了"
+            echo "===== [FAIL] 行 ====="
+            grep "\[FAIL\]" "$log" 2>/dev/null | head -20 || true
+            exit 1
+          fi
+          tail -n 3 "$log"
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -euo pipefail
+          python - "$TOKEN" <<'PY'
+          import json, os, sys, urllib.request
+
+          tok = sys.argv[1]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          base = "http://127.0.0.1:3000/api/v1/repos/" + repo
+          hdr = {"Authorization": "token " + tok,
+                 "Content-Type": "application/json"}
+
+          def req(url, data=None, method="GET"):
+              r = urllib.request.Request(url, data=data, headers=hdr, method=method)
+              return json.loads(urllib.request.urlopen(r, timeout=120).read() or b"{}")
+
+          try:
+              rel = req(base + "/releases/tags/" + tag)
+              print("Release 已存在：", rel["id"])
+          except Exception:
+              rel = req(base + "/releases", json.dumps({
+                  "tag_name": tag,
+                  "name": tag,
+                  "body": "由本机 Gitea runner 构建并发布（Windows x64）。"
+                          "macOS 两档见 GitHub Release。",
+              }).encode(), "POST")
+              print("新建 Release：", rel["id"])
+
+          # 同一版本重复构建时先删同名附件，避免上传 409
+          for a in rel.get("assets") or []:
+              if a["name"] == "ChanQuant-win64.zip":
+                  urllib.request.urlopen(urllib.request.Request(
+                      base + "/releases/" + str(rel["id"]) + "/assets/" + str(a["id"]),
+                      headers=hdr, method="DELETE"), timeout=60)
+                  print("删掉旧附件", a["id"])
+
+          # 用 curl 传 multipart：urllib 手搓边界不值当
+          path = "dist/ChanQuant-win64.zip"
+          size = os.path.getsize(path)
+          print("上传", path, size // (1024 * 1024), "MB")
+          url = (base + "/releases/" + str(rel["id"])
+                 + "/assets?name=ChanQuant-win64.zip")
+          os.system('curl -sS -X POST -H "Authorization: token %s" '
+                    '-F "attachment=@%s" "%s"' % (tok, path, url))
+          print("完成：", "http://192.168.5.97:3000/" + repo + "/releases")
+          PY

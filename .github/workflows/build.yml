@@ -13,6 +13,12 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.label }}
+    # 🔴 只在 GitHub 上跑（2026-12-14）：本机 Gitea 也会读 `.github/workflows/`，
+    # 它那边只有 Windows runner，macOS 两个矩阵 job 会永远 queued，Windows 也会
+    # 重复构建一遍。这里用 server_url 把它挡掉，Windows 的构建交给
+    # `.gitea/workflows/build-win.yml`（纯 bash、不依赖 JS action）。
+    # GitHub 上 `github.server_url` 恒为 https://github.com。
+    if: contains(github.server_url, 'github.com')
     runs-on: ${{ matrix.os }}
     # 2026-11-24 起 macOS arm64 **不再允许失败**（用户要求）。
     # 它从 v3.7.4 起自检稳定死在「构建主窗口（端到端）」、退出码 139，与 PySide6
@@ -431,7 +437,9 @@ jobs:
     # 而 `needs: build` 默认要求所有矩阵 job 成功，结果是一两个平台的偶发崩溃
     # 把**三个平台的包全扣住**，连续 7 轮 Release 被 skip。
     # 能出几个平台的包就发几个：Windows 是主力平台，不该被 macOS 的偶发崩溃拖住。
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
+    # 同上：Gitea 上这一步一律跳过，它的发版由 `.gitea` 的 workflow 直接用
+    # Gitea API 建 Release 并发附件（那边没有 softprops 这套 JS action）。
+    if: ${{ contains(github.server_url, 'github.com') && !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
