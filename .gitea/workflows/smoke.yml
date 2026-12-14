@@ -1,0 +1,37 @@
+name: smoke
+
+# 本机 runner 连通性自检：只验证「任务能落到 win-local 上、bash/git/python 能用」。
+# 不打包、不发布，跑完即可删（也可以留着，push 到 main 时几十秒的事）。
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".gitea/workflows/smoke.yml"
+  workflow_dispatch:
+
+jobs:
+  hello:
+    runs-on: windows-local
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 环境速查
+        run: |
+          echo "== 谁在跑 =="
+          echo "host=$(hostname) user=$(whoami)"
+          echo "workspace=$GITHUB_WORKSPACE"
+          echo "repo=$GITHUB_REPOSITORY ref=$GITHUB_REF_NAME"
+          echo "server=$GITHUB_SERVER_URL"
+          echo "== 工具链 =="
+          uname -s
+          git --version
+          python -V
+          python -c "import sys; print(sys.executable)"
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 检出后确认
+        run: |
+          ls -1 | head -10
+          git log --oneline -1
+          test -f launcher.py && echo "launcher.py 在"
