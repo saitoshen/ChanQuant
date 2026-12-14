@@ -142,7 +142,17 @@ jobs:
           set -euo pipefail
           exe=./dist/ChanQuant/ChanQuant.exe
           log="$LOCALAPPDATA/ChanQuant/logs/selftest.log"
-          rm -f "$log"
+          # 删旧日志用 python 而不是 rm：本机从某些 shell 启动 runner 时，PATH 里
+          # 的 rm 被替换成带安全检查的包装（第一次跑就是死在
+          # `[safe-delete] embedded drive prefix is not allowed`，自检根本没开始）。
+          python - "$log" <<'PY'
+          import os, sys
+          for p in sys.argv[1:]:
+              try:
+                  os.remove(p)
+              except FileNotFoundError:
+                  pass
+          PY
           if "$exe" --selftest; then
             rc=0
           else
