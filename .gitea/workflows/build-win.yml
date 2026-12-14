@@ -54,23 +54,46 @@ jobs:
           [ "$spec" = "$tag" ] || { echo "spec VERSION=$spec 与 tag v$tag 不一致"; exit 1; }
           [ "$pkg" = "$tag" ] || { echo "__version__=$pkg 与 tag v$tag 不一致"; exit 1; }
 
-      - name: 安装依赖
+      # 🔴 刻意**不 pip 升级**（2026-12-14 实测过一次，必须写清楚原因）：
+      # requirements.txt 钉的是 PySide6 6.11.3 / numpy 2.5.4 / pandas 3.0.6，
+      # 而本机 base 是 6.11.0 / 2.4.6 / 3.0.3 —— 这台机器同时跑着实盘，为了「和
+      # 锁文件一致」去升级等于拿实盘环境冒险，收益只是版本号好看。
+      # 本机 CI 的定位是「用现在这套环境出包」，所以只检查、不动它；
+      # 「按 requirements 全新装一遍能不能过」由 GitHub 那边的干净 runner 负责。
+      # 也不走网络：这台机器到 pypi.org 直连会超时（第一次跑就是死在下载 PySide6）。
+      - name: 检查依赖（不升级本机环境）
         run: |
           set -euo pipefail
-          PY="$(python -c 'import sys; print(sys.executable)')"
-          echo "解释器：$PY ($(python -V 2>&1))"
-          python -m pip install --upgrade pip -q
-          # Windows 上只许装轮子：漏钉的包若没有 cp314 轮子，pip 会去源码编译，
-          # 而本机没有 MSVC —— 报出来是「构建失败」，其实原因是缺轮子（见 build.yml 的长注释）
-          python -m pip install -q --only-binary=:all: -r requirements.txt
-          python -m pip install -q pyinstaller
-          python -c "import numpy, pandas, sklearn, PySide6; print('依赖 OK')"
+          python - <<'PY'
+          import importlib, importlib.metadata as md, sys
 
-      - name: 安装 CTP / 确认可加载
-        continue-on-error: true
+          mods = ["PySide6.QtWidgets", "numpy", "pandas", "sklearn", "scipy",
+                  "joblib", "threadpoolctl", "lightgbm", "xgboost", "duckdb",
+                  "matplotlib"]
+          bad = []
+          for name in mods:
+              try:
+                  m = importlib.import_module(name)
+                  pkg = name.split(".")[0]
+                  try:
+                      ver = md.version({"sklearn": "scikit-learn",
+                                        "PySide6": "PySide6"}.get(pkg, pkg))
+                  except Exception:
+                      ver = getattr(m, "__version__", "?")
+                  print(f"OK   {name:22s} {ver}")
+              except Exception as exc:
+                  bad.append(f"{name}: {type(exc).__name__}: {exc}")
+          print("Python:", sys.version.split()[0], sys.executable)
+          if bad:
+              print("\n".join(bad))
+              raise SystemExit("依赖缺失：" + ", ".join(b.split(":")[0] for b in bad))
+          PY
+          python -m PyInstaller --version || python -m pip install -q -i https://pypi.tuna.tsinghua.edu.cn/simple pyinstaller
+
+      - name: 确认 CTP 可加载（不重装）
         run: |
-          python -m pip install -q openctp-ctp || echo "openctp-ctp 装不上，包内将没有 CTP"
-          python -c "from ttrade import ctp_channel as C; ok, why = C.available('ctp'); print('CTP 可用:', ok, '|', why)"
+          set -euo pipefail
+          python -c "from ttrade import ctp_channel as C; ok, why = C.available('ctp'); print('CTP 可用:', ok, '|', why); raise SystemExit(0 if ok else 1)"
 
       # 打包机是**干净克隆**，没有 data_tq/tq_lite.duckdb（它不进 git，288MB）。
       # 从本实例的 data-2026-10 release 取，和 GitHub 那边取的是同一份内容。
