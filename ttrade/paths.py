@@ -133,11 +133,26 @@ def _migrate_legacy() -> None:
             pass
 
 
+_USER_DIR = ""
+
+
 def user_dir() -> str:
-    """可写目录，用于日志、缓存、用户自己的数据。"""
+    """可写目录，用于日志、缓存、用户自己的数据。
+
+    🔴 2026-12-14：结果**缓存一次**。原来每次调用都要 `_migrate_legacy()` +
+    `os.makedirs()`，而 `orderbook._path()` / `daylimit._path()` 这些每次取路径
+    都会进这里 —— 委托表一刷新就是几十次 makedirs 系统调用（Windows 上还会被
+    实时防护拦一遍），实测单次 open 470~570ms，「启动全部」时界面直接冻住。
+    目录在进程生命周期里不会变（`_base_dir()` 只读环境变量、没有谁在运行时改），
+    缓存是安全的。
+    """
+    global _USER_DIR
+    if _USER_DIR:
+        return _USER_DIR
     _migrate_legacy()
     path = os.path.join(_base_dir(), APP_NAME)
     os.makedirs(path, exist_ok=True)
+    _USER_DIR = path
     return path
 
 

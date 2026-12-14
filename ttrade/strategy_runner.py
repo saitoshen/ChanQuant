@@ -84,6 +84,7 @@ from ttrade import (barclock, daylimit, hubreg, live_data, orderbook,
                     positionbook, topup, tqdata, tqstore)
 from ttrade import strategy_store as SStore
 from ttrade import specs, symbols_info
+from ttrade import uitrace
 from ttrade.market_feed import MarketFeed
 from ttrade.backtest import size_lots_intrabar, size_plan
 from ttrade.strategies import STRATEGIES, next_levels, run_strategy
@@ -1916,6 +1917,7 @@ class PortfolioRunner:
             out.append(one)
         return out
 
+    @uitrace.timed(name="_note_frame_trade")
     def _note_frame_trade(self, st, sig=None) -> None:
         """从**策略自己算出的 signal 序列**切出「今天这个交易日最后一笔是开还是平」。
 
@@ -1956,6 +1958,27 @@ class PortfolioRunner:
                     st.frame_trade_td = ""
                 return
             idx = pd.DatetimeIndex(sig.index)
+            # 🔴 颜色只跟「信号变了」有关（2026-12-14 用户定调）：
+            # 「标注颜色的动作应该只在信号改变时候动作，没有必要每个刷新都去判断」。
+            #
+            # 同一根 bar 上 `_signal()` 会被反复调用（引擎 tick 0.8 秒一拍，一个
+            # 交易日就上百拍），而 signal 序列一个数都没变 ⇒ 颜色必然不变。
+            # 指纹取 (根数, 末根时间, 末值, 交易日)，四项全等就**整段跳过**，
+            # 连切片都不做。
+            #
+            # 末值也算进指纹：同一根 bar 内 signal 若被修正（活 bar 还没切掉的那种
+            # 情况），末值变了指纹就变，照样重算 —— 不会因为「bar 没换」而把颜色
+            # 停在旧值上。
+            try:
+                _last = sig.iloc[-1] if hasattr(sig, "iloc") else sig[-1]
+                _last = None if pd.isna(_last) else float(_last)
+                _key = (len(idx), int(idx[-1].value), _last, td)
+            except Exception:                        # noqa: BLE001 - 取不到就不缓存
+                _key = None
+            if _key is not None:
+                if _key == getattr(st, "_ft_key", None):
+                    return
+                st._ft_key = _key
             if len(idx) and int(idx[-1].year) < 1990:
                 # 索引不是时间（纳秒/秒级整数被当成了 1970）⇒ 宁可不涂色，
                 # 也不要按错误的日子给名字上色
@@ -1966,9 +1989,19 @@ class PortfolioRunner:
             # 没必要 —— 这个函数在新 bar 上每条策略都要跑一次
             k = min(len(idx), 1200)
             idx = idx[-k:]
-            vals = pd.to_numeric(pd.Series(sig).iloc[-k:], errors="coerce").to_numpy()
+            # 🔴 两处都是 2026-12-14 实测出来的热锅（用户「启动工作区卡顿」）：
+            #   ① `pd.Series(sig)` 会把**整条** signal（26 万根）复制一遍，
+            #      再看尾巴。序列本身就在内存里，切片是视图，别复制整份。
+            #   ② `[j for j in ... if idx[j].normalize() == want]` 是 Python 循环里
+            #      逐根 normalize()，1200 次要 20~30ms。`DatetimeIndex.normalize()`
+            #      一次算完整列（C 层）。
+            # 这两条合起来是每条策略 34ms、84 条策略**每拍 2.8 秒**，全花在给策略名
+            # 上色上（`uitrace` 日志实测：`_note_frame_trade` 84 次 / 累计 2837ms）。
+            raw = sig.iloc[-k:] if hasattr(sig, "iloc") else sig[-k:]
+            vals = pd.to_numeric(pd.Series(raw), errors="coerce").to_numpy()
             want = pd.Timestamp(td).normalize()
-            sel = [j for j in range(len(idx)) if idx[j].normalize() == want]
+            days = idx.normalize()               # 整列一次算完
+            sel = (days == want).nonzero()[0].tolist()
             if not sel:
                 # 自然日对不上只有一种**合法**情形：夜盘。21:00 那根的自然日
                 # 还是今天，交易日已经是次日 ⇒ 只取末根自然日里 18:00 之后的段。
@@ -1980,8 +2013,8 @@ class PortfolioRunner:
                 # 「有昨日持仓的都不算」。
                 if idx[-1].hour >= 18:
                     last = idx[-1].normalize()
-                    sel = [j for j in range(len(idx))
-                           if idx[j].normalize() == last and idx[j].hour >= 18]
+                    mask = (days == last) & (idx.hour >= 18)
+                    sel = mask.nonzero()[0].tolist()
                 else:
                     # 今天还没有可用 bar（活 bar 被切掉 / 断流）⇒ 今天没交易
                     st.frame_trade = ""
@@ -2046,6 +2079,7 @@ class PortfolioRunner:
         except Exception:                            # noqa: BLE001
             pass
 
+    @uitrace.timed(name="_today_trade_from_frame")
     def _today_trade_from_frame(self, st) -> str:
         """今天这个交易日，这条策略最后一笔是开还是平；今天没交易返回 `""`
         （界面保持原名颜色）。

@@ -33,7 +33,7 @@ APP_NAME = "ChanQuant"
 BUNDLE_ID = "com.chanquant.app"
 # 版本号必须和要打的 tag 对齐：v1.0.1 的包里这里还写着 1.0.0，
 # 装完在「关于」里看到的版本是错的。发版前记得同步改这里。
-VERSION = "4.1.0"
+VERSION = "4.1.1"
 
 ICON = os.path.join(PACK, "icon.ico" if sys.platform == "win32" else "icon.icns")
 if not os.path.exists(ICON):
@@ -191,6 +191,10 @@ HIDDEN = [
     "ttrade.audit",
     "ttrade.daylimit",
     "ttrade.orderbook",
+    # 界面卡顿取证（2026-12-14，`CHANQUANT_LAGDBG=1` 才生效）。主窗口 `main()` 里
+    # 是**函数内**的 `from ttrade import uitrace`：漏了的话，打包版开了开关也不写
+    # 一行日志，看着像「开关没生效」，其实模块根本没进包。
+    "ttrade.uitrace",
     # 崩溃取证：`launcher.run()` 里是**函数内**的 `from ttrade import crashlog`。
     # 静态分析其实扫得到（PyInstaller 读的是字节码，不分作用域），但这份名单
     # 的用途就是「别指望分析器猜」，缺了它的后果是打包版静静地没有取证。

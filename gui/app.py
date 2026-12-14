@@ -8896,6 +8896,17 @@ def main() -> int:
     app._main_window = win
     win.show()
 
+    # 主线程卡顿取证（`CHANQUANT_LAGDBG=1` 才开，平时零成本）。
+    # 2026-12-14 用户报「启动工作区卡顿」：靠猜没用，这里挂一个 20ms 的打卡定时器
+    # 和一条看门狗线程，主线程 400ms 没打上卡就把当前调用栈拍进 logs/uitrace.log。
+    # 必须放在 `show()` 之后：要在事件循环开始前把 timer 挂上，又得先有个窗口当父对象。
+    try:
+        from ttrade import uitrace
+
+        uitrace.install(win)
+    except Exception:  # noqa: BLE001 - 取证装不上不能拦着开窗
+        pass
+
     # 上一轮是不是崩的（见 ttrade/crashlog.py）。以前这件事**只有用户自己知道**：
     # 界面被 0xc0000005 带走之后重开，一切看着正常，于是「昨晚跑了一夜」和
     # 「昨晚十点就死了」在界面上长得一模一样。这里把结论直接写进交易页日志，

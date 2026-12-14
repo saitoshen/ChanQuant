@@ -176,6 +176,7 @@ from ttrade import portfolio_plan as PL
 from ttrade import strategy_store as SStore
 from ttrade import symbols_info as SI
 from ttrade import tqlive
+from ttrade import uitrace
 from ttrade import workspace_store as WS
 from ttrade.tqlive import merge_live
 from ttrade.backtest import combine, combine_trades
@@ -661,8 +662,11 @@ class RunnerWorker(QObject):
         # 它在 try 外面的话，异常直接冒到 QThread.run 里，PySide 只会打一行
         # 到 stderr，界面上停在「接入中」，什么都没有（2026-12-11 现场）。
         try:
-            for cfg in self.cfgs:
-                runner.add(cfg)
+            # 建槽 / 启动 / 开策略 / 每拍 tick 各计一段：启动工作区卡顿时，这里能
+            # 分清是「建槽慢」、「连接慢」还是「第一拍 tick 把线程占住了」。
+            with uitrace.span(f"worker[{self.key}].add"):
+                for cfg in self.cfgs:
+                    runner.add(cfg)
             runner.on_log(self.log.emit)
         except Exception as exc:  # noqa: BLE001
             import traceback as _tb
@@ -679,7 +683,8 @@ class RunnerWorker(QObject):
                 pass
             return
         try:
-            runner.start()
+            with uitrace.span(f"worker[{self.key}].start"):
+                runner.start()
         except Exception as exc:  # noqa: BLE001
             # 🔴 落盘（2026-12-11 用户报「启动之后无法进入运行中状态，工作区的
             # 启动也没用」—— 界面上全是「接入中」，`live.log` 里一条失败都没有，
@@ -697,9 +702,10 @@ class RunnerWorker(QObject):
 
         # 连接成功之后再打开之前存下来的「运行中」标记 —— 连不上时打开没有意义，
         # 而且 enable() 里会去撤单，那时候还没有 api 对象。
-        for cfg in self.cfgs:
-            if cfg.enabled:
-                runner.enable(cfg.sid, True)
+        with uitrace.span(f"worker[{self.key}].enable"):
+            for cfg in self.cfgs:
+                if cfg.enabled:
+                    runner.enable(cfg.sid, True)
 
         last = 0.0
         try:
@@ -720,12 +726,14 @@ class RunnerWorker(QObject):
                     except Exception as exc:  # noqa: BLE001
                         self.failed.emit(f"{self.key} 操作失败：{type(exc).__name__}: {exc}")
 
-                runner.tick()
+                with uitrace.span(f"worker[{self.key}].tick"):
+                    runner.tick()
 
                 now = time.monotonic()
                 if now - last > 0.4:
                     last = now
-                    self.snapshot.emit(self.key, runner.snapshot())
+                    with uitrace.span(f"worker[{self.key}].snapshot"):
+                        self.snapshot.emit(self.key, runner.snapshot())
         finally:
             runner.close()
 
@@ -3789,6 +3797,7 @@ class PortfolioPage(QWidget):
 
     # ---------------------------------------------------------- 渲染
 
+    @uitrace.timed(name="_fill_strategies")
     def _fill_strategies(self) -> None:
         """重建策略表。选中行按 sid 找回，不然每次刷新都会跳回第一行。
 
@@ -3807,7 +3816,12 @@ class PortfolioPage(QWidget):
                     rows.append({"kind": "child", "cfg": cfg, "key": str(k),
                                  "multi": True})
         self._rows = rows
+        # 🔴 建表期间关掉重绘（2026-12-14）：84 条策略 × 13 列上千次 setItem，
+        # 每格都触发一次重绘/布局，实测**主线程冻结 1.07 秒**（`uitrace` 日志：
+        # `_fill_strategies` 1068ms，栈停在 `t.setItem`）。关掉之后整体只在
+        # `finally` 里画一次。
         t.blockSignals(True)
+        t.setUpdatesEnabled(False)
         try:
             # 末尾多留一行「合计」（用户 2026-11-20：「策略列表下面增加一行统计
             # 行，主要统计总的『当日盈亏』和『持仓盈亏』」）。这一行**不进**
@@ -3897,6 +3911,7 @@ class PortfolioPage(QWidget):
                         t.selectRow(i)
         finally:
             t.blockSignals(False)
+            t.setUpdatesEnabled(True)      # 一次性重绘（见函数开头的说明）
         self._sync_buttons()
         self._ws_hint()
 
@@ -4604,6 +4619,7 @@ class PortfolioPage(QWidget):
     # 界面上看着就是「一切到这页就卡」。1 秒一次足够看清，也不耽误看数。
     RENDER_GAP = 1.0
 
+    @uitrace.timed(name="_on_snapshot")
     def _on_snapshot(self, key: str, snap: dict) -> None:
         self._snaps[key] = snap
         for slot in snap.get("slots", []):
@@ -5362,6 +5378,7 @@ class PortfolioPage(QWidget):
             if it0.toolTip() != tip0:
                 it0.setToolTip(tip0)
 
+    @uitrace.timed(name="paint_trade_kind")
     def _paint_trade_kind(self, t, row: int, slot: dict) -> None:
         """把策略名称（第 0 列）按当日最后一笔交易着色。
 
@@ -5403,6 +5420,7 @@ class PortfolioPage(QWidget):
                 else "今天最后一笔是平仓")
         it.setToolTip((base + "\n" if base else "") + note)
 
+    @uitrace.timed(name="_render")
     def _render(self) -> None:
         self._render_ts = time.monotonic()
         # 「整个市场最新交易日」这一轮只算一次：每行都调一次会把 27 个品种的
@@ -5624,7 +5642,11 @@ class PortfolioPage(QWidget):
                      bool(self._snaps.get(k, {}).get("user_detached", False)))
                     for k, r in mis_rows)
         if sig != self._mon_sig:
-            self._mon_sig = sig
+            # 🔴 逐格 setItem 期间关重绘（2026-12-14 实测 `_render` 最长 **2391ms**，
+            # uitrace 的栈就停在 `m.setItem`）。这张表是「账户 × 合约」的差额，
+            # 几十行 × 6 列，每格一个 QTableWidgetItem，开着重绘等于每格都算一遍
+            # 布局。签名最后才更新：中途抛异常就当没填过，下一轮重来。
+            m.setUpdatesEnabled(False)
             m.setRowCount(len(mis_rows))
             for i, (key, r) in enumerate(mis_rows):
                 managed = bool(r.get("managed"))
@@ -5671,17 +5693,33 @@ class PortfolioPage(QWidget):
                     delta_txt, note,
                 ]
                 for j, v in enumerate(vals):
-                    item = QTableWidgetItem(v)
+                    # 🔴 **复用 item、只在变了才写**（2026-12-14 稳态实测 `_render`
+                    # 最长 2205ms，栈停在 `m.setItem`）：原来每秒把 6 格全部新建一遍，
+                    # 旧 item 被丢、每格都发一次 dataChanged。QTableWidget 的
+                    # `setText` 只有文字真变了才发信号，所以「先比再写」才真省重绘。
+                    item = m.item(i, j)
+                    if item is None:
+                        item = QTableWidgetItem()
+                        m.setItem(i, j, item)
+                    if item.text() != v:
+                        item.setText(v)
                     if j in (2, 3, 4):
-                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                        al = Qt.AlignRight | Qt.AlignVCenter
+                        if int(item.textAlignment()) != int(al):
+                            item.setTextAlignment(al)
+                    fg = None
                     if j == 4:
                         # 差额是「—」（持仓没读到 / 没登录）时不能染成红色：
                         # 红字的意思是「这一行真的差这么多」，读不到时没这个结论
                         loud = managed and delta_txt != "—"
-                        item.setForeground(QColor(C_BAD if loud else C_MUTED))
-                    if j == 5 and (not managed or not synced or not logged_in):
-                        item.setForeground(QColor(C_MUTED))
-                    m.setItem(i, j, item)
+                        fg = QColor(C_BAD if loud else C_MUTED)
+                    elif j == 5 and (not managed or not synced or not logged_in):
+                        fg = QColor(C_MUTED)
+                    if fg is not None and item.foreground().color() != fg:
+                        item.setForeground(fg)
+
+            m.setUpdatesEnabled(True)      # 一次性重绘（见上面关重绘处）
+            self._mon_sig = sig            # 只有整表填完才算「这一版画过了」
 
         self._refresh_limit_btn()
 
@@ -5815,6 +5853,7 @@ class PortfolioPage(QWidget):
         one = self._slot_view.get(str(getattr(cfg, "sid", "") or ""))
         return {"": one} if one else {}
 
+    @uitrace.timed(name="_live_plan")
     def _live_plan(self, only_current: bool = False) -> tuple[dict, list]:
         """启用的成员 → `{账户: [配置]}`。默认**所有工作区**，`only_current=True`
         时只要当前分页（「启动工作区」按钮）。
@@ -5897,6 +5936,7 @@ class PortfolioPage(QWidget):
                 return False
         return True
 
+    @uitrace.timed(name="_start_all")
     def _start_all(self) -> None:
         if not self._pool:
             self._on_failed("还没有策略，先在某个工作区里「从策略库添加」")
@@ -5908,6 +5948,7 @@ class PortfolioPage(QWidget):
         self._ensure_macro_fresh_hook()
         self._apply_plan(groups)
 
+    @uitrace.timed(name="_start_workspace")
     def _start_workspace(self) -> None:
         """只启动当前工作区：**别的分页一概不动**（不停，也不启动）。
 
@@ -6019,6 +6060,7 @@ class PortfolioPage(QWidget):
         # 发个信号让主窗口转给 DataPage，同一条链、同一个状态机。
         self.macro_refresh_requested.emit(bool(need_edb))
 
+    @uitrace.timed(name="_ensure_macro_fresh_hook")
     def _ensure_macro_fresh_hook(self) -> None:
         """给启动入口用的**一次性当日**闸门，防止同一天反复触发。
 
@@ -6032,6 +6074,7 @@ class PortfolioPage(QWidget):
         self._macro_fresh_day = today
         self._ensure_macro_fresh()
 
+    @uitrace.timed(name="_apply_plan")
     def _apply_plan(self, groups: dict) -> None:
         # 允许在「已经单独启动过某一条」的情况下再点：把其余补齐，不逼用户先停止全部
         newly = 0
@@ -6383,6 +6426,7 @@ class PortfolioPage(QWidget):
             return []
         return [str(x) for x in v if str(x or "").strip()]
 
+    @uitrace.timed(name="_refresh_limit_btn")
     def _refresh_limit_btn(self) -> None:
         """「日内额度」按钮的文字 / 颜色 / 提示。
 
@@ -6396,11 +6440,26 @@ class PortfolioPage(QWidget):
         if not hasattr(self, "btn_limit"):
             return
         accs = [s.label() for s in getattr(self, "_accounts", [])]
+        # 🔴 没变就不读（2026-12-14）：这个函数被 3 秒的 QTimer 叫着，而
+        # `all_rows()` 每次都要 open+parse 一份 json —— 实测主线程 30~536ms
+        # （`uitrace` 抓到 494ms，栈停在 `daylimit._read` 的 open）。
+        # 判据用「文件戳 + 账户名单」：计数没动、账户表也没动，按钮上的字和颜色
+        # 都不会变，读一遍纯属白给。
+        try:
+            _stamp = (daylimit.stamp(), tuple(accs))
+        except Exception:                # noqa: BLE001
+            _stamp = None
+        if _stamp is not None and _stamp == getattr(self, "_limit_stamp", None) \
+                and getattr(self, "_limit_rows", None):
+            if not self.btn_limit.isVisible():
+                self.btn_limit.setVisible(True)
+            return
         try:
             rows = daylimit.all_rows(accs) if accs else list(self._limit_rows or [])
         except Exception:                # noqa: BLE001 - 读不到就用上一次的
             rows = list(self._limit_rows or [])
         self._limit_rows = rows
+        self._limit_stamp = _stamp
         text, used = limit_rows_text(rows)
         # 全零的时候别写成「GFEX 报单 0/1000」：一句「日内额度」就够，
         # 有用量了才把「用得最满」的那条摆出来

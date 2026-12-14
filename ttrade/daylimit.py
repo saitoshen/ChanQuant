@@ -79,6 +79,23 @@ def _path() -> str:
     return os.path.join(user_dir(), LIMIT_FILE)
 
 
+def stamp() -> tuple:
+    """计数文件此刻的「版本」：(mtime_ns, 大小)。读不到就给空元组。
+
+    界面每 3 秒刷一次「日内额度」按钮，而 `all_rows()` 每次都要 open+parse 一份
+    json。2026-12-14 实测这一下在主线程上是 30~536ms（Windows 上 open 会被实时
+    扫描拖住），3 秒一次的抖动最容易被体感成「卡」。
+
+    有了这个戳就能「没变就不读」：本进程自己报单会写文件（mtime 变），别的进程
+    （手工单 / 另一个实例）写了也一样变；没变就说明计数没动，界面上那行字也不会变。
+    """
+    try:
+        st = os.stat(_path())
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return ()
+
+
 def _read() -> dict:
     try:
         with open(_path(), encoding="utf-8") as fh:

@@ -18,7 +18,14 @@ from ttrade.paths import user_dir
 
 ORDER_FILE = "live_orders.json"
 
-_LOCK = threading.Lock()
+# 🔴 必须是 **可重入** 锁（2026-12-14）：`_read()` 自己拿锁，而
+# `remember` / `forget` / `clear` 是「拿锁 → `_read()` → `_write()`」，
+# 而 `_write()` 又要调 `_forget()` 再拿一次锁。`threading.Lock` 不可重入，
+# 这几条路径会**静默死锁**（界面不动、也没有异常）。
+_LOCK = threading.RLock()
+#: `_read()` 的缓存：(内容, 文件戳)。见 `_read()` 的说明
+_CACHE = None
+_STAMP = None
 
 
 def _path() -> str:
@@ -26,12 +33,49 @@ def _path() -> str:
 
 
 def _read() -> dict:
+    """读台账。**按文件戳缓存**（mtime_ns + 大小）。
+
+    🔴 2026-12-14：委托表「来源」列是逐行查的（`_order_source` → `source_of`），
+    每一行都 open 一次这个 json，而 Windows 上单次 open 要 470~570ms（`uitrace`
+    连续拍到 16 次同样栈）—— 十几笔委托刷一轮就把主线程冻住十几秒。
+    台账只在**本进程发单那一刻**变（`remember()` 会顺手刷缓存），别的进程写了
+    mtime 也会变，所以「戳没变就直接返回内存里那份」不会读到旧数据。
+    """
+    global _CACHE, _STAMP
+    try:
+        st = os.stat(_path())
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    with _LOCK:
+        if _CACHE is not None and stamp == _STAMP:
+            return _CACHE
     try:
         with open(_path(), encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
+        data = data if isinstance(data, dict) else {}
     except Exception:  # noqa: BLE001
         return {}
+    with _LOCK:
+        _CACHE, _STAMP = data, stamp
+    return data
+
+
+def load_all() -> dict:
+    """一次取整份台账（界面逐行查来源时别每行读一次文件）。
+
+    名字带 `all`：本模块早就有一个 `load(account)`（返回该账户还挂着的
+    委托号），同名会把它覆盖掉 —— 那样 `load()` 少参数直接 TypeError，
+    界面上「来源」列永远空白。
+    """
+    return _read()
+
+
+def _forget() -> None:
+    """写完之后让缓存失效（下次 `_read` 重读，保证看到刚写进去的）。"""
+    global _CACHE, _STAMP
+    with _LOCK:
+        _CACHE, _STAMP = None, None
 
 
 def _write(data: dict) -> None:
@@ -54,8 +98,9 @@ def _ids(data: dict, account: str) -> list[str]:
 
 
 def load(account: str) -> list[str]:
+    data = _read()                 # 提到锁外：`_read()` 自己会拿锁
     with _LOCK:
-        return _ids(_read(), account)
+        return _ids(data, account)
 
 
 def remember(account: str, order_id: str, source: str = "") -> None:
@@ -88,7 +133,7 @@ def remember(account: str, order_id: str, source: str = "") -> None:
         _write(data)
 
 
-def source_of(account: str, order_id: str) -> str:
+def source_of(account: str, order_id: str, data: dict | None = None) -> str:
     """这笔单的来源（策略名 / 「手动下单」/「一键对齐」）。没记过返回空串。
 
     🔴 **账户名有两种写法，必须都能查到**（2026-12-11 用户现场）：
@@ -117,8 +162,12 @@ def source_of(account: str, order_id: str) -> str:
     oid = str(order_id)
     acc = str(account or "")
     short = acc.split(" · ")[0].strip()
-    with _LOCK:
+    if data is None:
+        # 界面逐行查来源时会把整份台账传进来，只读一次文件；
+        # 🔴 **不能**在这里套 `_LOCK` 再调 `_read()` —— `_read()` 自己会拿锁，
+        # `threading.Lock` 不可重入，那样是死锁（2026-12-14 改缓存时差点踩到）。
         data = _read()
+    with _LOCK:
         # ① 精确
         hit = str((((data.get(acc) or {}).get("src") or {}).get(oid, "")) or "")
         if hit or not short:
@@ -135,8 +184,8 @@ def source_of(account: str, order_id: str) -> str:
 
 
 def forget(account: str, order_id: str) -> None:
+    data = _read()                 # 同上：别在锁里调 `_read()`
     with _LOCK:
-        data = _read()
         ids = _ids(data, account)
         if order_id in ids:
             ids.remove(order_id)
@@ -145,8 +194,8 @@ def forget(account: str, order_id: str) -> None:
 
 
 def clear(account: str) -> None:
+    data = _read()                 # 同上
     with _LOCK:
-        data = _read()
         if account in data:
             data.pop(account, None)
             _write(data)

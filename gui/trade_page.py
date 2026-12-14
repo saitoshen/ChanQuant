@@ -102,7 +102,7 @@ def _pnl(v) -> str:
     return "—" if f is None else f"{f:+,.2f}"
 
 
-def _order_source(r: dict) -> str:
+def _order_source(r: dict, data: dict | None = None) -> str:
     """委托表「来源」列：**这笔单是谁发的**（2026-12-11 用户，单起一列）。
 
     以前这个信息塞在「说明」列里，和柜台播报抢位置 —— 柜台一回
@@ -120,14 +120,14 @@ def _order_source(r: dict) -> str:
     try:
         from ttrade import orderbook
 
-        src = orderbook.source_of(acct, oid)
+        src = orderbook.source_of(acct, oid, data)
         # CTP 的 `order_id` = `OrderSysID or OrderRef`：柜台回报到达后从 OrderRef
         # 换成 OrderSysID，而来源是按「下单那一刻」的 OrderRef 记的。所以主键
         # 查不到时再拿 `order_ref` 兜一次（字段由 `CtpHub._orders()` 带出来）。
         if not src:
             oref = str(r.get("order_ref") or "")
             if oref and oref != oid:
-                src = orderbook.source_of(acct, oref)
+                src = orderbook.source_of(acct, oref, data)
         return str(src or "")
     except Exception:                        # noqa: BLE001
         return ""
@@ -167,7 +167,7 @@ def _status_text(r: dict) -> str:
     return st or "已结束"
 
 
-def _order_note(r: dict) -> str:
+def _order_note(r: dict, data: dict | None = None) -> str:
     """委托表「说明」列：**拒单理由 / 柜台播报，有来源时附在括号里**。
 
     🔴 保持原来的行为（2026-12-11 用户：「说明这一列还是保留原来的自己功能」）。
@@ -183,7 +183,7 @@ def _order_note(r: dict) -> str:
          没来源就显示播报本身（以前是空串，用户明确要保留）。
     """
     msg = str(r.get("last_msg") or "").strip()
-    src = _order_source(r)
+    src = _order_source(r, data)
     # 天勤的 `last_msg` 本身就是策略名：别拼成「ag多因子1h 分位（ag多因子1h 分位）」
     if src and msg == src:
         return msg
@@ -2381,6 +2381,15 @@ class TradePage(QWidget):
 
     def on_state(self, st: LiveState, force: bool = False) -> None:
         self._state = st
+        # 🔴 台账整份读一次，给本轮所有「查来源」的地方共用（2026-12-14）：
+        # 以前每笔委托都去 open 一次 `live_orders.json`，Windows 上单次
+        # 470~570ms，十几笔就冻住十几秒（`uitrace` 连拍 16 次同一条栈）。
+        try:
+            from ttrade import orderbook as _ob
+
+            self._ob_cache = _ob.load_all()
+        except Exception:                # noqa: BLE001 - 读不到就当没有来源
+            self._ob_cache = {}
         self._close_eq(st.accounts or [], st.by_account or {})
         self._fill_accounts(st.accounts or [])
 
@@ -2474,7 +2483,7 @@ class TradePage(QWidget):
                    # 🔴 来源是**外部查** `orderbook` 的（不在 `r` 里），也要进键：
                    # 下单那一刻它是空的、`remember()` 之后才有值，不进键就永远
                    # 停在空白，「来源」列看起来像坏了。
-                   _order_source(r)) for r in ords),
+                   _order_source(r, self._ob_cache)) for r in ords),
             force,
         )
         self._fill_if_changed(
@@ -2943,18 +2952,26 @@ class TradePage(QWidget):
             t.setItem(i, j, item)
 
     def _fill_orders(self, rows: list[dict]) -> None:
+        # 台账只读一次（见 on_state 里的说明）：逐行 `_order_source` 会把这个
+        # json 每行 open 一遍，十几笔就把主线程冻住十几秒。
+        try:
+            from ttrade import orderbook as _ob
+
+            data = _ob.load_all()
+        except Exception:                # noqa: BLE001
+            data = {}
         t = self.tbl_orders
         t.setRowCount(len(rows))
         for i, r in enumerate(rows):
             vals = [
                 r.get("account", ""), r.get("time", ""),
                 r["symbol"],
-                _order_source(r),        # 🔴 新列「来源」，和「说明」分开
+                _order_source(r, data),  # 🔴 新列「来源」，和「说明」分开
                 r["direction"], r["offset"],
                 str(r["volume_orign"]), str(r["volume_left"]),
                 f"{r['limit_price']:.2f}" if r["limit_price"] else "市价",
                 _status_text(r),
-                _order_note(r),
+                _order_note(r, data),
             ]
             for j, v in enumerate(vals):
                 item = QTableWidgetItem(v)
