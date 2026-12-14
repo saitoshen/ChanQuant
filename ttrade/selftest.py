@@ -17354,7 +17354,8 @@ def _run() -> tuple[bool, list[str]]:
                      "instrument": "rb2601", "direction": "0", "offset": "0",
                      "price": 3500.0, "volume": 2, "traded": 0,
                      "status": "未成交", "msg": "已提交",
-                     "insert_time": "14:35:02", "trading_day": "20261118"},
+                     "insert_time": "14:35:02", "insert_date": "20261118",
+                     "trading_day": "20261118"},
             "ref2": {"order_sys_id": "sys2", "order_ref": "ref2",
                      "instrument": "rb2601", "direction": "1", "offset": "1",
                      "price": 3400.0, "volume": 1, "traded": 1,
@@ -17515,7 +17516,7 @@ def _run() -> tuple[bool, list[str]]:
                 raise RuntimeError("没有成交时汇总表不该留着一行空的「合计」")
 
             # 「资金账户」列不许吃 Stretch；该宽的那列才 Stretch
-            for tbl, wide in ((page.tbl_pos, 1), (page.tbl_orders, 9),
+            for tbl, wide in ((page.tbl_pos, 1), (page.tbl_orders, 10),
                               (page.tbl_trades, 2)):
                 h = tbl.horizontalHeader()
                 if h.sectionResizeMode(0) == QHeaderView.Stretch:
@@ -19257,6 +19258,9 @@ def _run() -> tuple[bool, list[str]]:
         # 21:00 夜盘一开，「此刻」已经是次一交易日，而策略算的还是今天日盘那根
         # ⇒ `theo_day`(次日) ≠ `_day_td()`(今天) ⇒ 被判成隔夜仓。
         # 修法：兜底改成 `_asof_td(st)`，和 `_day_td()` 同源。
+        import pandas as _pd0            # 下面这段要用，必须在用之前——原先是写在
+                                          # `_st_new` 那段之后，跑起来是
+                                          # `UnboundLocalError: _pd0`（2026-12-14 CI 红）
         _k2 = run._skey(st.cfg)
         run._klines[_k2] = _pd0.DataFrame({
             "datetime": [int(_pd0.Timestamp("2026-12-11 14:55",
@@ -19280,7 +19284,6 @@ def _run() -> tuple[bool, list[str]]:
         # 桩：K 线末根 = 周五 15:00，`theo_day` 也是周五 ⇒ 必须判成「当日建的仓」。
         # 这一格在任何「真实今天是星期几」下都得成立 —— 周日跑自检时
         # `daylimit.trading_day()` 给的是下周一，正是 IC / IM 那条 bug 的复现条件。
-        import pandas as _pd0
         _key = run._skey(st.cfg)
         run._klines[_key] = _pd0.DataFrame({
             "datetime": [int(_pd0.Timestamp("2026-11-27 14:55",
