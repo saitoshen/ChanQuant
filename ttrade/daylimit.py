@@ -26,17 +26,36 @@ import os
 import threading
 from datetime import datetime, timedelta
 
+from ttrade import riskguard
 from ttrade.paths import user_dir
 
-# 交易所口径的硬上限，**每个交易所各一份**。写 1000 是保守值：多数期货公司给
-# 客户的是这个量级，具体数字各家不同，宁早停不要被限制。
-DAY_ORDER_LIMIT = 1000
-DAY_CANCEL_LIMIT = 500
+# 交易所口径的**默认**上限，每个交易所各一份。写 1000 / 500 是保守值：多数
+# 期货公司给客户的是这个量级，具体数字各家不同，宁早停不要被限制。
+#
+# 🔴 2026-12-14 起这两个常量只是**默认值**：实际生效值读 `riskguard.limits()`
+# （界面可改、落盘 `risk_limits.json`）。保留常量是为了自检和外部文案的兼容，
+# 但任何**判定**都必须走 `order_limit()` / `cancel_limit()` —— 否则界面改了
+# 阈值、判断还是老的（3.3.2 的测试点就是「设置后要生效」）。
+DAY_ORDER_LIMIT = riskguard.DEFAULTS["order"]
+DAY_CANCEL_LIMIT = riskguard.DEFAULTS["cancel"]
+
+
+def order_limit() -> int:
+    """当前生效的日内报单上限（账户 × 交易所）。"""
+    return int(riskguard.limits().get("order") or DAY_ORDER_LIMIT)
+
+
+def cancel_limit() -> int:
+    """当前生效的日内撤单上限（账户 × 交易所）。"""
+    return int(riskguard.limits().get("cancel") or DAY_CANCEL_LIMIT)
 
 LIMIT_FILE = "trade_limits.json"
 
 #: 交易所认不出来时落到的桶。界面上显示成「未知」
 UNKNOWN_EX = ""
+#: 今天还没报过单的账户占位行（界面上显示成「—」）。和「未知」桶是两件事：
+#: 未知 = 合约认不出交易所，真正发过单；「—」= 一笔都还没有。
+NOTRADED_EX = "—"
 
 _LOCK = threading.Lock()
 
@@ -126,6 +145,78 @@ def _bump(account: str, exchange: str, field: str, limit: int) -> tuple[bool, in
         return True, used + 1
 
 
+def all_rows(accounts: list[str] | None = None) -> list[dict]:
+    """所有账户 × 交易所的额度行，**含今天一笔都没报的账户**（占位行 `—`）。
+
+    给「日内额度」弹窗用。以前弹窗只拿组合页正在跑的账户快照（`limit_rows`），
+    于是「只手动下过单」或「刚登录还没挂策略」的账户整行都不出现 ——
+    2026-12-14 中信评测就撞上：账户锁了、单也下了，日内额度里找不到它。
+
+    `accounts` 传账户表里的 `label()`（和策略侧同一个键），没有的会给一行 0。
+    """
+    ol, cl = order_limit(), cancel_limit()
+    data = _read()
+    listed = [str(a or "").strip() for a in (accounts or [])]
+    keys = listed + [str(k) for k in data if str(k or "").strip()]
+    want = {k for k in listed if k}
+    out: list[dict] = []
+    for acc in dict.fromkeys(k for k in keys if k):
+        ex = _row(data, acc).get("ex") or {}
+        if not ex:
+            # 今天还没动过手：**账户表里的**账户给一行占位（不然用户找不到它），
+            # 计数文件里的历史账户（改过名的、自检写的）就不列了 —— 一堆「—」
+            # 只会把真账户挤出屏幕。
+            if acc in want:
+                out.append({"account": acc, "exchange": NOTRADED_EX, "orders": 0,
+                            "cancels": 0, "order_limit": ol, "cancel_limit": cl})
+            continue
+        for e, sub in ex.items():
+            out.append({
+                "account": acc,
+                "exchange": e,
+                "orders": int(sub.get("orders", 0) or 0),
+                "cancels": int(sub.get("cancels", 0) or 0),
+                "order_limit": ol,
+                "cancel_limit": cl,
+            })
+    out.sort(key=lambda r: (-(r["cancels"] / max(1, r["cancel_limit"])),
+                            -(r["orders"] / max(1, r["order_limit"])),
+                            r["account"], r["exchange"]))
+    return out
+
+
+def clear_unknown(account: str | None = None) -> int:
+    """清掉今天「未知交易所」桶的计数，返回清掉的笔数。
+
+    未知桶**不是**某个交易所的额度：它是「合约认不出交易所」时的兜底，交易所
+    那边没有这个配额。修好解析（`symbols_info.exchange_of` 认裸代码）之后新
+    数据不会再落这里，历史残留留着只会让「日内额度」看着莫名其妙（2026-12-14
+    用户问「未知交易所是怎么回事」）。**不自动清** —— 动的是计数，要给用户
+    一个明确的动作。
+    """
+    with _LOCK:
+        data = _read()
+        today = trading_day()
+        n = 0
+        for acc, row in list(data.items()):
+            if account is not None and acc != account:
+                continue
+            if str(row.get("day") or "") != today:
+                continue
+            ex = row.get("ex")
+            if not isinstance(ex, dict) or UNKNOWN_EX not in ex:
+                continue
+            sub = ex.pop(UNKNOWN_EX) or {}
+            o, c = int(sub.get("orders", 0) or 0), int(sub.get("cancels", 0) or 0)
+            n += o + c
+            row["orders"] = max(0, int(row.get("orders", 0) or 0) - o)
+            row["cancels"] = max(0, int(row.get("cancels", 0) or 0) - c)
+            data[acc] = row
+        if n:
+            _write(data)
+        return n
+
+
 class DayLimit:
     """某个账户当天、**按交易所分开**的报单 / 撤单额度。
 
@@ -151,6 +242,7 @@ class DayLimit:
     def rows(self) -> list[dict]:
         """每个交易所一行的明细，给界面弹窗用。按「撤单用得最满」排前面。"""
         s = self.state()
+        ol, cl = order_limit(), cancel_limit()
         out = []
         for ex, sub in (s.get("ex") or {}).items():
             out.append({
@@ -158,8 +250,8 @@ class DayLimit:
                 "exchange": ex,
                 "orders": int(sub.get("orders", 0) or 0),
                 "cancels": int(sub.get("cancels", 0) or 0),
-                "order_limit": DAY_ORDER_LIMIT,
-                "cancel_limit": DAY_CANCEL_LIMIT,
+                "order_limit": ol,
+                "cancel_limit": cl,
             })
         out.sort(key=lambda r: (-(r["cancels"] / max(1, r["cancel_limit"])),
                                 -(r["orders"] / max(1, r["order_limit"])), r["exchange"]))
@@ -168,22 +260,35 @@ class DayLimit:
     # ---- 计数 ----
 
     def order(self, exchange: str = UNKNOWN_EX) -> bool:
-        """记一笔报单。额度用尽返回 False，调用方**不能**再发。"""
-        return _bump(self.account, exchange or UNKNOWN_EX, "orders", DAY_ORDER_LIMIT)[0]
+        """记一笔报单。额度用尽返回 False，调用方**不能**再发。
+
+        同时喂给 `riskguard` 的滑动窗口（3.3.2 的「单位时间内」口径）：
+        超了只发预警，**不**在这里拦截 —— 日内总量才是硬闸，窗口是让用户
+        在大爆发之前收到提示（要不要停手由策略/界面决定）。
+        """
+        ex = exchange or UNKNOWN_EX
+        ok = _bump(self.account, ex, "orders", order_limit())[0]
+        if ok:
+            riskguard.touch(self.account, ex, "orders")
+        return ok
 
     def cancel(self, exchange: str = UNKNOWN_EX) -> bool:
-        """记一笔撤单。额度用尽返回 False。"""
-        return _bump(self.account, exchange or UNKNOWN_EX, "cancels", DAY_CANCEL_LIMIT)[0]
+        """记一笔撤单。额度用尽返回 False。同样喂窗口计数。"""
+        ex = exchange or UNKNOWN_EX
+        ok = _bump(self.account, ex, "cancels", cancel_limit())[0]
+        if ok:
+            riskguard.touch(self.account, ex, "cancels")
+        return ok
 
     # ---- 余量 ----
 
     def order_left(self, exchange: str = UNKNOWN_EX) -> int:
         sub = (self.state().get("ex") or {}).get(exchange or UNKNOWN_EX) or {}
-        return max(0, DAY_ORDER_LIMIT - int(sub.get("orders", 0) or 0))
+        return max(0, order_limit() - int(sub.get("orders", 0) or 0))
 
     def cancel_left(self, exchange: str = UNKNOWN_EX) -> int:
         sub = (self.state().get("ex") or {}).get(exchange or UNKNOWN_EX) or {}
-        return max(0, DAY_CANCEL_LIMIT - int(sub.get("cancels", 0) or 0))
+        return max(0, cancel_limit() - int(sub.get("cancels", 0) or 0))
 
     def exhausted(self, exchange: str | None = None) -> bool:
         """额度已经用尽。
@@ -207,7 +312,7 @@ class DayLimit:
     def summary(self) -> str:
         w = self.worst()
         if w is None:
-            return f"报单 0/{DAY_ORDER_LIMIT} · 撤单 0/{DAY_CANCEL_LIMIT}"
+            return f"报单 0/{order_limit()} · 撤单 0/{cancel_limit()}"
         ex = w["exchange"] or "未知"
         return (f"{ex} 报单 {w['orders']}/{w['order_limit']} · "
                 f"撤单 {w['cancels']}/{w['cancel_limit']}")

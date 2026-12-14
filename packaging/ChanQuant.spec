@@ -33,7 +33,7 @@ APP_NAME = "ChanQuant"
 BUNDLE_ID = "com.chanquant.app"
 # 版本号必须和要打的 tag 对齐：v1.0.1 的包里这里还写着 1.0.0，
 # 装完在「关于」里看到的版本是错的。发版前记得同步改这里。
-VERSION = "4.0.23"
+VERSION = "4.1.0"
 
 ICON = os.path.join(PACK, "icon.ico" if sys.platform == "win32" else "icon.icns")
 if not os.path.exists(ICON):
@@ -131,36 +131,45 @@ try:
 except Exception:  # noqa: BLE001 - 没装 / DLL 加载失败都走这里
     HIDDEN_CTP = []
 
-# 融航资管中台：**走 CTP 兼容 dll**，不再依赖 `vnpy_rohon`。
+# 两套 vendored CTP 运行时，规则一样：
 #
-# 融航官方给了一套替换用的 `thosttraderapi_se.dll`，配 openctp-ctp 6.7.2.8 就能
-# 用标准 CTP 接口登录（2026-11-19 实测）。运行时放在 `vendor/rohon_ctp/`，
-# 由 `ttrade/ctp_channel.py` 用 importlib 按独立顶层名加载，和系统那份
-# openctp-ctp 互不覆盖。
+# - `vendor/rohon_ctp/`：融航资管中台的替换 dll + openctp-ctp 6.7.2.8；
+# - `vendor/ctp651/`：openctp-ctp **6.5.1.7** + **官方 6.5.1 dll**（评测包自带的
+#   那份）。中信期货评测柜台是 6.5.1，用系统那份 6.7.2 连它认证请求不回包，
+#   界面只会显示「登录超时（20 秒）」（2026-12-14 实测）。
 #
-# **坑在 ABI**：那个 .pyd 是按构建 Python 的大版本编的（cp314 依赖
-# python314.dll，cp313 依赖 python313.dll），跨版本加载一律
-# `DLL load failed`。CI 与开发机现在都是 3.14（2026-11-19 从 3.13 对齐上来的），
-# 但带哪一份仍按当前解释器判断 —— `vendor/rohon_ctp/_abi.txt` 记着它是给谁编的。
+# 两套都由 `ttrade/ctp_channel.py` 用 importlib 按独立顶层名加载，和系统那份
+# openctp-ctp 互不覆盖；pyd 导入的是带内容哈希的 dll 名，所以可以同进程共存。
 #
-# 对不上就**不带**：宁可发布包里的融航通道显示「不可用」，也不能塞一个
-# 注定加载失败的 pyd —— 那种包的症状是「点连接直接闪退」，比少个功能糟得多。
-ROHON_VENDOR = os.path.join(ROOT, "vendor", "rohon_ctp")
+# **坑在 ABI**：.pyd 是按构建 Python 的大版本编的（cp314 依赖 python314.dll），
+# 跨版本加载一律 `DLL load failed`。CI 与开发机现在都是 3.14，但带哪一份仍按
+# 当前解释器判断 —— 各目录的 `_abi.txt` 记着它是给谁编的。
+#
+# 对不上就**不带**：宁可发布包里那个通道显示「不可用」，也不能塞一个注定加载
+# 失败的 pyd —— 那种包的症状是「点连接直接闪退」，比少个功能糟得多。
 BUILD_ABI = f"cp{sys.version_info.major}{sys.version_info.minor}"
-if os.path.isdir(ROHON_VENDOR):
+
+
+def _add_vendor(sub: str, label: str) -> None:
+    d = os.path.join(ROOT, "vendor", sub)
+    if not os.path.isdir(d):
+        print(f"[spec] 没有 vendor/{sub}，{label}通道不可用")
+        return
     try:
-        with open(os.path.join(ROHON_VENDOR, "_abi.txt"), encoding="utf-8") as fh:
-            VENDORED_ABI = fh.read().strip()
+        with open(os.path.join(d, "_abi.txt"), encoding="utf-8") as fh:
+            abi = fh.read().strip()
     except OSError:
-        VENDORED_ABI = ""
-    if VENDORED_ABI == BUILD_ABI:
-        DATAS.append((ROHON_VENDOR, "vendor/rohon_ctp"))
-        print(f"[spec] 融航运行时 {VENDORED_ABI} 已打入")
+        abi = ""
+    if abi == BUILD_ABI:
+        DATAS.append((d, f"vendor/{sub}"))
+        print(f"[spec] {label}运行时 {abi} 已打入")
     else:
-        print(f"[spec] 跳过融航运行时：vendor 是 {VENDORED_ABI or '未知'}，"
-              f"本次构建是 {BUILD_ABI}（发布包里融航通道会显示不可用）")
-else:
-    print("[spec] 没有 vendor/rohon_ctp，融航通道不可用")
+        print(f"[spec] 跳过{label}运行时：vendor 是 {abi or '未知'}，"
+              f"本次构建是 {BUILD_ABI}（发布包里{label}通道会显示不可用）")
+
+
+_add_vendor("rohon_ctp", "融航")
+_add_vendor("ctp651", "CTP 6.5.1")
 
 
 HIDDEN_ROHON = []
@@ -171,6 +180,17 @@ HIDDEN = [
     "matplotlib.backends.backend_agg",
     "ttrade.paths",
     "ttrade.selftest",
+    # 合规四件套（2026-12-14，《期货程序化交易系统功能测试指引》）：
+    #   eventlog  四类事件日志    riskguard 阈值可配 + 滑动窗口预警
+    #   order_guard 指令校验/账户锁 audit     穿透式登录留痕
+    # 都是**函数内** import（CTP 回调那条路径上才加载），漏了打包版会静静地
+    # 记不住日志、也拒绝不了错单 —— 自检扫不到这类静默缺失，所以显式列上。
+    "ttrade.eventlog",
+    "ttrade.riskguard",
+    "ttrade.order_guard",
+    "ttrade.audit",
+    "ttrade.daylimit",
+    "ttrade.orderbook",
     # 崩溃取证：`launcher.run()` 里是**函数内**的 `from ttrade import crashlog`。
     # 静态分析其实扫得到（PyInstaller 读的是字节码，不分作用域），但这份名单
     # 的用途就是「别指望分析器猜」，缺了它的后果是打包版静静地没有取证。

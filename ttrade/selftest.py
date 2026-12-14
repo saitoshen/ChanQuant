@@ -17316,6 +17316,38 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("只有 InsertTime 时不该丢掉时间")
         if _ctp_ts("20261118", "14:35:02") <= _ctp_ts("20261118", "09:01:00"):
             raise RuntimeError("排序键没按时间递增")
+        # 🔴 日期是**自然日，原样用，不做任何换算**（2026-12-11 用户两次纠正）。
+        #
+        # 第一次（截图）：成交框那一列只有 `21:03:21`、没有日期 ⇒ 补上日期。
+        # 第二次（截图）：补成 `12-13 21:46:12` —— **12-13 是周日，根本不交易**。
+        #   我当时以为 `TradingDay` 是「交易日」，就在 HH>=20 时减了一天；
+        #   方向整个是错的。用户原话：
+        #     「tradingday不用作为兜底，就应该是自然日」
+        #     「明确这边就显示自然日的实际委托和交易时间，不用变化交易日」
+        # 所以现在：`ctp_client` 读 `InsertDate` / `TradeDate`（自然日），
+        # `_ctp_stamp` / `_ctp_ns` **一个字都不改日期**。
+        for _d, _t in (("20261211", "21:46:12"), ("20261211", "14:30:05"),
+                       ("20261211", "00:30:00"), ("20261211", "23:59:59")):
+            _want = f"12-11 {_t}"
+            if _ctp_stamp(_d, _t) != _want:
+                raise RuntimeError(
+                    f"自然日必须原样用（{_t} 那次改动把日期挪了）："
+                    f"{_ctp_stamp(_d, _t)!r} ≠ {_want!r}")
+        # 周五夜盘：TradingDay=下周一 12-14，但 InsertDate=12-11 ⇒ 显示 12-11
+        hub0 = CtpHub([])
+        _r0 = hub0._orders({
+            "o9": {"order_sys_id": "s9", "order_ref": "o9", "instrument": "sc2701",
+                   "direction": "0", "offset": "0", "price": 13555.0,
+                   "volume": 51, "traded": 51, "status": "已结束", "msg": "",
+                   "insert_time": "21:46:13", "insert_date": "20261211",
+                   "trading_day": "20261214"},
+        })
+        if _r0[0]["time"] != "12-11 21:46:13":
+            raise RuntimeError(
+                f"周五夜盘那笔要显示 12-11（自然日），不是交易日 12-14 / 周日 12-13："
+                f"{_r0[0]['time']!r}")
+        if _r0[0]["insert_date_time"] <= 0:
+            raise RuntimeError("排序键要落自然日真值，不能是 0")
         hub = CtpHub([])
         rows = hub._orders({
             "ref1": {"order_sys_id": "sys1", "order_ref": "ref1",
@@ -19217,6 +19249,33 @@ def _run() -> tuple[bool, list[str]]:
                 f"隔夜仓的当日盈亏要按昨收盯市：{day3} ≠ {day3_want}")
         if abs(day3 - pos3) < 1e-6:
             raise RuntimeError("隔夜仓的当日盈亏又退回了建仓价基准")
+        # ---- 🔴 `_put_theo` 写 `theo_day` 不许用「此刻」（用户 2026-12-11 原油）----
+        # 现场：SC 5m，**今晚 21:0x** 开仓 557.62，最新 558.7，1 手 ×1000。
+        #   持仓盈亏 (558.7−557.62)×1000 = +1,080 ✅
+        #   当日盈亏 (558.7−548.2)×1000  = +10,500 ❌ —— 基准换成了昨收
+        # 根因：`_put_theo` 兜底写 `daylimit.trading_day()`（= **此刻**的交易日）。
+        # 21:00 夜盘一开，「此刻」已经是次一交易日，而策略算的还是今天日盘那根
+        # ⇒ `theo_day`(次日) ≠ `_day_td()`(今天) ⇒ 被判成隔夜仓。
+        # 修法：兜底改成 `_asof_td(st)`，和 `_day_td()` 同源。
+        _k2 = run._skey(st.cfg)
+        run._klines[_k2] = _pd0.DataFrame({
+            "datetime": [int(_pd0.Timestamp("2026-12-11 14:55",
+                                            tz="Asia/Shanghai").value),
+                         int(_pd0.Timestamp("2026-12-11 15:00",
+                                            tz="Asia/Shanghai").value)],
+        })
+        _st_new = type(st)(st.cfg)           # 干净的一只，别带上面那些历史状态
+        run._put_theo(_st_new, 557.62, -1, "order")   # 不传 day ⇒ 走兜底
+        if _st_new.theo_day != run._asof_td(_st_new):
+            raise RuntimeError(
+                f"`_put_theo` 兜底没跟 `_asof_td` 同源：{_st_new.theo_day!r} ≠ "
+                f"{run._asof_td(_st_new)!r}（用「此刻」会让夜盘开仓被判成隔夜仓）")
+        if _st_new.theo_day != "2026-12-11":
+            raise RuntimeError(
+                f"今晚 21:00 开的仓，建仓日应该是**今天 12-11**（策略算的那根），"
+                f"不是次一交易日：{_st_new.theo_day!r}")
+        run._klines.pop(_k2, None)
+        getattr(run, "_asof_cache", {}).clear()
         # ---- 🔴「当日」= 最后一根 K 线的交易日，不是此刻（用户 11-29 现场）----
         # 桩：K 线末根 = 周五 15:00，`theo_day` 也是周五 ⇒ 必须判成「当日建的仓」。
         # 这一格在任何「真实今天是星期几」下都得成立 —— 周日跑自检时
@@ -19243,8 +19302,7 @@ def _run() -> tuple[bool, list[str]]:
         # 收尾：把桩撤掉，别污染后面的用例（`_pre_px` / 空仓那几段还要用）
         run._klines.pop(_key, None)
         getattr(run, "_asof_cache", {}).clear()
-        st.theo_day = "2000-01-03"
-        # 理论空仓：持仓盈亏写 0，**当日盈亏仍保留当天已平仓那一半**
+        st.theo_day = "2000-01-03"        # 理论空仓：持仓盈亏写 0，**当日盈亏仍保留当天已平仓那一半**
         # （用户 11-26：原油策略当天平掉全部仓位，这道格不能变回 0）
         # 🔴 11-27 改口径：平仓盈亏按**昨收 1000**算，不是开仓价 1180、更不是
         # 账本均价 1060；🔴 11-29 再改来源：已落袋由**发单出口**记（内存腿，
@@ -19491,6 +19549,30 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("market_day 吃到了平仓成交日（会把整页提前归零）")
         if SR.market_day([]) != "" or SR.market_day([None, 1, "x"]) != "":
             raise RuntimeError("空槽位 / 脏数据要返回空串，不能崩")
+
+        # ---- ①b 21:00 之后：整页只有无夜盘品种，也要认出市场进了新交易日
+        # （2026-12-11 用户现场：一页 4 条全是 IC / IM，21:52 却显示今天一整天的
+        # 盈亏 -21,280。观测值停在 12-11，光靠观测发现不了「夜盘已经开了」。）
+        _only_ic = [{"asof_td": "2026-12-11", "day_td": "2026-12-11",
+                     "day_pnl": -21280.0, "pos_pnl": 8341.0}]
+        if SR.market_day(_only_ic, now="2026-12-11 21:52:00") != "2026-12-14":
+            raise RuntimeError(
+                "21:00 之后即使全是无夜盘品种，市场日也要进到下一交易日："
+                f"{SR.market_day(_only_ic, now='2026-12-11 21:52:00')}")
+        # 20:00~21:00 夜盘还没开 ⇒ 不许提前跳（老规则：会误归零一整小时）
+        if SR.market_day(_only_ic, now="2026-12-11 20:30:00") != "2026-12-11":
+            raise RuntimeError("20:30 夜盘还没开，市场日不该跳次日")
+        # 白天更不该跳
+        if SR.market_day(_only_ic, now="2026-12-11 14:00:00") != "2026-12-11":
+            raise RuntimeError("盘中不许把市场日跳到次日")
+        # 21:00 后 IC 那一行必须归零
+        _mtd2 = SR.market_day(_only_ic, now="2026-12-11 21:52:00")
+        _out2 = SR.day_on_market(_only_ic[0], _mtd2)
+        if _out2.get("day_pnl") != 0.0:
+            raise RuntimeError(
+                f"IC 今天还没开盘（21:52），当日盈亏要写 0：{_out2.get('day_pnl')}")
+        if _out2.get("pos_pnl") != _only_ic[0]["pos_pnl"]:
+            raise RuntimeError("持仓盈亏不许跟着归零")
 
         # ---- ② 夜盘 21:00：有夜盘的已到 12-02，股指还停 12-01
         mtd = "2026-12-02"
@@ -19962,6 +20044,16 @@ def _run() -> tuple[bool, list[str]]:
         if abs(rows[0]["position_profit"] - 2240.0) > 1e-6:
             raise RuntimeError(f"持仓表 lc2701 当日盈亏应是 +2240："
                                f"{rows[0]['position_profit']}")
+        # 🔴 `tick_day` 必须落下来（2026-12-11 用户报 IC 未开盘却显示当日盈亏）：
+        # 持仓框靠它判「这个品种今天开盘了没」。解析错一个字符，那个判据就
+        # 永远拿不到日期 ⇒ 退回柜台值 ⇒ IC 在 21:00 后照样显示今天一整天的盈亏。
+        if CL._tick_day("20261211 21:03:21") != "2026-12-11":
+            raise RuntimeError(
+                f"`_tick_day` 解析错：{CL._tick_day('20261211 21:03:21')!r}")
+        if CL._tick_day("2026-12-11 21:03:21") != "2026-12-11":
+            raise RuntimeError("`_tick_day` 认不了带横线的格式")
+        if CL._tick_day("") != "" or CL._tick_day(None) != "":
+            raise RuntimeError("`_tick_day` 空值该给空串（界面按「不知道」处理）")
 
         # ⑥ 昨收基准：真昨收优先，`pre_close`（昨结算）只能兜底且必须留话
         r = object.__new__(SR.PortfolioRunner)
@@ -24942,6 +25034,25 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("周六凌晨被判成休市 —— 周五晚上是有夜盘的")
         if not _BC.has_session("2026-12-07 00:00", "SN", "SHFE"):
             raise RuntimeError("锡的 00:00 不在夜盘时段里（时段表不对）")
+
+        # 🔴 2h / 4h 是**计数合成**，时刻取每组最后一根，不能用「有交集」判
+        # （2026-12-11 现场：MA 4h 界面挂「最近一个交易日缺 8 根（10:00、14:00…）」
+        # 其实一根不缺）。MA 的 1h 源是 09/10/11/13/14/21/22，session 档按连续段
+        # 切，4h 合成出来的时刻是 11:00 / 14:00 / 22:00 —— **10:00 根本不是一根**。
+        for _h, _want in ((9, False), (10, False), (11, True),
+                          (14, True), (22, True)):
+            _got = _BC.has_session(f"2026-12-10 {_h:02d}:00", "MA", "CZCE", "4h")
+            if _got != _want:
+                raise RuntimeError(
+                    f"MA 4h 的 {_h:02d}:00 判成 {_got}，应为 {_want}"
+                    "（4h 取每段最后一根：11/14/22）")
+        # AG 夜盘到 02:30 ⇒ 夜盘段是 21/22/23/0/1/2，4h 第一根落在 **00:00**
+        # 而不是 23:00（跨零点必须接起来，否则会推出一个永远不存在的 23:00）
+        for _h in (0, 2, 11, 14):
+            if not _BC.has_session(f"2026-12-10 {_h:02d}:00", "AG", "SHFE", "4h"):
+                raise RuntimeError(f"AG 4h 的 {_h:02d}:00 被判成不存在（夜盘没跨零点接上）")
+        if _BC.has_session("2026-12-10 23:00", "AG", "SHFE", "4h"):
+            raise RuntimeError("AG 4h 出现了 23:00 —— 夜盘段被劈成两半了")
 
         # 只在**还没播种**时判：播种之后数据就常驻在帧里了，再喊缺是噪音，
         # 而且会把策略永久钉在降级帧上

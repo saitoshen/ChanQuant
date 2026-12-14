@@ -158,6 +158,15 @@ def save(serial, symbol: str, exchange: str, period: str) -> dict:
                     pass
             d = df.reset_index().rename(columns={"datetime": "dt"})
             out["added"] = tqstore.upsert_bars(con, symbol, exchange, src, d)
+            # 来源标记：这条数据是「策略引擎顺手补库」写的，不是用户手动下的。
+            # 用户 2026-12-10 问「库里怎么凭空多出数据」，靠这一行能回答。
+            # 吞掉异常：标记是附加信息，绝不能因为它把这一轮补库搞失败
+            # （外层那个 `except` 会把整个 save 判成 error，策略那边以为没补上）
+            try:
+                tqstore.mark_written_by(con, symbol, exchange, src, "topup",
+                                        df.index[-1])
+            except Exception:                  # noqa: BLE001
+                pass
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"写库失败：{type(exc).__name__}: {exc}"
         return out

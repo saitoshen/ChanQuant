@@ -58,7 +58,15 @@ def load(account: str) -> list[str]:
         return _ids(_read(), account)
 
 
-def remember(account: str, order_id: str) -> None:
+def remember(account: str, order_id: str, source: str = "") -> None:
+    """记住「这笔单是本程序发的」，顺便记下**来源**（哪个策略 / 手动 / 一键对齐）。
+
+    `source` 用于委托表「说明」列（2026-12-11 用户：模型自动触发就填策略名，
+    手动下单 / 一键对齐也各自标出来）。原来是空的 —— 柜台回报里根本没有
+    「谁发的」这个字段，只能自己记。
+
+    老数据没有 `src` 键也能读，`source_of()` 返回空串，向后兼容。
+    """
     if not order_id:
         return
     with _LOCK:
@@ -66,8 +74,64 @@ def remember(account: str, order_id: str) -> None:
         ids = _ids(data, account)
         if order_id not in ids:
             ids.append(order_id)
-        data[account] = {"day": trading_day(), "ids": ids[-1000:]}
+        entry = {"day": trading_day(), "ids": ids[-1000:]}
+        # 来源单独存一份映射，和 `ids` 一样跟着这一天的单子走
+        srcs = dict(data.get(account, {}).get("src") or {})
+        if source:
+            srcs[str(order_id)] = str(source)
+        # 只留还在 ids 里的，免得越攒越大（一天几千单也不涨内存）
+        alive = set(ids[-1000:])
+        srcs = {k: v for k, v in srcs.items() if k in alive}
+        if srcs:
+            entry["src"] = srcs
+        data[account] = entry
         _write(data)
+
+
+def source_of(account: str, order_id: str) -> str:
+    """这笔单的来源（策略名 / 「手动下单」/「一键对齐」）。没记过返回空串。
+
+    🔴 **账户名有两种写法，必须都能查到**（2026-12-11 用户现场）：
+
+      · `remember()` 里记的是**短名**（`融航zxqhmn01`、`快期模拟`、`Simnow091438`）；
+      · 界面委托表传进来的是**长名**（`融航zxqhmn01 · 融航资管中台（CTP 兼容接口）`）。
+
+    两套名字从来没对齐过，于是 `融航` / `Simnow` 的委托「说明」列只剩柜台播报，
+    而同样的机制在「快期模拟」上却显示得出策略名（天勤的 `last_msg` 自带策略名，
+    走的是另一条路）。用户看到的就是「快期的没被覆盖、融航的被覆盖了」。
+
+    🔴 **但绝不能见到同名就配**：CTP 的订单号是**每个账户各自编号**的，
+    `Simnow091435` 和 `Simnow091438` 里都有 `95962`，但那是两笔不同的委托。
+    （实测：`091435` 的 95962 是「一键对齐」、`091438` 的 95962 是
+    「sbbox多品种波段1h」。）按前缀乱配就是**把别人的策略名安到这笔单上**，
+    比留空危险得多。
+
+    所以：
+      ① 先按账户名原样精确匹配；
+      ② 查不到再按「短名」（` · ` 之前那段）匹配，且**必须唯一命中**
+         —— 两个以上账户共用同一短名就放弃，返回空串；
+      ③ 都没有 ⇒ 空串（界面留白。不是我们发的，或者号对不上）。
+    """
+    if not order_id:
+        return ""
+    oid = str(order_id)
+    acc = str(account or "")
+    short = acc.split(" · ")[0].strip()
+    with _LOCK:
+        data = _read()
+        # ① 精确
+        hit = str((((data.get(acc) or {}).get("src") or {}).get(oid, "")) or "")
+        if hit or not short:
+            return hit
+        # ② 短名 —— 只认**唯一**那一个
+        cands = []
+        for name, row in data.items():
+            if str(name).split(" · ")[0].strip() != short:
+                continue
+            v = str((((row or {}).get("src") or {}).get(oid, "")) or "")
+            if v:
+                cands.append(v)
+        return cands[0] if len(cands) == 1 else ""
 
 
 def forget(account: str, order_id: str) -> None:

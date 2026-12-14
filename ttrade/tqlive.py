@@ -248,6 +248,42 @@ def bars_from_serial(serial, period: str = "") -> pd.DataFrame:
 _PRICE_COLS = ("open", "high", "low", "close")
 
 
+def _prefer_local_cols(local: pd.DataFrame, add: pd.DataFrame,
+                       key: set) -> pd.DataFrame:
+    """新段里**本地没有值的派生列**，用新段自己带的值（不要被 reindex 冲成空）。
+
+    2026-12-11 用户现场（鸡蛋 1h / 镍 1h，查看回测光标框里「看跌看涨持仓比 NaN」
+    「展期变化 OI6 NaN」）：
+
+    查看回测在 `DataStore._with_live_tail()` 里专门把补数段挂过 aux
+    （`attach_for_period`）之后才交给 `merge_live`。可是 `merge_live` 里
+    `add.reindex(columns=local.columns)` 只保留 `add` 原有的列，**挂上去的
+    `pcr` / `iv_near` / `roll_*` 全被丢掉**，然后 `pd.concat` 再按 `local`
+    的列补齐 ⇒ 补数段那几行整列 NaN，挂 aux 那次计算白做。
+
+    注意补数段的时间戳**比本地更新**（严格晚于库尾），所以`local` 里根本没有
+    对应的行 —— 「从 local 取」这条路走不通，必须**保住 add 自带的列**。
+
+    规则：
+      · `key` 里的列（价格 / 量仓 / adj_factor / trading_day）照旧由调用方
+        自己定，不在这里干预；
+      · 其余列：add 有值就留着（补数段挂过 aux 的那份），add 是空才用 local 的。
+    """
+    shared = [c for c in add.columns
+              if c in local.columns and c not in key
+              and pd.api.types.is_numeric_dtype(add[c])]
+    if not shared:
+        return add
+    for c in shared:
+        av = add[c]
+        if av.notna().any():
+            continue                      # add 自己带值（补数段挂过 aux）⇒ 保留
+        lv = local[c].reindex(add.index)
+        if lv.notna().any():
+            add[c] = lv
+    return add
+
+
 def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     """把实时 K 线接到本地历史后面。
 
@@ -313,6 +349,17 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     # 而且同一根 bar 内只刷价格不重算，标签在两种状态间反复横跳，像是策略自己
     # 在变。新 bar 缺的列留 NaN：历史段本来就有值，因子仍然算可用，只是最后一根
     # 的分数是 NaN（`mean(skipna=True)` 会跳过，不影响已走完的 bar）。
+    #
+    # 🔴 **先保住 add 自带的派生列，再 reindex**（2026-12-11 现场：鸡蛋 1h /
+    # 镍 1h 光标框里「看跌看涨持仓比 NaN」「展期变化 OI6 NaN」）。顺序反了就白搭：
+    # 补数段是「库尾 300 根 + 新段」一起挂过 aux 之后才传进来的，`tail_aux` 里
+    # 带着 `pcr` / `iv_near` / `roll_*`；一旦先 `reindex(columns=local.columns)`
+    # 就被裁掉，`_with_live_tail()` 那次 `attach_for_period` 完全白做。
+    # 补数段的时间戳**严格晚于库尾**，本地根本没有对应行，「从 local 取」走不通。
+    add = _prefer_local_cols(
+        local, add,
+        key=set(_PRICE_COLS) | {"volume", "adj_factor", "trading_day",
+                                "open_oi", "close_oi"})
     add = add.reindex(columns=local.columns)
     merged = pd.concat([out, add]).sort_index()
     # 🔴 索引精度必须跟**库内那份**一致，不能跟着实时段走。
@@ -1849,8 +1896,13 @@ class LiveHub:
 
     @_serial
     def place(self, symbol: str, direction: str, offset: str, volume: int,
-              limit_price: float | None = None, account: str = "") -> str:
+              limit_price: float | None = None, account: str = "",
+              source: str = "") -> str:
         """下单。返回客户端订单号。`account` 是多账户时的目标账户名。
+
+        `source` 只用于委托表「说明」列（「手动下单」/「一键对齐」/策略名），
+        **不会传给天勤** —— 柜台没有这个字段。
+        
 
         **A 股的数量单位是「股」不是「手」**：天勤股票账户的 `volume` 就是股数，
         100 股起、必须是 100 的整数倍。界面上那一栏的标题会跟着账户类型变，
@@ -1867,7 +1919,7 @@ class LiveHub:
         _ex = symbols_info.contract_product(str(symbol or ""))[1]
         if not self.limit.order(_ex):
             raise RuntimeError(
-                f"「{_ex or '未知'}」今日报单已达 {daylimit.DAY_ORDER_LIMIT} 次上限，"
+                f"「{_ex or '未知'}」今日报单已达 {daylimit.order_limit()} 次上限，"
                 "再发会被交易所限制交易，明天再来"
             )
         direction, offset = self._stock_side(symbol, direction, offset)
@@ -1887,7 +1939,24 @@ class LiveHub:
             symbol, direction, offset=offset, volume=int(volume), **kwargs
         )
         self._order_book[order.order_id] = order
+        # 记来源给委托表用（2026-12-11 用户要求「说明」列填发出委托的策略名 /
+        # 手动下单 / 一键对齐）。失败不影响下单本身。
+        if source:
+            try:
+                from ttrade import orderbook
+                orderbook.remember(account or self._book_account(),
+                                   order.order_id, source=str(source))
+            except Exception:                    # noqa: BLE001
+                pass
         return order.order_id
+
+    def _book_account(self) -> str:
+        """orderbook 用的账户键。多账户时按第一个（和 `_order_book` 一致的口径）。"""
+        try:
+            return str(getattr(self._accs[0][0], "name", "") or "default") \
+                if self._accs else "default"
+        except Exception:                        # noqa: BLE001
+            return "default"
 
     def _market_kwargs(self, symbol: str, direction: str) -> dict:
         """市价单的参数 —— 天勤（这个版本）对「市价」的支持是**按交易所分档**的。
@@ -1963,12 +2032,14 @@ class LiveHub:
             raise RuntimeError("还没连接")
         # 撤单也要落到对应交易所的额度上。订单在手上的直接从单子里取合约；
         # 取不到（老单 / 换了会话）就落「未知」桶，宁可少算也不要算错交易所。
+        # `exchange_of()` 认裸代码（`rb2701` → SHFE），`contract_product()`
+        # 只从字符串本身取交易所，裸代码会返回空串。
         _o = self._order_book.get(order_id)
         _sym = (getattr(_o, "instrument_id", "") or getattr(_o, "symbol", "")) if _o else ""
-        _ex = symbols_info.contract_product(str(_sym or ""))[1]
+        _ex = symbols_info.exchange_of(str(_sym or ""))
         if not self.limit.cancel(_ex):
             raise RuntimeError(
-                f"「{_ex or '未知'}」今日撤单已达 {daylimit.DAY_CANCEL_LIMIT} 次上限，"
+                f"「{_ex or '未知'}」今日撤单已达 {daylimit.cancel_limit()} 次上限，"
                 "再撤会被交易所限制交易"
             )
         if len(self._accs) > 1:

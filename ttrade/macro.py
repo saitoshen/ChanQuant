@@ -148,6 +148,53 @@ def _connect(read_only: bool = False):
     return _cm()
 
 
+#: 单条序列抓取的超时秒数。超时就把这条判「失败」继续下一条。
+#:
+#: 🔴 为什么需要（2026-12-11 用户报「8 点 30 开始，到 8 点 38 还没有动」）：
+#: `fetch()` 里是 Tushare / 东财 / 财政部的网络请求，**一个都没有设超时**。
+#: Tushare 的连接偶尔会挂住（服务端半开、DNS 卡住、代理拦着），`requests`
+#: 默认 `timeout=None` = **永远等**。表现就是进度条停在「读取本地库…」
+#: 一动不动，日志也不再出新行 —— 只有当轮的第一条 `progress` 还没发出来，
+#: 用户完全看不出是在跑还是死了。
+#:
+#: 90 秒是拍的：单条序列正常 0.2~3 秒（PMI / 社融那条东财分页最慢约 2 秒），
+#: 90 秒还没回来基本可以认定这条废了。26 条序列全挂也就 40 分钟，比「无限等」
+#: 好得多；而且下面 `update()` 会**逐条发进度**，前几条失败时用户立刻能看见。
+FETCH_TIMEOUT = 90.0
+
+
+def fetch_watchdog(code: str, api=None, timeout: float | None = None) -> pd.Series:
+    """`fetch()` 的**带超时**版本：超时返回空 Series（当作「无数据」）。
+
+    ⚠️ 副作用要说清楚：超时后那个线程**还在后台跑**（Python 没有强制杀线程的
+    办法）。它跑完会自己退出，不会累积 —— 前提是 `fetch()` 里没有死循环。
+    如果哪天真的无限挂，进程退出时那些线程会被一起带走，不影响启动。
+
+    用 daemon 线程：主流程退出时不阻塞解释器关闭。
+    """
+    import threading
+
+    box: list = []
+    err: list = []
+
+    def _run():
+        try:
+            box.append(fetch(code, api=api))
+        except Exception as exc:            # noqa: BLE001 - fetch 本来就不该抛
+            err.append(exc)
+
+    th = threading.Thread(target=_run, name=f"macro-fetch-{code}", daemon=True)
+    th.start()
+    lim = FETCH_TIMEOUT if timeout is None else float(timeout)
+    th.join(lim)
+    if th.is_alive():
+        # 超时：判这条失败，继续下一条。**记下来**，不然用户以为「这条真没数据」
+        raise TimeoutError(f"{code} 抓取超时（{lim:.0f}s）")
+    if err:
+        raise err[0]
+    return box[0] if box else pd.Series(dtype=float)
+
+
 def _insert(con, table: str, df: pd.DataFrame) -> None:
     if df is None or len(df) == 0:
         return
@@ -498,7 +545,12 @@ def _em_pmi(start: date) -> pd.Series:
 
 
 def fetch(code: str, api=None) -> pd.Series:
-    """拉一条宏观序列。取不到就返回空 Series（不抛）。"""
+    """拉一条宏观序列。取不到就返回空 Series（不抛）。
+
+    🔴 **这里没有超时** —— 真正带超时的是 `fetch_watchdog()`。`update()` 走它。
+    改这个函数时别在里头加 `requests.get(...)` 之外的阻塞等（重试循环之类），
+    否则超时也救不回来（线程卡死只能整个进程退出）。
+    """
     if code in ("lpr_1y", "lpr_5y"):
         return pd.Series(dtype=float)
     try:
@@ -627,6 +679,13 @@ def update(api=None, codes: list[str] | None = None,
 
     last: dict[str, date] = {}
     if incremental and not replace:
+        # 🔴 先报一声「读库」再进循环（2026-12-11）：读到库里的 last 有可能卡
+        # （DuckDB 被另一个写事务占着，最多重试 0.8 秒后抛，一般是快的），
+        # 但更重要的是**用户要在点下去的一瞬间就看到进度条动了**。
+        # 之前这里一声不响，界面上停在 worker 自己那句「读取本地库…」，
+        # 分不清是在跑还是死了。
+        if progress is not None:
+            progress(0, len(codes), "宏观：读取本地库（增量起点）…")
         try:
             with _connect(read_only=True) as con:
                 for c, dt in con.execute(
@@ -643,7 +702,17 @@ def update(api=None, codes: list[str] | None = None,
             break
         if progress is not None:
             progress(i, len(codes), f"宏观 {i + 1}/{len(codes)}　{SERIES[code][0]}")
-        s = fetch(code, api=api)
+        # 🔴 带超时抓取（2026-12-11）：`fetch()` 里的网络请求一个都没设 timeout，
+        # 一条挂住就整轮停死（用户报「8:30 开始到 8:38 没动」）。超时按「无数据」
+        # 处理，继续下一条 —— 宁可这一条今天空着，不能把后面 25 条全拖死。
+        try:
+            s = fetch_watchdog(code, api=api)
+        except TimeoutError as exc:
+            stats["failed"] += 1
+            stats["detail"][code] = str(exc)
+            if progress is not None:
+                progress(i + 1, len(codes), f"宏观 {i + 1}/{len(codes)}　超时跳过")
+            continue
         if s is None or len(s) == 0:
             stats["empty"] += 1
             stats["detail"][code] = "无数据"

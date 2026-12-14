@@ -130,7 +130,21 @@ class HubSet:
                 glob = MarketFeed.get().source
             except Exception:                    # noqa: BLE001
                 glob = ""
-            self.feed = glob if glob in self.hubs else next(iter(self.hubs), "")
+            self.feed = glob if glob in self.hubs else ""
+            # 🔴 **找不到就留空，不许挑一个兜底**（2026-12-11 用户现场）：
+            # 界面设的是「行情源 天勤」，角标却写「行情源 融航」。
+            # 原因就是这里原来是 `next(iter(self.hubs), "")` —— 只登了融航一家的
+            # 时候，它就把「登录的那家」当成了「行情源」。
+            #
+            # 这两件事本来就不是一回事：
+            #   · `MarketFeed`（`ttrade/market_feed.py`）= 全局唯一行情源，
+            #     **策略引擎 / K 线 / 研究页读的都是它**，界面上那个「行情源」下拉
+            #     设的也是它；
+            #   · `HubSet.feed` = 「这组登录会话里，报价 / 成交这些账户侧数据
+            #     读哪家柜台」。`bars()` 也早就优先读 `MarketFeed` 了，所以它
+            #     **根本不影响 K 线**。
+            # 把一个「唯一登录的柜台」冒充成「行情源」，只会让人以为设置没生效。
+            # 留空 ⇒ 角标写「柜台侧未指定」，`quote()` 那边的回落逻辑照常工作。
         self.period = ""
         self.key = ""
         self.underlying = ""
@@ -273,6 +287,11 @@ class HubSet:
 
         找不到（或没指定）时退回行情源那一路 —— 界面单选一个账户时 `account`
         一定在，自动交易那条链路可能不传，用它兜底比直接报错好。
+
+        🔴 `feed` 现在**允许为空**（2026-12-11：找不到指定源时不再拿「唯一登录的
+        那家」冒充行情源，见 `HubSet.__init__`）。所以这里要再兜一层：
+        没指定账户、`feed` 也空 ⇒ 用**唯一的那家**柜台。**只有一家**才敢这么挑
+        （挑错了就是发到别人账户上）；两家以上必须由调用方指明账户，否则报错。
         """
         name = str(account or "")
         if name:
@@ -282,6 +301,9 @@ class HubSet:
                         return hub
         hub = self.hubs.get(self.feed)
         if hub is None:
+            # 没指定行情源：唯一一家柜台就直接用（多柜台时不猜）
+            if len(self.hubs) == 1:
+                return next(iter(self.hubs.values()))
             raise RuntimeError("没有可用的柜台连接")
         return hub
 
@@ -376,7 +398,38 @@ class LiveWorker(QObject):
         """
         self._stop = True
 
-    # ---- 线程内 ----
+    def _feed_note(self, hs) -> str:
+        """角标尾部那句「行情源 …」。
+
+        🔴 2026-12-11 用户现场：界面设的是「行情源 天勤」，角标却写「行情源 融航」。
+        根因是 `HubSet` 在找不到指定源时**静默挑了唯一登录的那家柜台**（已修）。
+        但光修根因不够 —— 这两件事要看得出区别，用户才不会以为设置没生效：
+
+        · **全局行情源**（`MarketFeed`）= 策略引擎 / K 线 / 研究页读的那份；
+          界面上那个下拉框设的就是它。
+        · **柜台侧**（`HubSet.feed`）= 这组登录会话里，报价 / 成交这些账户侧
+          数据读哪家柜台。**不影响 K 线**（`bars()` 优先读 `MarketFeed`）。
+
+        所以这里把全局源写成主语，柜台侧只在**确实指定了**时才补一句。
+        """
+        try:
+            from ttrade.market_feed import MarketFeed
+
+            glob = str(MarketFeed.get().source or "")
+        except Exception:                        # noqa: BLE001
+            glob = ""
+        gname = BACKEND_LABELS.get(glob, glob) if glob else ""
+        if hs.feed:
+            # 全局源就是这个柜台：一句话说完，别啰嗦
+            if hs.feed == glob:
+                return f"；行情源 {gname or BACKEND_LABELS.get(hs.feed, hs.feed)}"
+            # 两者不同：分开写，谁是谁一目了然
+            return (f"；行情源 {gname or '未设'}"
+                    f"（柜台侧报价读 {BACKEND_LABELS.get(hs.feed, hs.feed)}）")
+        # 柜台侧没指定（没登录全局源那家 / 只登了别家）—— 别拿别家冒充行情源
+        if gname:
+            return f"；行情源 {gname}（柜台侧未指定，K 线不受影响）"
+        return "；行情源未设"    # ---- 线程内 ----
 
     def run(self) -> None:
         """线程入口。**无论如何都要让这条线程自己退出**（见 `_run` 的 finally）。
@@ -544,7 +597,7 @@ class LiveWorker(QObject):
             "已连接：" + "、".join(
                 f"{BACKEND_LABELS.get(n, n)}（{len(getattr(h, 'specs', []) or [])} 户）"
                 for n, h in hubs.items())
-            + f"；行情源 {BACKEND_LABELS.get(hs.feed, hs.feed)}")
+            + self._feed_note(hs))
         self.ready.emit(f"{self.symbol}_{self.exchange}")
 
         # ---- 日内衍生因子：订真实合约 / 期权报价，盘中现算后推给界面 ----

@@ -1655,8 +1655,13 @@ class MainWindow(QMainWindow):
     # 不许覆盖的话输出框一秒刷十几条，人根本看不清。
     backtest_done = Signal(str, bool)
 
+    #: 风控阈值触发（3.3.2 的「触发预警」截图）。**必须走 Signal**：
+    #: `riskguard.touch()` 是在下单线程里调的，直接弹 QMessageBox 会崩。
+    risk_warn = Signal(dict)
+
     def __init__(self):
         super().__init__()
+        self._risk_boxes: list = []
         self.setWindowTitle("ChanQuant 禅量 · 静定有界，以智助量化")
         # 自适应屏幕：小屏（如 1536x864）下不超出可视区域
         screen = QApplication.primaryScreen()
@@ -1841,6 +1846,24 @@ class MainWindow(QMainWindow):
         # 数据补完之后标的池可能变了（新上市品种、刚补的分钟线），主窗口要重读
         self.data_page.data_changed.connect(self._on_data_changed)
         self.data_page.cost_changed.connect(self._on_global_cost_changed)
+        # 四类事件日志（交易 / 系统 / 监测 / 错误）挂到数据管理的「日志」栏：
+        # 中信期货要的穿透式留痕、连接三态、错误记录都在这一块。
+        # 订阅的是 `event_line.emit` 而不是 `_append_log` —— CTP 回调在自己的
+        # 线程上，只发 Signal 才是线程安全的（见 `ttrade/eventlog.py`）。
+        try:
+            from ttrade import eventlog
+
+            eventlog.subscribe(self.data_page.event_line.emit)
+        except Exception:                    # noqa: BLE001
+            pass
+        # 滑动窗口阈值触发 → 非模态弹窗（3.3.2 的「触发预警」截图）
+        try:
+            from ttrade import riskguard
+
+            self.risk_warn.connect(self._show_risk_warn)
+            riskguard.subscribe(self.risk_warn.emit)
+        except Exception:                    # noqa: BLE001
+            pass
         # 组合页点「启动全部 / 启动工作区」时，如果今天还没更新过宏观 / 基本面，
         # 就转给 DataPage 起那条链（2026-12-11 用户要求，保证数据当天是新的）。
         # 走 DataPage 的入口而不是在组合页自己起线程：取消、进度、失败弹窗都在
@@ -1932,6 +1955,36 @@ class MainWindow(QMainWindow):
         self.lbl_live_msg.setObjectName("Hint")
         lay.addWidget(self.lbl_live_msg)
         return bar
+
+    def _show_risk_warn(self, info: dict) -> None:
+        """滑动窗口阈值预警（非模态，不挡交易）。
+
+        3.3.2 要求「预警方式包括但不限于弹窗提示、短信或邮件通知」——
+        弹窗满足「至少一种」。这里**不能**用 `exec()`：它会在下单线程的事件
+        循环里再起一个循环，交易回报全卡住（自检里 `_purecall` 那类崩溃的成因）。
+        """
+        try:
+            what = "报单" if str(info.get("kind")) == "orders" else "撤单"
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("阈值预警")
+            box.setText(
+                f"{info.get('account')} · {info.get('exchange')}"
+                f" · {info.get('sec')} 秒内{what} {info.get('used')} 笔")
+            stop = str(info.get("severity")) == "stop"
+            box.setInformativeText(
+                f"预警阈值 {info.get('limit')} 笔。"
+                + ("已超过 2 倍，建议立即停手检查策略。" if stop
+                   else "请关注是否异常（连点、追单、策略死循环）。"))
+            box.setStandardButtons(QMessageBox.Ok)
+            box.setModal(False)
+            box.show()
+            # 非模态窗口必须留引用，否则 Python 一回收窗口就消失
+            self._risk_boxes.append(box)
+            if len(self._risk_boxes) > 20:
+                self._risk_boxes = self._risk_boxes[-10:]
+        except Exception:                    # noqa: BLE001
+            pass
 
     def _switch_page(self, idx: int) -> None:
         for i, b in enumerate(self._page_btns):
@@ -2769,6 +2822,23 @@ class MainWindow(QMainWindow):
         # 为什么需要：一个组合里常常「仓单要分位、动量要 z」——仓单变化偏度
         # 9.6，滚 z 之后 88% 的样本挤在 ±1 内，默认阈值根本开不出仓；而动量
         # 类接近正态，换分位反而丢掉幅度信息（实测见 reports/factor_norm_ab.md）。
+        # 🔴 因子搜索框（2026-12-11 用户）：库里已经两百多个因子，逐个滚着找很费劲。
+        # 三处（因子策略的「因子选择」、截面对冲的「截面因子」、规则策略的
+        # 「用因子过滤规则信号」）用的是**同一个** `box_fsel`（由 `_lend()` 借到
+        # 不同位置），所以这一个框三处都有，不必各加一份。
+        self.ed_fsearch = QLineEdit()
+        self.ed_fsearch.setPlaceholderText("搜索因子：名字 / 类别，比如「宏观」「动量」「SHIBOR」")
+        self.ed_fsearch.setClearButtonEnabled(True)
+        self.ed_fsearch.setToolTip(
+            "按因子中文名、类别、代号、说明做子串匹配。\n"
+            "**不影响已勾选的因子** —— 过滤只是把不匹配的行藏起来，\n"
+            "勾选状态、权重、周期、口径都原样保留（`_multi_state` 存的是全表状态，"
+            "不是可见行）。\n"
+            "清空搜索框就恢复完整列表。"
+        )
+        self.ed_fsearch.textChanged.connect(lambda _t: self._fill_multi_table())
+        sf.addWidget(self.ed_fsearch)
+
         self.tbl_fmulti = QTableWidget(0, 6)
         self.tbl_fmulti.setObjectName("FactorTable")
         self.tbl_fmulti.setFixedHeight(FACTOR_TABLE_H)
@@ -3994,8 +4064,16 @@ class MainWindow(QMainWindow):
 
     def _fill_multi_table(self) -> None:
         """重建多因子表格。保留用户已勾的「用 / 反 / 权重 / 周期」—— 加一个因子
-        不该把之前的勾选全清掉。"""
+        不该把之前的勾选全清掉。
+
+        🔴 支持搜索过滤（2026-12-11 用户，三处共用这个表）：`ed_fsearch` 有词时
+        只列命中的行。**勾选状态不受影响** —— `_multi_state()` 读的是重建前
+        **全表**的状态，所以被过滤掉的行回到列表里时勾选、权重都还在。
+        """
         picked = self._multi_state() if self.tbl_fmulti.rowCount() else {}
+        q = ""
+        if hasattr(self, "ed_fsearch"):
+            q = self.ed_fsearch.text().strip().lower()
         # 重建会逐格 setItem，每格都触发 itemChanged；不挡住的话重建 47 行
         # 就排 47 次回测
         self.tbl_fmulti.blockSignals(True)
@@ -4004,6 +4082,14 @@ class MainWindow(QMainWindow):
         for cat in factors.CATEGORIES:
             for k, spec in factors.FACTORS.items():
                 if spec.category != cat or k not in valid:
+                    continue
+                full = f"{cat} · {spec.label}"
+                # 搜索：类别 / 中文名 / 代号 / 说明 都参与匹配。
+                # 只搜「因子」相关字段，不搜周期口径那些列的当前值 ——
+                # 那会让人输入「1.5」（权重）就把列表清空。
+                if q and not (q in full.lower() or q in k.lower()
+                              or q in str(spec.label).lower()
+                              or q in str(getattr(spec, "desc", "")).lower()):
                     continue
                 r = self.tbl_fmulti.rowCount()
                 self.tbl_fmulti.insertRow(r)
@@ -8028,6 +8114,52 @@ class MainWindow(QMainWindow):
             self.lbl_live_msg.setText(
                 f"行情源已切到 {key}，但该源还没有已登录的账户："
                 "K 线继续用现有连接（账户登录状态未受影响）")
+        else:
+            # 🔴 切成功了也**刷一次角标**（2026-12-11）：角标那句「行情源 …」
+            # 是启动时 `LiveWorker` 打的一行日志，之后没人改。用户切完源再看
+            # 角标还是旧的，又会以为是没生效。
+            try:
+                self.lbl_live_msg.setText(self._live_feed_text())
+            except Exception:                    # noqa: BLE001 - 刷新失败不影响切换
+                pass
+
+    def _live_feed_text(self) -> str:
+        """切源后重算角标那句「实时 · 已连接 …；行情源 …」。
+
+        🔴 2026-12-11：角标原来是启动时 `LiveWorker` 打的一行日志，之后没人改 ——
+        用户切完行情源，角标还是旧的，又以为没生效。
+
+        口径和 `LiveWorker._feed_note()` **一致**（那一条只在 `run()` 里发一次，
+        这里在切源后补发）。因为 `HubSet` 是 `run()` 里的局部对象、没挂在 worker
+        上，这里按「会话后端 + 全局源」直接推导，不依赖它：
+
+          · 全局源（`MarketFeed.source`）= 策略引擎 / K 线 / 研究页读的那份；
+          · 柜台侧 = 有已登录会话的后端里，正好是全局源的那一家才写；
+            不是就不写「行情源 XX」，免得又拿别家冒充行情源。
+        """
+        from gui.live import BACKEND_LABELS
+
+        names, backs = [], []
+        for name, sess in (getattr(self.live, "_sessions", {}) or {}).items():
+            names.append(BACKEND_LABELS.get(name, name))
+            backs.append(str(name))
+        try:
+            from ttrade.market_feed import MarketFeed
+
+            glob = str(MarketFeed.get().source or "")
+        except Exception:                        # noqa: BLE001
+            glob = ""
+        gname = BACKEND_LABELS.get(glob, glob) if glob else ""
+        head = ("已连接：" + "、".join(names)) if names else "未连接账户"
+        if not gname:
+            tail = "；行情源未设"
+        elif glob in backs:
+            tail = f"；行情源 {gname}"
+        else:
+            # 全局源那家没有登录会话：柜台侧取不到行情，但 K 线走 MarketFeed
+            # 不受影响 —— 这一点必须写出来，否则用户以为「行情源没生效」
+            tail = f"；行情源 {gname}（柜台侧未指定，K 线不受影响）"
+        return f"● 实时 {head}{tail}"
 
     def _on_live_stop(self) -> None:
         self.live.stop(wait=False)

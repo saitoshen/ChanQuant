@@ -68,6 +68,17 @@ import threading
 CHANNELS = {
     "ctp": "标准 CTP（openctp-ctp，跟随系统装的版本）",
     "rohon": "融航资管中台（CTP 兼容 dll，固定 openctp-ctp 6.7.2.8）",
+    "ctp651": "CTP 6.5.1（中信期货评测等 6.5.1 柜台，vendored 6.5.1.7）",
+}
+
+#: 通道 → (vendor 子目录名, 独立顶层包名)。
+#:
+#: 同一进程可以同时装多套：pyd 里导入的是**带内容哈希的 dll 名**（delvewheel
+#: 打的补丁，如 `thosttraderapi_se-774ca2f3….dll`），不同版本 pyd 的哈希不同，
+#: 所以 6.7.2.8 / 6.5.1.7 / 融航三套互不抢符号（2026-12-14 实测两套同进程）。
+_VENDORED = {
+    "rohon": ("rohon_ctp", "rohon_openctp_ctp"),
+    "ctp651": ("ctp651", "ctp651_openctp_ctp"),
 }
 
 _LOCK = threading.Lock()
@@ -82,15 +93,19 @@ class ChannelError(RuntimeError):
     """
 
 
-def vendor_dir() -> str:
-    """融航运行时的目录（源码运行与 PyInstaller 打包两种情况）。"""
+def vendor_dir(kind: str = "rohon") -> str:
+    """vendored 运行时的目录（源码运行与 PyInstaller 打包两种情况）。
+
+    `kind` 认 `_VENDORED` 的键；缺省给融航那份 —— 老调用点都是按它写的。
+    """
+    sub = _VENDORED.get(kind, _VENDORED["rohon"])[0]
     base = getattr(sys, "_MEIPASS", None)
     if base:
-        packed = os.path.join(base, "vendor", "rohon_ctp")
+        packed = os.path.join(base, "vendor", sub)
         if os.path.isdir(packed):
             return packed
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, "vendor", "rohon_ctp")
+    return os.path.join(root, "vendor", sub)
 
 
 def bound() -> str:
@@ -109,13 +124,13 @@ def available(kind: str) -> tuple[bool, str]:
             return True, ""
         except Exception as exc:  # noqa: BLE001
             return False, f"{type(exc).__name__}: {exc}"
-    if kind == "rohon":
-        pkg = os.path.join(vendor_dir(), "openctp_ctp", "__init__.py")
+    if kind in _VENDORED:
+        pkg = os.path.join(vendor_dir(kind), "openctp_ctp", "__init__.py")
         if not os.path.isfile(pkg):
-            return False, f"没有融航 CTP 运行时（缺 {pkg}）"
-        libs = os.path.join(vendor_dir(), "openctp_ctp.libs")
+            return False, f"没有 {kind} 的 CTP 运行时（缺 {pkg}）"
+        libs = os.path.join(vendor_dir(kind), "openctp_ctp.libs")
         if not os.path.isdir(libs):
-            return False, f"没有融航 DLL 目录（缺 {libs}）"
+            return False, f"没有 {kind} 的 DLL 目录（缺 {libs}）"
         # 🔴 vendor 里装的是 Windows 的 .pyd + .dll（融航中台只给 Windows 客户端）。
         # `available()` 只数文件存不存在，而 macOS / Linux 上这些文件**一个不少**
         # ——所以上面两条检查照样通过，真正炸的地方在 `_load_vendored()`：
@@ -124,31 +139,35 @@ def available(kind: str) -> tuple[bool, str]:
         # 平台不对必须在这里就刹住，报人话。
         if not sys.platform.startswith("win"):
             return False, (
-                f"融航的 CTP 运行时是 Windows 版（.pyd），当前平台 "
+                f"{kind} 的 CTP 运行时是 Windows 版（.pyd），当前平台 "
                 f"{sys.platform} 加载不了 —— 只有 Windows 发布包带这个通道")
         # ABI 必须对得上。vendor 里的 .pyd 是按某个 Python 大版本编的
         # （cp314 依赖 python314.dll），跨版本只会得到一句
         # `DLL load failed while importing _thosttraderapi`，看不出所以然
         cur = f"cp{sys.version_info.major}{sys.version_info.minor}"
         try:
-            with open(os.path.join(vendor_dir(), "_abi.txt"), encoding="utf-8") as fh:
+            with open(os.path.join(vendor_dir(kind), "_abi.txt"), encoding="utf-8") as fh:
                 want = fh.read().strip()
         except OSError:
             want = ""
         if want and want != cur:
             return False, (
-                f"融航运行时是按 {want} 编的，当前解释器是 {cur}，"
+                f"{kind} 运行时是按 {want} 编的，当前解释器是 {cur}，"
                 f"直接加载会报 DLL load failed。\n"
-                f"换一份 {cur} 的 openctp-ctp wheel 解到 vendor/rohon_ctp/，"
-                f"或者用 {want} 的解释器启动")
+                f"换一份 {cur} 的 openctp-ctp wheel 解到 "
+                f"vendor/{_VENDORED[kind][0]}/，或者用 {want} 的解释器启动")
         return True, ""
     return False, f"未知通道 {kind!r}"
 
 
-def _load_vendored():
-    """加载 vendored 的 openctp-ctp 6.7.2.8（顶层名与系统包不同，互不覆盖）。"""
-    d = os.path.join(vendor_dir(), "openctp_ctp")
-    name = "rohon_openctp_ctp"
+def _load_vendored(kind: str = "rohon"):
+    """加载 vendored 的 openctp-ctp（顶层名与系统包不同，互不覆盖）。
+
+    `rohon` = 6.7.2.8 + 融航替换 dll；`ctp651` = 6.5.1.7 + **官方 6.5.1 dll**
+    （`openctp_ctp.libs` 里那份已换成评测包自带的，见该目录 `_bak_openctp/`）。
+    """
+    name = _VENDORED.get(kind, _VENDORED["rohon"])[1]
+    d = os.path.join(vendor_dir(kind), "openctp_ctp")
     if name in sys.modules:
         m = sys.modules[name]
         return m.mdapi, m.tdapi
@@ -191,10 +210,11 @@ def load(kind: str = "ctp"):
         if kind == "ctp":
             from openctp_ctp import thostmduserapi as mdapi
             from openctp_ctp import thosttraderapi as tdapi
-        elif kind == "rohon":
-            mdapi, tdapi = _load_vendored()
+        elif kind in _VENDORED:
+            mdapi, tdapi = _load_vendored(kind)
         else:
-            raise ChannelError(f"未知通道 {kind!r}（只认 ctp / rohon）")
+            raise ChannelError(
+                f"未知通道 {kind!r}（只认 {' / '.join(CHANNELS)}）")
         _MODULES[kind] = (mdapi, tdapi)
         _BOUND = kind
         return mdapi, tdapi

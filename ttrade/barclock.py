@@ -207,14 +207,86 @@ def _in_segment(m: int, segs) -> bool:
     return False
 
 
+def _session_pieces(segs):
+    """把「交易时段」按 1h 拆成连续段，每段是一串**1h 起点的分钟数**。
+
+    只给 2h/4h 用（见 `_big_bar_hours`）。口径必须和 `tqdata.session_runs`
+    一致：**相邻时间差正好 1 小时 = 同一段**，否则（午休、15:00→21:00、隔夜）
+    另起一段。`session_runs` 是拿真实时间戳算的，这里没有时间戳，只能从时段表
+    推 —— 所以下面用「这一小时与时段有交集」生成 1h 候选，再按连续性分段。
+
+    🔴 **夜盘必须跨零点接起来**（2026-12-11 AG 现场）：AG 夜盘到 02:30，
+    它的 1h 是 `21 22 23 0 1 2`，`session_runs` 认为这 6 根是**连续的一段**
+    （21:00→22:00→…→02:00 每跳都是 1 小时）。如果按 `0..23` 的顺序扫，
+    `23 → 0` 会被当成断口，夜盘被劈成 `[21,22,23]` 和 `[0,1,2]` 两段，
+    4h 就会推出 `23:00` 和 `02:00` 两根 —— 而真实数据是 `00:00` 和 `02:00`。
+    所以这里从**最早的那个小时**起算、按 24 小时环形展开（用 `m+1440` 表示
+    「次日同一时刻」），最后再 `% 1440` 折回去。
+
+    返回 `[[m1, m2, …], …]`，`m` 是相对 0 点的分钟数（0~1380）。
+    """
+    hours = [m for m in range(0, 1440, 60) if _hour_has_session(m, segs)]
+    if not hours:
+        return []
+    # 找断口：某个小时在，它后一个小时不在 ⇒ 下一段从这里起
+    present = set(hours)
+    starts = [h for h in hours if ((h - 60) % 1440) not in present]
+    if not starts:
+        # 全天连续（几乎不可能），当作一段
+        return [sorted(hours)]
+    pieces: list[list[int]] = []
+    for st in starts:
+        cur: list[int] = []
+        # 从起点沿环走，直到下一个小时不在或回到起点
+        for k in range(len(hours)):
+            m = (st + k * 60) % 1440
+            if m not in present:
+                break
+            cur.append(m)
+        if cur and cur not in pieces:
+            pieces.append(cur)
+    return pieces
+
+
+def _big_bar_hours(n: int, segs) -> set:
+    """2h / 4h 这些**计数合成**周期，一天里真实会产生哪些 bar 起点（分钟数）。
+
+    🔴 为什么不能沿用「这一小时与时段有交集」（2026-12-11 现场）：
+    MA 4h 的 1h 源是 `09:00 10:00 11:00 13:00 14:00 21:00 22:00`，
+    `session` 档按「连续段」切，合成出来的 4h 时刻是 **11:00 / 14:00 / 22:00**。
+    而 `_hour_has_session(10:00)` 为真（10:00-11:00 和 10:30-11:30 有交集），
+    于是 `_missing_today()` 把 `10:00` 当「该有却没有」⇒ 界面挂
+    「最近一个交易日缺 8 根（12-11 10:00、12-11 14:00…）」，实际上一天都没缺。
+
+    **10:00 永远不会是 4h bar 的时刻**：它是第一段的中间根，时间戳取的是段尾。
+
+    规则：每个「连续 1h 段」按 n 根一组，**每组的最后一根**才是目标周期的时刻；
+    不足 n 根的尾巴也单独成一根（`merge_bars` 就是这么留的）。
+    """
+    out: set = set()
+    if n <= 1:
+        return out
+    for piece in _session_pieces(segs):
+        for i in range(0, len(piece), n):
+            group = piece[i:i + n]
+            if group:
+                out.add(group[-1] % 1440)
+    return out
+
+
 def has_session(t, symbol: str, exchange: str, period: str | None = None) -> bool:
     """`t` 这根 bar 该不该存在（按这个品种的时段表）。
 
     🔴 **必须按周期分开判**（2026-12-11 用户：「10点15到10点25本来就是商品停市
     时间，这个在品种信息表里面有」）：
 
-      · **按钟表切的周期**（1h / 2h / 4h / 日线）⇒ 判「这一小时与时段**有交集**」。
+      · **1h** ⇒ 判「这一小时与时段**有交集**」。
         上期所 13:00 那根 1h 只含 13:30-14:00 的数据，起点落在休市里也必须算存在。
+
+      · **2h / 4h（计数合成）** ⇒ 判「**是不是某个合成组的最后一根**」。
+        它们由 1h 按 `merge_bars(mode="session")` 合成，时间戳取每组最后一根：
+        MA 4h 只有 `11:00 / 14:00 / 22:00`，**不是** `10:00 / 14:00 / 22:00`。
+        沿用「有交集」会把 `10:00` 判成缺失（12-11 现场：「缺 8 根」，其实一根不缺）。
 
       · **自然切分的分钟周期**（5m / 15m / 30m）⇒ 判「**起点落在时段内**」。
         纸浆 09:00-10:15、10:30-11:30，5m 的 10:20 / 10:25 两根**根本不存在**；
@@ -229,10 +301,14 @@ def has_session(t, symbol: str, exchange: str, period: str | None = None) -> boo
         return False
     segs = _sessions(symbol, exchange)
     m = ts.hour * 60 + ts.minute
-    if period is not None and _is_clock_aligned(period):
-        return _hour_has_session(m, segs)
     if period is not None:
-        return _in_segment(m, segs)
+        sec = rt_sec(period)
+        # 2h / 4h：按合成组的最后一根判（见 `_big_bar_hours`）
+        if sec in (7200, 14400):
+            return m in _big_bar_hours(sec // 3600, segs)
+        if sec >= 3600:                    # 1h（以及将来可能的其它整点周期）
+            return _hour_has_session(m, segs)
+        return _in_segment(m, segs)        # 分钟周期
     return _hour_has_session(m, segs)
 
 

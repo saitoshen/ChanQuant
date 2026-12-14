@@ -294,6 +294,37 @@ def contract_product(contract: str) -> tuple[str, str]:
     return "".join(c for c in s if c.isalpha()).upper(), norm_exchange(ex)
 
 
+def exchange_of(contract: str) -> str:
+    """合约 → 交易所，**裸代码也认**：`rb2701` → `SHFE`、`IC2701` → `CFFEX`。
+
+    和 `contract_product()` 的分工：那个只从字符串**本身**取交易所
+    （`SHFE.rb2701`），拿不到就返回空 —— 那是给显示用的。日内额度要按交易所
+    分开数，而柜台回报 / 委托表里的合约经常是裸代码，于是
+    `contract_product(x)[1]` 全是空串 ⇒ 每一笔都落进「未知」桶。
+    2026-12-14 用户看到「未知交易所 · 撤单 18/500」就是这个：条目是真的，
+    交易所没解析出来。
+
+    裸代码走「品种 → 交易所」，数据源和实盘报单同一份
+    （`ctp_live.variety_exchange`：本地合约表 + `data_futures/*.csv` 文件名），
+    不是另写一张前缀表 —— 两张表迟早会打架。
+    """
+    s = str(contract or "").strip()
+    if not s:
+        return ""
+    _prod, ex = contract_product(s)
+    if ex:
+        return ex
+    letters = "".join(c for c in s.rsplit(".", 1)[-1] if c.isalpha()).upper()
+    if not letters:
+        return ""
+    try:
+        from ttrade.ctp_live import variety_exchange
+
+        return str(variety_exchange(letters) or "")
+    except Exception:                    # noqa: BLE001 - 解析不了按未知处理
+        return ""
+
+
 def tick_of(symbol: str, exchange: str = "") -> float:
     """最小变动价位。品种代码或 `交易所.合约` 都认；查不到返回 0。
 

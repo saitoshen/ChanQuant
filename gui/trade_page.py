@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
 )
 
 from ttrade import closeeq, symbols_info, tqlive, tqstore
+from ttrade import order_guard
 from ttrade.ctp_client import PRESETS
 from ttrade.tqlive import (
     ACCOUNT_KINDS,
@@ -101,34 +102,99 @@ def _pnl(v) -> str:
     return "—" if f is None else f"{f:+,.2f}"
 
 
+def _order_source(r: dict) -> str:
+    """委托表「来源」列：**这笔单是谁发的**（2026-12-11 用户，单起一列）。
+
+    以前这个信息塞在「说明」列里，和柜台播报抢位置 —— 柜台一回
+    「全部成交报单已提交」，策略名就被挤掉了；天勤的 `last_msg` 恰好自带策略名，
+    于是「快期的没被覆盖、融航的被覆盖了」。用户要求单独起一列，现在是了。
+
+    取值：策略名 / 「手动下单」/「一键对齐」（`orderbook` 下单时记的）。
+    不是本程序发的（手工单、别的软件）⇒ 空串，界面留白 —— 不写「未知」，
+    那会让人以为是查不到，其实是「不是我们发的」。
+    """
+    oid = str(r.get("order_id") or "")
+    if not oid:
+        return ""
+    acct = str(r.get("account") or "")
+    try:
+        from ttrade import orderbook
+
+        src = orderbook.source_of(acct, oid)
+        # CTP 的 `order_id` = `OrderSysID or OrderRef`：柜台回报到达后从 OrderRef
+        # 换成 OrderSysID，而来源是按「下单那一刻」的 OrderRef 记的。所以主键
+        # 查不到时再拿 `order_ref` 兜一次（字段由 `CtpHub._orders()` 带出来）。
+        if not src:
+            oref = str(r.get("order_ref") or "")
+            if oref and oref != oid:
+                src = orderbook.source_of(acct, oref)
+        return str(src or "")
+    except Exception:                        # noqa: BLE001
+        return ""
+
+
+def _status_text(r: dict) -> str:
+    """委托表「状态」列。
+
+    🔴 以前只有两档：`ALIVE` → 「未成交」，**其余一律「已结束」**（2026-12-14
+    用户：IC2701 撤单成功后只显示「已结束」，看不出是撤掉的）。撤单是策略和
+    人工最关心的终态之一，必须写出来；成交完的和撤掉的不能混成一句。
+
+    状态来源两个口径：
+      - CTP / 融航：`0 全部成交 / 1 部分成交 / 2 部分成交(不在队列) /
+        3 未成交 / 4 未成交(不在队列) / 5 已撤单 / a 未知 / b 未触发 / c 已触发`
+        （见 `ctp_client.STATUS_MAP`，还在队列里的已被折成 `ALIVE`）；
+      - 天勤 `ALIVE` / `FINISHED` —— 它**没有**单独的「已撤」状态，只能按
+        「成交了多少」判：一手没成 = 撤单，全成 = 全部成交。
+    """
+    st = str(r.get("status") or "")
+    if st == "ALIVE":
+        return "未成交"
+    if st in ("已撤单", "已撤销", "已被撤单", "撤单"):
+        return "已撤单"
+    if st in ("全部成交", "已成交"):
+        return "全部成交"
+    if st in ("部分成交", "部分成交(不在队列)"):
+        return st
+    vol = int(r.get("volume_orign") or 0)
+    left = int(r.get("volume_left") or 0)
+    if vol:
+        if left >= vol:                  # 一笔没成 ⇒ 撤掉了（天勤 FINISHED 也走这）
+            return "已撤单"
+        if left == 0:
+            return "全部成交"
+        return "部分成交已撤"
+    return st or "已结束"
+
+
 def _order_note(r: dict) -> str:
-    """委托表「说明」列：**发出委托的来源**（2026-12-11 用户要求）。
+    """委托表「说明」列：**拒单理由 / 柜台播报，有来源时附在括号里**。
+
+    🔴 保持原来的行为（2026-12-11 用户：「说明这一列还是保留原来的自己功能」）。
+    来源虽然单起了一列，这里**照样带上**（`拒单理由（策略名）`），因为：
+      · 看拒单时最想同时知道「谁发的」；
+      · 以前那条路在融航 / Simnow 上图省掉了策略名（`source_of` 名字对不上），
+        现在 `source_of` 修好了，这里自然就补上了；
+      · 天勤的 `last_msg` 本来就带策略名，加括号也不会重复（下面判了）。
 
     优先级：
-      ① 拒单理由（`last_msg` 里有真内容且状态不是正常结束时）—— 比来源重要，
-         用户最想知道「为什么没成交」；
-      ② 来源：策略名 / 「手动下单」/「一键对齐」，从 `orderbook` 按订单号查；
-      ③ 空串。
-
-    柜台回报里根本没有「谁发的这笔单」字段，来源只能靠本程序下单时记一笔
-    （`orderbook.remember(..., source=)`）。
+      ① 拒单理由（`last_msg` 有实义且不是正常播报）—— 原样 + 来源；
+      ② 正常播报（`全部成交报单已提交` 这类）—— 有来源就直接给来源，
+         没来源就显示播报本身（以前是空串，用户明确要保留）。
     """
     msg = str(r.get("last_msg") or "").strip()
-    oid = str(r.get("order_id") or "")
-    acc = str(r.get("account") or "")
-    src = ""
-    if oid:
-        try:
-            from ttrade import orderbook
-            src = orderbook.source_of(acc, oid)
-        except Exception:                        # noqa: BLE001
-            src = ""
+    src = _order_source(r)
+    # 天勤的 `last_msg` 本身就是策略名：别拼成「ag多因子1h 分位（ag多因子1h 分位）」
+    if src and msg == src:
+        return msg
     # 柜台给的 `last_msg` 有时就是「已提交」「已成交」这类正常播报，
-    # 那种不算拒单理由，让位给来源
+    # 那种不算拒单理由，让位给来源（但没来源时必须保留播报）
     benign = ("已提交", "已成交", "全部成交", "已撤销", "已被撤单", "")
     if msg and msg not in benign and not msg.startswith("已"):
         return f"{msg}（{src}）" if src else msg
-    return src
+    if src:
+        return src
+    return msg
 
 
 def _fee_text(fee, est=False) -> str:
@@ -528,6 +594,9 @@ class AccountDialog(QDialog):
             "CTP 柜台**不走天勤**：填柜台预设 + 投资者账号密码即可，前置地址留空就"
             "按预设补（SimNow 7x24 可以随时连）。限价 / 市价都支持（市价走"
             "AnyPrice + IOC，全部交易所已开放）。\n"
+            "**中信期货评测**选那个预设就行：它是 CTP 6.5.1 柜台，选了会自动切到"
+            "6.5.1 的运行时（和 SimNow 不是同一个 API 版本，用错版本柜台不回包，"
+            "只会报「登录超时」）。\n"
             "融航资管中台**也不走天勤**：用户名 / 密码 / 经纪商代码 / 交易服务器 / "
             "行情服务器 / 产品名称 / 授权编码这七项要填全，缺一项柜台就登不上。\n"
             "**不同柜台的账户可以一起勾选**，登录时会**串行**连：先 CTP、再天勤、"
@@ -858,6 +927,19 @@ class TradePage(QWidget):
         self.btn_connect.clicked.connect(self._toggle_connect)
         lay.addWidget(self.btn_connect)
 
+        # 限制账号交易权限（3.3.4.2）：对勾选的账户一键锁定 / 解锁。
+        # CTP 客户端**没有**改柜台权限的接口，所以这是**本地闸门** —— 锁定后
+        # 该账户的报单 / 撤单在本地直接拒绝、报文不发柜台，并记系统日志。
+        self.btn_lock = QPushButton("锁定交易")
+        self.btn_lock.setToolTip(
+            "对勾选的账户启用 / 解除「禁止下单」（3.3.4.2 限制账号交易权限）：\n"
+            "锁定后该账户所有报单、撤单在**本地**直接拒绝，报文不会发到柜台，\n"
+            "并记入「系统」日志；账户名前面会出现 🔒。\n"
+            "⚠️ CTP 客户端改不了柜台侧权限，这是程序内闸门；\n"
+            "要柜台级「只可平仓」需期货公司在后台设置该资金账号。")
+        self.btn_lock.clicked.connect(self._toggle_account_lock)
+        lay.addWidget(self.btn_lock)
+
         # 账户定时：到点自动登录 / 登出。和「连接」并排 —— 用户想找的就是
         # 「怎么让它自己连」，放在同一行不用翻设置。
         self.btn_acc_timer = QPushButton("账户定时…")
@@ -1113,11 +1195,24 @@ class TradePage(QWidget):
         return self.tbl_pos
 
     def _build_orders(self) -> QTableWidget:
-        # 「说明」列吃剩余宽度：拒单理由是这里唯一说不准长度的一列
+        # 🔴 「来源」单起一列（2026-12-11 用户）：「说明」列里塞不下两件事 ——
+        # 柜台播报（`全部成交报单已提交` / `报单全部成交`）会把它挤掉，不同柜台
+        # 挤掉的程度还不一样（天勤的 `last_msg` 自带策略名，看着就没被挤）。
+        # 用户原话：「是否要增加一列，比如委托来源，来单独说明委托来源，以免和
+        # 现有冲突，被覆盖？…… 看来应该单独起一列」。
+        #
+        # 列序：放在「合约」后面 —— 一眼看出「这笔是哪个策略发的」，比挤在
+        # 最右边的说明里更符合看盘习惯。`stretch=10` 跟着往后顺延（说明列吃剩余）。
         self.tbl_orders = self._table(
-            ["资金账户", "时间", "合约", "方向", "开平", "委托", "剩余", "价格",
-             "状态", "说明"],
-            stretch=9,
+            ["资金账户", "时间", "合约", "来源", "方向", "开平", "委托", "剩余",
+             "价格", "状态", "说明"],
+            stretch=10,
+        )
+        self.tbl_orders.setToolTip(
+            "来源 = 这笔委托是本程序哪个策略 / 手动下单 / 一键对齐发出的。\n"
+            "柜台回报里没有这个字段，是本程序下单时自己记的（`orderbook`）；\n"
+            "不是本程序发的（手工单、别的软件）这里留空。\n\n"
+            "说明 = 柜台播报 / 拒单理由，和来源分开显示，互不挤占。"
         )
         return self.tbl_orders
 
@@ -1294,6 +1389,23 @@ class TradePage(QWidget):
         self.lbl_order_msg = QLabel("")
         self.lbl_order_msg.setObjectName("Hint")
         lay.addWidget(self.lbl_order_msg)
+
+        # 「一键全平」：把当前账户的持仓一次性市价平掉（2026-12-14 用户要求，
+        # 「在下单和下单说明后面」）。放在最后一位：它是个**危险按钮**，不该
+        # 挨着「下单」—— 手滑的代价是整账户清仓，中间隔一条说明正好。
+        self.btn_flat = QPushButton("一键全平")
+        self.btn_flat.setObjectName("Ghost")
+        self.btn_flat.setMinimumWidth(96)
+        self.btn_flat.setCursor(Qt.PointingHandCursor)
+        self.btn_flat.setToolTip(
+            "把当前账户的全部持仓用**市价**平掉：\n"
+            "· 多头报 SELL、空头报 BUY；\n"
+            "· 上期所 / 能源中心按「平昨 CLOSE + 平今 CLOSETODAY」分开报\n"
+            "  （这两个所对今昨分别校验手数，混报会被整单打回）；\n"
+            "· 其它交易所一律 CLOSE。\n"
+            "点完会先列一遍要发的单，确认后才发。")
+        self.btn_flat.clicked.connect(self._flatten_all)
+        lay.addWidget(self.btn_flat)
         return card
 
     # ---------------------------------------------------------- 合约 / 最新价
@@ -1569,7 +1681,17 @@ class TradePage(QWidget):
         t.setRowCount(len(self._accounts))
         self._acct_btns = {}
         for i, s in enumerate(self._accounts):
-            it = QTableWidgetItem(s.name)
+            # 锁定的账户名前面加 🔒（3.3.4.2 的截图要能一眼看出这个户被限权）
+            try:
+                from ttrade import order_guard as _og
+
+                _locked = _og.is_locked(s.name)
+            except Exception:            # noqa: BLE001
+                _locked = False
+            it = QTableWidgetItem(("🔒 " if _locked else "") + s.name)
+            if _locked:
+                it.setToolTip("该账户已锁定交易权限：所有报单 / 撤单在本地被拒绝"
+                              "（报文不发柜台）。点顶部「解除锁定」恢复。")
             it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             it.setCheckState(Qt.Checked if s.name in self._checked else Qt.Unchecked)
             it.setData(Qt.UserRole, s.name)
@@ -1604,6 +1726,7 @@ class TradePage(QWidget):
         self._sync_conn_buttons()
         self._sync_stock_mode()
         self._sync_feed_box()
+        self._sync_lock_btn()
 
     def _sync_stock_mode(self) -> None:
         """按勾选的账户决定下单面板是「手」还是「股」。
@@ -1680,6 +1803,7 @@ class TradePage(QWidget):
         self._sync_stock_mode()
         self._sync_feed_box()
         self._sync_conn_buttons()      # 顶部「连接/断开」看勾选的这几个连没连
+        self._sync_lock_btn()          # 「锁定交易 / 解除锁定」跟着勾选变
         self._refresh_view()
 
     def _on_acct_dbl(self, item: QTableWidgetItem) -> None:
@@ -1936,6 +2060,50 @@ class TradePage(QWidget):
             if s.name == name:
                 self.tbl_accts.selectRow(i)
                 return
+
+    def _toggle_account_lock(self) -> None:
+        """锁定 / 解除锁定勾选账户的交易权限（3.3.4.2）。
+
+        一键切换的口径：勾选的账户**全部已锁** ⇒ 这次是解锁；否则一律锁上
+        （混着的时候点一下应该是「都锁上」，不是把已锁的解掉）。
+        """
+        from ttrade import order_guard
+
+        specs = self._checked_specs()
+        if not specs:
+            QMessageBox.information(self, "锁定交易", "先在账户表勾选要操作的账户。")
+            return
+        names = [s.name for s in specs]
+        want = not all(order_guard.is_locked(n) for n in names)
+        if want:
+            ok = QMessageBox.question(
+                self, "锁定交易",
+                "锁定后，这些账户的所有报单 / 撤单都会在本地被拒绝：\n\n　"
+                + "、".join(names)
+                + "\n\n已持仓和正在跑的策略不受影响（只是不能再发新单）。继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ok != QMessageBox.Yes:
+                return
+        for n in names:
+            order_guard.set_locked(n, want, by="界面·锁定交易")
+        self._reload_accounts()
+        self._sync_lock_btn()
+        self._on_log(f"账户交易权限{'已锁定' if want else '已解锁'}："
+                     + "、".join(names))
+
+    def _sync_lock_btn(self) -> None:
+        """按钮文字跟着勾选状态走：全锁着就显示「解除锁定」。"""
+        if not hasattr(self, "btn_lock"):
+            return
+        try:
+            from ttrade import order_guard
+
+            specs = self._checked_specs()
+            all_locked = bool(specs) and all(
+                order_guard.is_locked(s.name) for s in specs)
+            self.btn_lock.setText("解除锁定" if all_locked else "锁定交易")
+        except Exception:                    # noqa: BLE001
+            pass
 
     def _toggle_connect(self) -> None:
         """顶部那个按钮：整批登录 / 整批断开**勾选的账户**。
@@ -2290,6 +2458,11 @@ class TradePage(QWidget):
                    r.get("pos_long_today"), r.get("pos_short_today"),
                    round(r.get("float_profit") or 0, 2),
                    round(r.get("position_profit") or 0, 2),
+                   # 🔴 `tick_day` 必须进缓存键（2026-12-11）：当日盈亏的**显示值**
+                   # 现在由它决定（`_pos_day_pnl`：「这个品种今天开盘了没」）。
+                   # 不进键的话，「21:00 一过该变 0」这件事永远触发不了重绘 ——
+                   # 原始 `position_profit` 没变，缓存就认为是同一帧。
+                   r.get("tick_day") or "",
                    round(r.get("margin") or 0, 2))
                   for r in pos),
             force,
@@ -2297,7 +2470,11 @@ class TradePage(QWidget):
         self._fill_if_changed(
             "ord", ords, self._fill_orders,
             tuple((r.get("account"), r.get("order_id"), r.get("status"),
-                   r.get("volume_left"), r.get("last_msg")) for r in ords),
+                   r.get("volume_left"), r.get("last_msg"),
+                   # 🔴 来源是**外部查** `orderbook` 的（不在 `r` 里），也要进键：
+                   # 下单那一刻它是空的、`remember()` 之后才有值，不进键就永远
+                   # 停在空白，「来源」列看起来像坏了。
+                   _order_source(r)) for r in ords),
             force,
         )
         self._fill_if_changed(
@@ -2568,12 +2745,139 @@ class TradePage(QWidget):
         self._sig[name] = sig
         fill(rows)
 
+    def _pos_day_pnl(self, r: dict) -> float | None:
+        """持仓行的「当日盈亏」—— **这个品种今天还没开盘就写 0**（2026-12-11 用户）。
+
+        现场（截图）：IC2612 一行 `浮动盈亏 -14,680` 却 `当日盈亏 +10,640`，
+        而 IC **没有夜盘**、此刻 21:49 今天还没开盘。用户原话：
+        「这个IC没有夜盘，还没有开盘，当日盈亏应该显示为0」。
+
+        算法（和组合页 `day_on_market()` 同一套观念，但这里没有 K 线帧，
+        只能按**交易日历 + 行情时刻**判）：
+
+          · **市场最新交易日** `mtd` = 21:00 之后取 `trading_day()`（夜盘已开，
+            市场确实进了下一交易日），否则取今天。
+          · 某品种的 as-of 交易日 `td`：能拿到它最新 tick 的日期就用它；
+            拿不到就用 `trading_day()`。
+          · `td < mtd` ⇒ 它还没有 `mtd` 那天的行情 ⇒ **0**。
+
+        为什么 21:00 这条线：`trading_day()` 20:00 就跳次日，而夜盘 21:00 才开。
+        20:00~21:00 之间用它会让整个持仓框提前归零一小时。
+
+        拿不到 tick（没订阅 / 已收盘）时**不改**，宁可显示柜台值也不写一个
+        假的 0 —— 那是「不知道」，不是「没赚没亏」。
+        """
+        day = r.get("position_profit")
+        if day is None:
+            return None
+        try:
+            import datetime as _dt
+
+            from ttrade import daylimit as _dl
+
+            # NaN 先挡掉（tqsdk 拿 NaN 表示「没有持仓」），否则后面比较全是假
+            base = float(day)
+            if base != base:
+                return None
+            now = _dt.datetime.now()
+            # 21:00 之后夜盘确实开了，市场进入下一交易日；之前只认今天
+            mtd = str(_dl.trading_day(now) or "") if now.hour >= 21 \
+                else now.date().isoformat()
+            # 这个品种的 as-of：优先它自己最新 tick 的日期
+            td = str(r.get("tick_day") or "").strip()
+            if not td:
+                return base            # 没行情：不知道，别写 0
+            if mtd and td < mtd:
+                return 0.0
+            return base
+        except Exception:                  # noqa: BLE001 - 判不出来就照旧显示
+            return day
+
+    #: 分平今 / 平昨的交易所（上期所、能源中心）。其余（大商所 / 郑商所 /
+    #: 中金所）一律 CLOSE —— 给它们发 CLOSETODAY 会被交易所整单打回。
+    #: 口径与 `strategy_runner.SPLIT_OFFSET_EX` 一致，那边是策略侧的同一规则。
+    SPLIT_OFFSET_EX = ("SHFE", "INE")
+
+    def _flatten_plan(self, rows: list[dict]) -> list[tuple[str, str, str, int]]:
+        """持仓行 → `[(合约, 方向, 开平, 手数)]`。
+
+        只平**有仓**的那一侧；今昨按 `pos_*_today` 拆（上期所 / 能源中心）。
+        拆错的后果是「平今仓位不足」整单被拒、或者把昨仓当今仓报 — 所以
+        今仓数先夹到 pos 以内，剩下的算昨仓。
+        """
+        out: list[tuple[str, str, str, int]] = []
+        for r in rows:
+            sym = str(r.get("symbol") or "")
+            ex = (sym.split(".")[0] or "").upper()
+            split = ex in self.SPLIT_OFFSET_EX
+            for side, dirn in (("long", "SELL"), ("short", "BUY")):
+                pos = int(r.get(f"pos_{side}") or 0)
+                if pos <= 0:
+                    continue
+                if split:
+                    today = max(0, min(pos, int(r.get(f"pos_{side}_today") or 0)))
+                    his = pos - today
+                    if his > 0:
+                        out.append((sym, dirn, "CLOSE", his))
+                    if today > 0:
+                        out.append((sym, dirn, "CLOSETODAY", today))
+                else:
+                    out.append((sym, dirn, "CLOSE", pos))
+        return out
+
+    def _flatten_all(self) -> None:
+        """一键全平：当前账户的全部持仓 → 市价平仓单。
+
+        先列清单再确认 —— 这个按钮点错的代价是整个账户清仓。
+        """
+        acc = self._order_account()
+        rows = [r for r in getattr(self, "_pos_rows", [])
+                if int(r.get("pos") or 0) != 0
+                and (not acc or str(r.get("account") or "") == acc)]
+        if not rows:
+            self.on_failed(
+                f"账户「{acc or '当前'}」没有可平的持仓"
+                + ("（多账户下先在账户表点一行指定账户）" if not acc else ""))
+            return
+        plan = self._flatten_plan(rows)
+        if not plan:
+            self.on_failed("这些持仓算不出平仓手数（今昨明细没读到？）")
+            return
+        lots = sum(p[3] for p in plan)
+        detail = "\n".join(f"{s}  {d} {o}  {v} 手" for s, d, o, v in plan[:12])
+        more = f"\n…… 共 {len(plan)} 笔" if len(plan) > 12 else ""
+        if QMessageBox.question(
+                self, "一键全平",
+                f"对账户「{acc or '当前'}」的全部持仓发市价平仓单？\n\n"
+                f"{detail}{more}\n\n"
+                f"合计 {lots} 手 / {len(plan)} 笔。市价成交价不确定；"
+                "上期所 / 能源中心已按平昨、平今分开报。") != QMessageBox.Yes:
+            return
+        ok = fail = 0
+        for sym, d, off, v in plan:
+            try:
+                # source 用「一键全平」：委托表「来源」列要看得出这不是策略单
+                if self.live.place(sym, d, off, v, None,
+                                   account=acc, source="一键全平"):
+                    ok += 1
+                else:
+                    fail += 1
+                    self.on_log(f"全平没发出去：{sym} {d} {off} {v} 手")
+            except Exception as exc:     # noqa: BLE001 - 一笔失败不能挡住其余
+                fail += 1
+                self.on_log(f"全平失败：{sym} {d} {off} {v} 手 —— {exc}")
+        self.lbl_order_msg.setText(
+            f"一键全平：已提交 {ok} 笔" + (f"，失败 {fail} 笔" if fail else ""))
+        self.on_log(f"一键全平「{acc or '当前'}」：{ok} 笔已提交"
+                    + (f"，{fail} 笔失败" if fail else "") + f"（合计 {lots} 手）")
+
     def _fill_positions(self, rows: list[dict]) -> None:
+        self._pos_rows = list(rows or [])
         t = self.tbl_pos
         total = bool(rows)          # 有仓才加合计行，空表加一行 0 只是噪音
         t.setRowCount(len(rows) + (1 if total else 0))
         for i, r in enumerate(rows):
-            day = r.get("position_profit")
+            day = self._pos_day_pnl(r)
             vals = [
                 r.get("account", ""), r["symbol"], str(r["pos"]),
                 str(r["pos_long"]), str(r["pos_short"]),
@@ -2609,7 +2913,11 @@ class TradePage(QWidget):
         def _sum(key: str):
             vals = []
             for r in rows:
-                v = _num(r.get(key))
+                # 🔴 当日盈亏要走 `_pos_day_pnl()`（2026-12-11）：那一行可能因为
+                # 「这个品种今天还没开盘」被判成 0。合计直接加 `position_profit`
+                # 的话，就会出现「每行都 0、合计还是 -10,640」的自相矛盾。
+                v = self._pos_day_pnl(r) if key == "position_profit" \
+                    else _num(r.get(key))
                 if v is not None:
                     vals.append(v)
             return (sum(vals) if vals else None), (len(vals) == len(rows))
@@ -2640,20 +2948,27 @@ class TradePage(QWidget):
         for i, r in enumerate(rows):
             vals = [
                 r.get("account", ""), r.get("time", ""),
-                r["symbol"], r["direction"], r["offset"],
+                r["symbol"],
+                _order_source(r),        # 🔴 新列「来源」，和「说明」分开
+                r["direction"], r["offset"],
                 str(r["volume_orign"]), str(r["volume_left"]),
                 f"{r['limit_price']:.2f}" if r["limit_price"] else "市价",
-                "未成交" if r["status"] == "ALIVE" else "已结束",
+                _status_text(r),
                 _order_note(r),
             ]
             for j, v in enumerate(vals):
                 item = QTableWidgetItem(v)
                 item.setData(Qt.UserRole, r["order_id"])
                 item.setData(Qt.UserRole + 1, r.get("account", ""))
-                if j in (5, 6, 7):
+                # 数字列右对齐（委托 / 剩余 / 价格 → 下标 6/7/8）
+                if j in (6, 7, 8):
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if j == 3 and v:
+                    # 「来源」列给个灰字：一眼能在长列表里认出是本程序发的，
+                    # 又不抢「状态 / 价格」那些真正要看的信息
+                    item.setForeground(QColor(C_MUTED))
                 t.setItem(i, j, item)
-        self._fit_columns(t, stretch=9)
+        self._fit_columns(t, stretch=10)
         self._clamp_col(t, 0, 110)
 
     def _fill_trades(self, rows: list[dict]) -> None:
@@ -2948,10 +3263,14 @@ class TradePage(QWidget):
         self.lbl_order_msg.setText(f"已提交撤单 {oid}")
 
     def _place(self) -> None:
-        text = self.cb_contract.currentText().strip()
-        if not text:
-            self.on_failed("合约不能为空")
+        text = self.cb_contract.currentText()
+        # 3.5 接入安全性：空值 / 换行回车 / 空格 / 特殊字符，在**界面这一层**
+        # 就挡住并说清哪个字符不行（柜台那一层只会回「无效合约」）。
+        bad = order_guard.check_contract(text)
+        if bad:
+            self.on_failed(bad)
             return
+        text = text.strip()
         # 界面上填的是裸合约代码（`rb2601`），下单必须给柜台完整写法
         # （天勤要 `SHFE.rb2601`；CTP 那个 hub 自己会把前缀剥掉）
         contract, _ex = self._resolve_contract(text)

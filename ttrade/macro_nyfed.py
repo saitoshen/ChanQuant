@@ -1,0 +1,131 @@
+"""美联储基准利率：从纽约联储（Federal Reserve Bank of New York）官方 API 取。
+
+## 为什么用纽约联储而不是 FRED / Tushare
+
+2026-12-10 用户：「美联储基准利率，这个数据也做个因子，加息降息的数据也挺关键」。
+
+试过的源：
+
+| 源 | 结果 |
+|---|---|
+| FRED（`fred.stlouisfed.org/graph/fredgraph.csv?id=DFF`） | ✗ **连不上**（连接被重置） |
+| FRED（`research.stlouisfed.org/fred2/data/DFF.csv`） | ✗ 同上 |
+| Tushare `pro.fed_fund` | ✗ 没有这个接口（「请指定正确的接口名」） |
+| akshare | ✗ 美国宏观只有 CPI / 原油产量 / 待售房屋，没有政策利率 |
+| **纽约联储 `markets.newyorkfed.org`** | ✓ **可用**，而且给得比 FRED 更全 |
+
+纽约联储是 EFFR 的**发布方**（美联储体系内负责统计的储备银行），FRED 的 DFF
+就是转发它。直接用原始出处还多两个字段：
+
+    percentRate        EFFR（有效联邦基金利率）
+    targetRateFrom/To  目标区间上下限（政策利率的"官方"口径）
+
+## 两个口径，别混
+
+| 字段 | 含义 | 用途 |
+|---|---|---|
+| `EFFR` | 实际成交的加权平均隔夜利率 | 市场真实资金成本 |
+| `targetRateFrom~To` | FOMC 决议的目标区间 | **加息/降息看这个** |
+
+用户要的「加息降息」是中值 `(from+to)/2` —— 决议一改它就跳一格，
+而 EFFR 平时在区间里小幅波动、看不到"动作"。所以两个都存，各做各的因子。
+
+## API 形态
+
+    GET https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json
+        ?startDate=2020-01-01&endDate=2026-12-10
+
+返回 `{"refRates": [{...}, ...]}`，**日期是倒序**（最新在前），要自己翻。
+实测一次能拿 1741 条（2020-01 起），再往前分页拿。
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import date, timedelta
+
+import numpy as np
+import pandas as pd
+
+BASE = "https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json"
+
+#: 纽约联储这个接口最早只有 2020-01；更早的历史得走别的源（FRED 连不上，
+#: 就先从 2020 开始，不做假的填充）
+EARLIEST = date(2020, 1, 1)
+
+
+def _fetch_range(start: date, end: date) -> list[dict]:
+    """取一个区间的原始记录（`refRates` 列表，倒序）。"""
+    from .macro_treasury import _get
+
+    url = f"{BASE}?startDate={start:%Y-%m-%d}&endDate={end:%Y-%m-%d}"
+    txt = _get(url)
+    if not txt:
+        return []
+    try:
+        d = json.loads(txt)
+    except Exception:            # noqa: BLE001 - 返回不是 JSON 就当没数据
+        return []
+    return list(d.get("refRates") or [])
+
+
+def fetch(start: date | None = None, end: date | None = None) -> pd.DataFrame:
+    """取 EFFR 与目标区间，返回按日期升序的 DataFrame。
+
+    列：`effr`（%）、`target_lo`、`target_hi`（%）、`target_mid`（= 均值）。
+
+    按年分段请求：一次全量 6 年也只要几个请求，但分段能在某一段失败时保住
+    其余年份 —— 和 `macro_treasury.fetch` 同一个思路。
+    """
+    start = max(start or EARLIEST, EARLIEST)
+    end = end or date.today()
+    rows: list[dict] = []
+    y = start.year
+    while y <= end.year:
+        lo = max(date(y, 1, 1), start)
+        hi = min(date(y, 12, 31), end)
+        try:
+            rows.extend(_fetch_range(lo, hi))
+        except Exception:        # noqa: BLE001 - 单年失败不拖垮整轮
+            pass
+        y += 1
+    if not rows:
+        return pd.DataFrame(columns=["effr", "target_lo", "target_hi", "target_mid"])
+
+    df = pd.DataFrame(rows)
+    if "effectiveDate" not in df.columns:
+        return pd.DataFrame(columns=["effr", "target_lo", "target_hi", "target_mid"])
+    out = pd.DataFrame({
+        "dt": pd.to_datetime(df["effectiveDate"], errors="coerce"),
+        "effr": pd.to_numeric(df.get("percentRate"), errors="coerce"),
+        "target_lo": pd.to_numeric(df.get("targetRateFrom"), errors="coerce"),
+        "target_hi": pd.to_numeric(df.get("targetRateTo"), errors="coerce"),
+    })
+    out = out.dropna(subset=["dt"]).sort_values("dt")
+    # 目标区间的中值：加息/降息看的是它（一次决议跳 25bp，EFFR 只是区间内波动）
+    out["target_mid"] = (out["target_lo"] + out["target_hi"]) / 2.0
+    out = out.drop_duplicates(subset=["dt"], keep="last").set_index("dt")
+    return out[["effr", "target_lo", "target_hi", "target_mid"]]
+
+
+def fetch_recent(n_years: int = 2) -> pd.Series:
+    """增量口径：最近 n 年的目标区间中值（做因子就用这条）。
+
+    返回的是**水平值**（%），因子层会再转扩张分位。
+    """
+    start = max(date.today() - timedelta(days=365 * int(n_years) + 5), EARLIEST)
+    df = fetch(start=start)
+    if df.empty:
+        return pd.Series(dtype=float)
+    return df["target_mid"].astype(float).sort_index()
+
+
+if __name__ == "__main__":       # 手动核对：python -m ttrade.macro_nyfed
+    d = fetch(start=date.today() - timedelta(days=400))
+    if d.empty:
+        print("没取到数据")
+    else:
+        print(d.tail(10).to_string())
+        print(f"\n共 {len(d)} 条  {d.index[0].date()} → {d.index[-1].date()}")
+        print(f"最新 EFFR={d['effr'].iloc[-1]}  目标区间 "
+              f"{d['target_lo'].iloc[-1]}~{d['target_hi'].iloc[-1]}")

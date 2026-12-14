@@ -5,6 +5,11 @@ __pycache__/
 # 上面的 *.py[cod] 会连 `.pyd` 一起吃掉 —— 但融航那套运行时里，两个 .pyd 是
 # 真正的驱动（融航的 dll 靠它加载），漏掉它们的包一点「连接」就报加载失败。
 !vendor/rohon_ctp/openctp_ctp/*.pyd
+# CTP 6.5.1 那套同理（2026-12-14）：`.pyd` 是 SWIG 包装，缺了打包版就只剩
+# 「CTP 6.5.1 通道不可用」，而本地源码跑得好好的 —— 只有 CI 打出来才发现。
+!vendor/ctp651/openctp_ctp/*.pyd
+# 柜台运行时的原样备份（openctp 自带那两份 dll），只在换版本时用，不入库
+vendor/_bak_*/
 .mplcache/
 .pytest_cache/
 

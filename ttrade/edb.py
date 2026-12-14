@@ -343,6 +343,38 @@ def _denied_reason(exc: BaseException) -> str:
             "（升级：tqsdk-buy），不影响 K 线与策略回测")
 
 
+#: 单批 EDB 请求的超时秒数。一批 = 最多 `MAX_IDS` 个指标，正常 1~3 秒。
+#: 60 秒还没回来基本可以认定挂了（天勤服务端半开 / 网络卡住）。
+FETCH_TIMEOUT = 60.0
+
+
+def _fetch_watchdog(api, batch, lo, end, timeout: float | None = None):
+    """`fetch()` 的带超时版本。超时抛 `TimeoutError`（由调用方按「这批失败」处理）。
+
+    ⚠️ 副作用：超时后那个线程还在后台跑（Python 杀不掉线程）。它是 daemon，
+    跑完自己退出，进程退出时也不会阻塞。
+    """
+    import threading
+
+    box: list = []
+    err: list = []
+
+    def _run():
+        try:
+            box.append(fetch(api, batch, lo, end))
+        except Exception as exc:            # noqa: BLE001
+            err.append(exc)
+
+    th = threading.Thread(target=_run, name="edb-fetch", daemon=True)
+    th.start()
+    th.join(FETCH_TIMEOUT if timeout is None else float(timeout))
+    if th.is_alive():
+        raise TimeoutError(f"EDB 这批抓取超时（{FETCH_TIMEOUT:.0f}s）")
+    if err:
+        raise err[0]
+    return box[0] if box else pd.DataFrame()
+
+
 def update(api, start: date | None = None, end: date | None = None,
            incremental: bool = True, progress=None,
            cancel=None) -> dict:
@@ -388,7 +420,10 @@ def update(api, start: date | None = None, end: date | None = None,
                 lo = start          # 库里比 end 还新（改过系统时间），退回全量
 
             try:
-                df = fetch(api, batch, lo, end)
+                # 🔴 带超时抓取（2026-12-11）：天勤 `query_edb_data` 偶发挂住，
+                # `fetch()` 里没有 timeout，一批挂死这轮就永远不退。参考
+                # `macro.fetch_watchdog` 的做法 —— 超时判这一批失败，继续下一批。
+                df = _fetch_watchdog(api, batch, lo, end)
             except Exception as exc:      # noqa: BLE001
                 # 权限被拒 ≠ 这一批坏了：`query_edb_data` 是**付费**功能，免费账户
                 # 每一批都会被同样的话挡回来。原来这里只 `failed += 1` 继续跑，

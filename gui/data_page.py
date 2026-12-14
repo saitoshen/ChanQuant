@@ -816,9 +816,14 @@ class DataPage(QWidget):
     # 成本档位 / 品种信息改过。**和 data_changed 分开**：那个会让主窗口重建
     # DataStore 清缓存，为了换个成本档位重读几十万根 K 线不值当
     cost_changed = Signal()
+    #: 事件日志行（交易 / 系统 / 监测 / 错误）。**必须走 Signal**：emit 它的是
+    #: CTP 的回调线程，直接改 QPlainTextEdit 会崩；Qt 的 queued connection 会
+    #: 自动排队到主线程（见 `ttrade/eventlog.py`）。
+    event_line = Signal(str, str)
 
     def __init__(self, markets: dict | None = None, parent=None) -> None:
         super().__init__(parent)
+        self.event_line.connect(self._append_log)
         # 市场由**本页自己的单选**决定，不再跟着「策略研究」页走：补数据是独立
         # 动作，经常是「研究页看着期货、顺手把美股日线补一下」。`markets` 由主窗口
         # 传进来（label / dir），避免这一页反过来 import gui.app 造成循环。
@@ -2143,7 +2148,39 @@ class DataPage(QWidget):
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(6)
 
-        lay.addWidget(self._section("日志"))
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(self._section("日志"))
+        head.addStretch(1)
+        self.btn_log_dir = QPushButton("打开目录")
+        self.btn_log_dir.setToolTip(
+            "日志按四类分文件落在用户目录 logs/ 下：\n"
+            "trade_YYYYMMDD.log 交易 / system_… 系统 / monitor_… 监测 / error_… 错误\n"
+            "（穿透式登录留痕另有 ctp_login_audit.log，可直接发给期货公司）")
+        self.btn_log_dir.clicked.connect(self._open_log_dir)
+        head.addWidget(self.btn_log_dir)
+        lay.addLayout(head)
+
+        # 四类筛选（3.3.5：交易 / 系统运行 / 监测 / 错误提示 各要能截）
+        self._log_filter: dict[str, QCheckBox] = {}
+        flt = QHBoxLayout()
+        flt.setSpacing(10)
+        for kind, label in (("trade", "交易"), ("system", "系统"),
+                            ("monitor", "监测"), ("error", "错误")):
+            cb = QCheckBox(label)
+            cb.setChecked(True)
+            cb.setToolTip({
+                "trade": "报单 / 撤单 / 成交",
+                "system": "启动、补数据进度、停止等运行记录",
+                "monitor": "连接 / 断开 / 重连 / 认证 / 结算 / 阈值触发",
+                "error": "柜台拒单原因、认证失败、网络错误",
+            }[kind])
+            cb.toggled.connect(self._redraw_log)
+            self._log_filter[kind] = cb
+            flt.addWidget(cb)
+        flt.addStretch(1)
+        lay.addLayout(flt)
+
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setStyleSheet(
@@ -2151,7 +2188,48 @@ class DataPage(QWidget):
             "background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px;"
         )
         lay.addWidget(self.txt_log, 1)
+        # 上次的留痕带出来：中信要的是「能查到的历史」，重开界面也该看得见
+        try:
+            from ttrade import eventlog
+
+            self._log_rows: list[tuple[str, str]] = list(eventlog.tail(None, 200))
+        except Exception:                    # noqa: BLE001
+            self._log_rows = []
+        self._redraw_log()
         return card
+
+    def _open_log_dir(self) -> None:
+        try:
+            from ttrade import eventlog
+
+            os.startfile(eventlog.log_dir())      # noqa: S606 - Windows 打开资源管理器
+        except Exception as exc:                  # noqa: BLE001
+            self._log(f"打不开日志目录：{exc}")
+
+    def _kind_on(self, kind: str) -> bool:
+        cb = getattr(self, "_log_filter", {}).get(kind)
+        return True if cb is None else bool(cb.isChecked())
+
+    def _redraw_log(self) -> None:
+        """按勾选重画。切换筛选才走这里，平时只追加（不重绘 800 行）。"""
+        if not hasattr(self, "txt_log"):
+            return
+        self.txt_log.clear()
+        for kind, line in getattr(self, "_log_rows", []):
+            if self._kind_on(kind):
+                self.txt_log.appendPlainText(line)
+
+    def _append_log(self, kind: str, line: str) -> None:
+        if not hasattr(self, "txt_log"):
+            return
+        rows = getattr(self, "_log_rows", None)
+        if rows is None:
+            rows = self._log_rows = []
+        rows.append((kind, line))
+        if len(rows) > 800:                       # 只留最近 800 行
+            del rows[:200]
+        if self._kind_on(kind):
+            self.txt_log.appendPlainText(line)
 
     # ---- 联动 ----
 
@@ -2518,9 +2596,11 @@ class DataPage(QWidget):
         # 构造过程中也可能走到这里（`_sync_controls` 在 `_build_form` 末尾就会被调
         # 一次，那时最右栏的日志控件还没建）。写不进去就静默丢掉 —— 为了「天勤在
         # 美股下不可用」这一句话把启动搞崩，不值。
+        #
+        # 归到「系统」类：这里是补数据进度这类运行记录，和柜台事件同框但可筛掉。
         if not hasattr(self, "txt_log"):
             return
-        self.txt_log.appendPlainText(text)
+        self._append_log("system", text)
 
     # ---- 每日定时补充 ----
 

@@ -400,6 +400,81 @@ def partial_key(symbol: str, exchange: str, period: str) -> str:
     return f"partial::{symbol}::{exchange}::{period}"
 
 
+def provenance_key(symbol: str, exchange: str, period: str) -> str:
+    """「这段数据是谁写进来的」的标记键（落在 `meta` 表）。"""
+    return f"written_by::{symbol}::{exchange}::{period}"
+
+
+def mark_written_by(con, symbol: str, exchange: str, period: str,
+                    who: str, last_dt=None) -> None:
+    """记下**这一次写库是哪个动作做的**，附上写到哪一根。
+
+    为什么要有这个标记（2026-12-10 用户提问引出）：
+
+    用户发现「本地库里怎么有 IM 12-10 的数据？我没手动下载过」，查下来是
+    **研究页「启动实时」**补历史时写进去的（`tqfetch.update_main` →
+    `write_main_many` → `upsert_bars`，`end = date.today()` 每次补到今天）。
+    这个写入本身是**有用的**：下次打开、下次回测数据就是最新的，不用重下。
+    设计上保留它（用户拍板），但「库里有数据、不知道谁写的」这个困惑要消掉 ——
+    所以在 `meta` 里留一行来源，界面上能回答「这段是哪来的」。
+
+    `who` 用短的英文标识，别写中文长句：这行会在界面上显示，也会进日志。
+      `live`      研究页 / 组合页「启动实时」补历史（`LiveWorker`）
+      `topup`     策略引擎顺手补库（`topup.save`）
+      `manual`    数据管理页手动下载
+      `selftest`  自检（真实写库的用例）
+
+    `last_dt` 记「写到哪一根为止」，配合时间戳能判断「这段数据新不新」。
+    失败一律吞掉：来源标记是**附加信息**，绝不能因为它把整轮补数打断
+    （和 `mark_partial` 同一个理由 —— 那一步在下载循环里）。
+    """
+    import datetime as _dt
+
+    k = provenance_key(symbol, exchange, period)
+    parts = [str(who or "?"), _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")]
+    if last_dt is not None and not (isinstance(last_dt, str) and not last_dt):
+        try:
+            parts.append(str(pd.Timestamp(last_dt)))
+        except (TypeError, ValueError):
+            pass
+    val = "|".join(parts)
+    try:
+        con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", [k, val])
+    except Exception:      # noqa: BLE001
+        try:
+            con.execute("DELETE FROM meta WHERE k=?", [k])
+            con.execute("INSERT INTO meta VALUES (?, ?)", [k, val])
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def read_written_by(symbol: str, exchange: str, period: str, con=None):
+    """这段数据是谁写的：返回 `(who, when, last_dt)`，没记录返回 `None`。
+
+    只读，给界面 / 排查用。任何异常都当「没记录」——这是个排查辅助，
+    不该让「查来源」这个动作本身把界面弄崩。
+    """
+    k = provenance_key(symbol, exchange, period)
+    sql = "SELECT v FROM meta WHERE k=?"
+    try:
+        if con is not None:
+            r = con.execute(sql, [k]).fetchone()
+        elif exists():
+            with connect(read_only=True) as c:
+                r = c.execute(sql, [k]).fetchone()
+        else:
+            return None
+    except Exception:      # noqa: BLE001
+        return None
+    if not r or not r[0]:
+        return None
+    parts = str(r[0]).split("|")
+    who = parts[0] if parts else ""
+    when = parts[1] if len(parts) > 1 else ""
+    last = parts[2] if len(parts) > 2 else ""
+    return who, when, last
+
+
 def mark_partial(con, symbol: str, exchange: str, period: str, dt=None) -> None:
     """记下（`dt` 给了）或清掉（`dt=None`）「这个品种该周期库尾是半根」。
 

@@ -140,6 +140,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -168,6 +169,8 @@ import pandas as pd
 
 from ttrade import replay
 from ttrade import barclock
+from ttrade import daylimit
+from ttrade import riskguard
 from ttrade import cross as cross_engine
 from ttrade import portfolio_plan as PL
 from ttrade import strategy_store as SStore
@@ -1012,9 +1015,10 @@ class LimitDialog(QDialog):
 
     def __init__(self, rows: list, note: str = "", parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("日内额度（按交易所）")
-        self.resize(660, 420)
+        self.setWindowTitle("日内额度 · 阈值设置（按交易所）")
+        self.resize(680, 700)
         lay = QVBoxLayout(self)
+        self._rows = list(rows or [])
 
         # 🔴 QLabel 不认 Markdown：写 `**加粗**` 会把星号原样显示出来（截图验过）
         tip = QLabel(
@@ -1023,33 +1027,70 @@ class LimitDialog(QDialog):
         tip.setWordWrap(True)
         lay.addWidget(tip)
 
+        # ---- 阈值设置（3.3.2.1 / 3.3.2.2 的「设置」那一张截图）----
+        # 原来这里的上限是 `daylimit.py` 写死的 1000 / 500，界面上只能看不能改，
+        # 测试要的「阈值可设置」根本截不出来。现在可改、落盘、点保存立即生效。
+        cfg = riskguard.limits()
+        box = QFrame()
+        box.setObjectName("Card")
+        bf = QFormLayout(box)
+        bf.setContentsMargins(10, 8, 10, 8)
+        bf.setHorizontalSpacing(12)
+        self.sp_order_lim = QSpinBox()
+        self.sp_order_lim.setRange(1, 100000)
+        self.sp_order_lim.setValue(int(cfg.get("order") or 1000))
+        self.sp_order_lim.setSuffix(" 笔 / 交易日 / 每交易所")
+        self.sp_cancel_lim = QSpinBox()
+        self.sp_cancel_lim.setRange(1, 100000)
+        self.sp_cancel_lim.setValue(int(cfg.get("cancel") or 500))
+        self.sp_cancel_lim.setSuffix(" 笔 / 交易日 / 每交易所")
+        self.chk_win = QCheckBox("启用滑动窗口预警（单位时间内笔数）")
+        self.chk_win.setChecked(bool(cfg.get("window_on", True)))
+        self.sp_win_sec = QSpinBox()
+        self.sp_win_sec.setRange(1, 600)
+        self.sp_win_sec.setValue(int(cfg.get("window_sec") or 5))
+        self.sp_win_sec.setSuffix(" 秒")
+        self.sp_win_order = QSpinBox()
+        self.sp_win_order.setRange(1, 10000)
+        self.sp_win_order.setValue(int(cfg.get("window_orders") or 20))
+        self.sp_win_order.setSuffix(" 笔（报单）")
+        self.sp_win_cancel = QSpinBox()
+        self.sp_win_cancel.setRange(1, 10000)
+        self.sp_win_cancel.setValue(int(cfg.get("window_cancels") or 10))
+        self.sp_win_cancel.setSuffix(" 笔（撤单）")
+        bf.addRow("日内报单上限", self.sp_order_lim)
+        bf.addRow("日内撤单上限", self.sp_cancel_lim)
+        bf.addRow("", self.chk_win)
+        bf.addRow("窗口长度", self.sp_win_sec)
+        bf.addRow("窗口内报单预警", self.sp_win_order)
+        bf.addRow("窗口内撤单预警", self.sp_win_cancel)
+        srow = QHBoxLayout()
+        self.btn_save_lim = QPushButton("保存阈值（立即生效）")
+        self.btn_save_lim.clicked.connect(self._save_limits)
+        self.btn_clear_unknown = QPushButton("清掉「未知」计数")
+        self.btn_clear_unknown.setObjectName("Ghost")
+        self.btn_clear_unknown.setToolTip(
+            "「未知」那一行不是某个交易所的额度，是合约认不出交易所时的兜底桶。\n"
+            "新版已经能认裸代码（rb2701 → SHFE），不会再往里记；\n"
+            "这里只是把今天残留的清掉，计数文件里其它交易所一分不动。")
+        self.btn_clear_unknown.clicked.connect(self._clear_unknown)
+        self.lbl_saved = QLabel("")
+        self.lbl_saved.setObjectName("Hint")
+        srow.addWidget(self.btn_save_lim)
+        srow.addWidget(self.btn_clear_unknown)
+        srow.addWidget(self.lbl_saved, 1)
+        bf.addRow("", srow)
+        lay.addWidget(box)
+
         t = QTableWidget(0, 6)
+        self._t = t
         t.setHorizontalHeaderLabels(
             ["账户", "交易所", "报单", "报单上限", "撤单", "撤单上限"])
         t.verticalHeader().setVisible(False)
         t.setEditTriggers(QAbstractItemView.NoEditTriggers)
         t.setSelectionBehavior(QAbstractItemView.SelectRows)
         t.setSelectionMode(QAbstractItemView.SingleSelection)
-        for r in rows:
-            i = t.rowCount()
-            t.insertRow(i)
-            vals = [
-                str(r.get("account") or ""),
-                str(r.get("exchange") or "未知"),
-                str(r.get("orders", 0)),
-                str(r.get("order_limit", 0)),
-                str(r.get("cancels", 0)),
-                str(r.get("cancel_limit", 0)),
-            ]
-            for j, v in enumerate(vals):
-                item = QTableWidgetItem(v)
-                if j >= 2:
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if j == 4 and int(r.get("cancels", 0)) >= int(r.get("cancel_limit", 1)):
-                    item.setForeground(QColor(C_BAD))
-                if j == 2 and int(r.get("orders", 0)) >= int(r.get("order_limit", 1)):
-                    item.setForeground(QColor(C_BAD))
-                t.setItem(i, j, item)
+        self._fill_table(rows)
         hh = t.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Stretch)
         for j in range(1, 6):
@@ -1070,6 +1111,84 @@ class LimitDialog(QDialog):
         btns.rejected.connect(self.reject)
         btns.clicked.connect(self.accept)
         lay.addWidget(btns)
+
+    def _fill_table(self, rows: list) -> None:
+        """按行重画表格（保存阈值 / 清未知桶之后都要重画）。"""
+        t = self._t
+        t.setRowCount(0)
+        for r in rows:
+            i = t.rowCount()
+            t.insertRow(i)
+            vals = [
+                str(r.get("account") or ""),
+                str(r.get("exchange") or "未知"),
+                str(r.get("orders", 0)),
+                str(r.get("order_limit", 0)),
+                str(r.get("cancels", 0)),
+                str(r.get("cancel_limit", 0)),
+            ]
+            for j, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                if j >= 2:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if j == 4 and int(r.get("cancels", 0)) >= int(r.get("cancel_limit", 1)):
+                    item.setForeground(QColor(C_BAD))
+                if j == 2 and int(r.get("orders", 0)) >= int(r.get("order_limit", 1)):
+                    item.setForeground(QColor(C_BAD))
+                if j == 1 and not r.get("exchange"):
+                    item.setForeground(QColor(C_MUTED))
+                t.setItem(i, j, item)
+
+    def _clear_unknown(self) -> None:
+        """清掉今天「未知交易所」桶的计数（不动其它交易所）。
+
+        🔴 先问再清：`clear_unknown()` 是**改计数**，不能先扣掉再弹确认 ——
+        用户点「否」的时候数字已经没了。
+        """
+        n = sum(int(r.get("orders") or 0) + int(r.get("cancels") or 0)
+                for r in (self._rows or []) if r.get("exchange") == "未知")
+        if not n:
+            self.lbl_saved.setText("今天没有「未知」计数，不用清")
+            return
+        if QMessageBox.question(
+                self, "清掉「未知」计数",
+                f"今天有 {n} 笔报单 / 撤单记在「未知」桶里（合约认不出交易所）。\n"
+                "清掉之后这些笔数不再出现在额度表里，其它交易所的计数不受影响。\n"
+                "确定清掉？") != QMessageBox.Yes:
+            return
+        done = daylimit.clear_unknown()
+        got = daylimit.all_rows([str(r.get("account") or "") for r in (self._rows or [])])
+        self._rows = got
+        self._fill_table(got)
+        self.lbl_saved.setText(f"已清掉「未知」计数 {done} 笔")
+
+    def _save_limits(self) -> None:
+        """保存并**当场**把表里的上限列换掉 —— 只写文件不改表，用户会以为没生效。"""
+        d = riskguard.save({
+            "order": self.sp_order_lim.value(),
+            "cancel": self.sp_cancel_lim.value(),
+            "window_on": self.chk_win.isChecked(),
+            "window_sec": self.sp_win_sec.value(),
+            "window_orders": self.sp_win_order.value(),
+            "window_cancels": self.sp_win_cancel.value(),
+        })
+        t = getattr(self, "_t", None)
+        for i, r in enumerate(getattr(self, "_rows", [])):
+            r["order_limit"] = d["order"]
+            r["cancel_limit"] = d["cancel"]
+            if t is None or i >= t.rowCount():
+                continue
+            # 改文字而不是换 item：换 item 会把原来设好的对齐 / 颜色一起丢掉
+            for col, val in ((3, d["order"]), (5, d["cancel"])):
+                it = t.item(i, col)
+                if it is None:
+                    t.setItem(i, col, QTableWidgetItem(str(val)))
+                else:
+                    it.setText(str(val))
+        self.lbl_saved.setText(
+            f"已保存并生效：日内报单 {d['order']} / 撤单 {d['cancel']}；"
+            f"窗口 {d['window_sec']} 秒内报单 {d['window_orders']} / 撤单 "
+            f"{d['window_cancels']} 笔触发预警")
 
 
 def limit_rows_text(rows: list) -> tuple[str, bool]:
@@ -2690,6 +2809,13 @@ class PortfolioPage(QWidget):
         self._chase_hint(self._chase)
         self._monitor_hint()
         self.reload()
+
+        # 「日内额度」按钮要**不跑策略也自己更新**：手动下单同样计入额度
+        # （2026-12-14），不能等 `on_state` 才刷新 —— 那要等策略跑起来。
+        self._limit_timer = QTimer(self)
+        self._limit_timer.setInterval(3000)
+        self._limit_timer.timeout.connect(self._refresh_limit_btn)
+        self._limit_timer.start()
 
         self.ctl.snapshot.connect(self._on_snapshot)
         self.ctl.log.connect(self._on_log)
@@ -5557,31 +5683,7 @@ class PortfolioPage(QWidget):
                         item.setForeground(QColor(C_MUTED))
                     m.setItem(i, j, item)
 
-        rows: list = []
-        for k, v in self._snaps.items():
-            if not self._in_watch(k):
-                continue
-            rows.extend(v.get("limit_rows") or [])
-        self._limit_rows = rows
-        text, used = limit_rows_text(rows)
-        if text:
-            self.btn_limit.setText(text)
-            # 蓝底按钮上文字必须白 —— 内联的深色字（C_BAD/C_MUTED）压在全局
-            # QPushButton 蓝底上对比度很差（2026-11-30 用户）。用满时用红底
-            # 白字突出告警，平时维持蓝底白字；告警语义也已在文案「⚠…已满」里。
-            self.btn_limit.setStyleSheet(
-                f"background: {C_BAD if used else '#2563eb'}; color: #ffffff; "
-                f"font-size: 11px;")
-            detail = "\n".join(
-                f"{r.get('account', '')} · {r.get('exchange') or '未知'}："
-                f"报单 {r.get('orders', 0)}/{r.get('order_limit', 0)}，"
-                f"撤单 {r.get('cancels', 0)}/{r.get('cancel_limit', 0)}"
-                for r in rows) or "今天还没有报单 / 撤单记录。"
-            self.btn_limit.setToolTip(detail + "\n（点开看明细）")
-            self.btn_limit.setVisible(True)
-        else:
-            self.btn_limit.setText("")
-            self.btn_limit.setVisible(False)
+        self._refresh_limit_btn()
 
         aligning = sum(int(v.get("aligning") or 0) for k, v in self._snaps.items()
                        if self._in_watch(k))
@@ -6281,6 +6383,41 @@ class PortfolioPage(QWidget):
             return []
         return [str(x) for x in v if str(x or "").strip()]
 
+    def _refresh_limit_btn(self) -> None:
+        """「日内额度」按钮的文字 / 颜色 / 提示。
+
+        🔴 **永远显示**（2026-12-14 用户：「设置为总是显示，不是在启动策略之后
+        才显示」）。以前没拿到快照就 `setVisible(False)` —— 刚开界面、还没挂
+        策略时这枚按钮是消失的，用户根本发现不了这个功能。
+
+        数据也不再只取运行中的快照：直接读计数文件里的**全部账户**
+        （`daylimit.all_rows`），所以手动下过单、或者一笔都还没下的账户都在。
+        """
+        if not hasattr(self, "btn_limit"):
+            return
+        accs = [s.label() for s in getattr(self, "_accounts", [])]
+        try:
+            rows = daylimit.all_rows(accs) if accs else list(self._limit_rows or [])
+        except Exception:                # noqa: BLE001 - 读不到就用上一次的
+            rows = list(self._limit_rows or [])
+        self._limit_rows = rows
+        text, used = limit_rows_text(rows)
+        # 全零的时候别写成「GFEX 报单 0/1000」：一句「日内额度」就够，
+        # 有用量了才把「用得最满」的那条摆出来
+        busy = any(int(r.get("orders") or 0) or int(r.get("cancels") or 0)
+                   for r in rows)
+        self.btn_limit.setText(text if (text and busy) else "日内额度")
+        self.btn_limit.setStyleSheet(
+            f"background: {C_BAD if (used and busy) else '#2563eb'}; "
+            "color: #ffffff; font-size: 11px;")
+        detail = "\n".join(
+            f"{r.get('account', '')} · {r.get('exchange') or '未知'}："
+            f"报单 {r.get('orders', 0)}/{r.get('order_limit', 0)}，"
+            f"撤单 {r.get('cancels', 0)}/{r.get('cancel_limit', 0)}"
+            for r in rows) or "今天还没有报单 / 撤单记录。"
+        self.btn_limit.setToolTip(detail + "\n（点开看明细，也能改阈值）")
+        self.btn_limit.setVisible(True)
+
     def _in_watch(self, key: str) -> bool:
         """这个账户在不在监控范围里。空名单 = 全监控。"""
         return (not self._watch) or (key in self._watch)
@@ -6400,22 +6537,21 @@ class PortfolioPage(QWidget):
         dlg.exec()
 
     def _show_limits(self) -> None:
-        """「日内额度」弹窗：每个账户 × 每个交易所的报单 / 撤单用量。
+        """「日内额度」弹窗：每个账户 × 每个交易所的报单 / 撤单用量 + 阈值设置。
 
-        数据是**上一次快照**里的 `limit_rows`（0.4 秒一份，够新），不额外去读
-        文件 —— 这个按钮点开只是看数，没必要在报单主路径上再加 IO。
+        🔴 数据**从计数文件读全量**，不只取运行中的快照（2026-12-14 中信评测
+        报的 bug）：只手动下单、或刚登录还没挂策略的账户，以前在弹窗里根本
+        没有行 —— 用户锁了账户下了单，却找不到「这个账户的额度」。
         """
-        rows = list(self._limit_rows or [])
-        if not rows:
-            QMessageBox.information(
-                self, "日内额度",
-                "今天还没有报单 / 撤单记录。\n\n"
-                "额度按交易日清零：夜盘 20:00 起算下一个交易日。")
-            return
+        accs = [s.label() for s in getattr(self, "_accounts", [])]
+        if not accs:                     # 账户表还没读出来：退回快照里的账户名
+            accs = [str(r.get("account") or "") for r in (self._limit_rows or [])]
+        rows = daylimit.all_rows(accs)
         note = ("额度按交易日清零：夜盘 20:00 起算下一个交易日。"
                 "重启程序不清零 —— 交易所记的是账户当天真正发出去的笔数。\n"
                 "「未知」行是合约认不出交易所（或升级前的老计数）落下的兜底桶，"
-                "它不是某个交易所的额度。")
+                "它不是某个交易所的额度；「—」行是今天还没报单的账户。\n"
+                "手动下单和策略下单**都算**在同一份额度里。")
         LimitDialog(rows, note=note, parent=self).exec()
 
     def _pick_monitor(self) -> None:

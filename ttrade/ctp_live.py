@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from ttrade import barclock, ctp_channel, daylimit, hubreg, symbols_info
+from ttrade import barclock, ctp_channel, daylimit, hubreg, order_guard, symbols_info
 from ttrade import ctp_client as ctp_client_mod
 from ttrade.ctp_client import (
     ALIVE_STATUS,
@@ -65,12 +65,23 @@ _EX_MAP: dict[str, str] | None = None
 
 
 def _ctp_stamp(day: str, hms: str) -> str:
-    """CTP 的 `TradingDay` + `InsertTime` → `MM-DD HH:MM:SS`。
+    """CTP 的日期 + `InsertTime` → `MM-DD HH:MM:SS`。
 
-    `InsertTime` 只有 `HH:MM:SS`，跨夜盘就得靠 `TradingDay`（`YYYYMMDD`）补
-    日期；只有一个时给哪个算哪个，都没有返回空串。
+    `InsertTime` / `TradeTime` 只有 `HH:MM:SS`，要配一个日期才拼得出完整时间。
+    **只有一个时给哪个算哪个**，都没有返回空串。
     **绝不退化成返回委托说明** —— 那种「时间列里写着拒单理由」的样子，正是
     这一列原先的 bug。
+
+    🔴 **传进来的 `day` 必须是自然日**（`InsertDate` / `TradeDate`），
+    不是 `TradingDay`（2026-12-11 用户现场）。
+
+    我上一版在这里加了「HH >= 20 减一天」，是**错的方向**：`TradingDay` 是
+    交易日（周五夜盘那笔 = 下周一 12-14），减一天得到 12-13 —— **周日**，
+    比原来更离谱。截图里那批 `12-13 21:46:12` 就是这么来的。
+
+    用户要的口径很明确：「**显示自然日的实际委托和交易时间，不用变化交易日**」。
+    所以这里**不做任何日期换算**，拿到的日期原样用；日期从哪来由调用方保证
+    （`ctp_client` 已经把 `insert_date` / `trade_date` 读回来了）。
     """
     d = "".join(ch for ch in str(day or "") if ch.isdigit())
     t = str(hms or "").strip()
@@ -105,6 +116,8 @@ def _ctp_ns(day: str, hms: str) -> float:
 
         base = _dt.datetime(int(d[0:4]), int(d[4:6]), int(d[6:8]))
         hh, mm, ss = (t.split(":") + ["0", "0"])[:3]
+        # 🔴 日期原样用，**不做夜盘减一天**（理由见 `_ctp_stamp`）：
+        # 参数已经是自然日（`InsertDate` / `TradeDate`），再减就是错的。
         return base.replace(hour=int(hh or 0), minute=int(mm or 0),
                             second=int(float(ss or 0))).timestamp()
     except Exception:                       # noqa: BLE001
@@ -259,6 +272,19 @@ def main_contract(symbol: str, exchange: str = "") -> str:
 
 
 # ------------------------------------------------------------------ 配置装配
+
+
+def _tick_day(dt: str) -> str:
+    """`ActionDay UpdateTime`（`20261211 21:03:21` / `2026-12-11 21:03:21`）
+    → `2026-12-11`。认不出返回空串（界面按「不知道」处理）。
+
+    只给持仓框判「这个品种今天开盘了没」用，见 `_positions` 里 `tick_day`。
+    """
+    s = "".join(ch for ch in str(dt or "")[:10] if ch.isdigit() or ch == "-")
+    d = s.replace("-", "")
+    if len(d) >= 8 and d[:8].isdigit():
+        return f"{d[0:4]}-{d[4:6]}-{d[6:8]}"
+    return ""
 
 
 def split_today_his(p: dict, side: str, total: int) -> tuple[int, int]:
@@ -659,13 +685,49 @@ class CtpHub:
         # 每个盯盘合约「最后一笔交易时段内」的行情。收市后 CTP 还会推快照
         # （`volume` / `oi` 还在动），不冻结的话界面看着像还在交易
         self._watch_cache: dict[str, dict] = {}
+        # 日内报单 / 撤单计数（账户 × 交易所 × 交易日）。**手动下单也要数** ——
+        # 3.3.1.2 要的是「这个账户今天报了多少笔」，交易所眼里手动单和策略单
+        # 是一回事。以前只有策略侧（`strategy_runner` / `tqlive`）在数，交易页
+        # 手动下的单一条都没记，于是「日内额度」里根本没有这个账户的行。
+        self._limit = None
+
+    def _day_limit(self):
+        """本账户的日内计数器（懒建，键和策略侧同口径：`spec.label()`）。"""
+        if self._limit is None:
+            try:
+                from ttrade import daylimit
+
+                self._limit = daylimit.DayLimit(self._book_account_label())
+            except Exception:            # noqa: BLE001 - 数不了不能挡交易
+                return None
+        return self._limit
+
+    def _book_account_label(self) -> str:
+        """日内额度 / 委托台账里的账户键。
+
+        和 `strategy_runner`（`spec.label()`）、`tqlive` 用同一个写法，否则
+        同一个账户在「日内额度」里会裂成两行。`label()` 拼错时退回 `name`。
+        """
+        spec = getattr(self, "spec", None)
+        try:
+            lab = str(spec.label() or "") if spec is not None else ""
+        except Exception:                # noqa: BLE001
+            lab = ""
+        return lab or str(getattr(spec, "name", "") or "default")
 
     # ---- 柜台适配（融航覆盖这四个） ----
 
     def check_deps(self) -> None:
         # 绑一次比「查 import 成功没有」更实在：DLL 加载失败、通道被占用
         # 都会在这里就报出来，而不是等 start() 里半路炸
-        if not ctp_client_mod.bind_channel("ctp"):
+        #
+        # 预设可能**硬绑了别的运行时**（`citics_eval` → ctp651，6.5.1 柜台
+        # 只认 6.5.1 的 API）。这里已经拿得到 spec，就按它判 —— 否则机器上
+        # 没装系统那份 openctp-ctp 时，连评测柜台也会被这条检查挡掉。
+        spec = getattr(self, "spec", None)
+        kind = ctp_client_mod.channel_for_preset(
+            getattr(spec, "ctp_preset", "") or "") or "ctp"
+        if not ctp_client_mod.bind_channel(kind):
             raise CtpError(
                 f"用不了 CTP（{ctp_client_mod.CTP_IMPORT_ERROR}）"
                 "。装法：pip install openctp-ctp")
@@ -1437,6 +1499,14 @@ class CtpHub:
                 "position_profit": day,
                 "margin": float(p.get("margin") or 0.0),
                 "last_price": 0.0,
+                # 🔴 这个合约**最新 tick 属于哪个交易日**（2026-12-11 用户）：
+                # 持仓框要判「这个品种今天开盘了没」—— 没夜盘的 IC / IM 在
+                # 21:00 之后还停在今天 15:00 那根，当日盈亏该写 0，而不是拿
+                # 今天一整天的浮动当「当日」。
+                # `tick["datetime"]` 是 `ActionDay UpdateTime`（`YYYYMMDD HH:MM:SS`），
+                # 取前 8 位换成 `YYYY-MM-DD`；没 tick 就留空（界面按「不知道」处理，
+                # 不改柜台值）。
+                "tick_day": _tick_day(tick.get("datetime")),
                 # 「昨收盘权益」口径要用（2026-12-09 用户）：
                 # 昨结算价（柜台 PosiSettlementPrice）+ 合约乘数，界面据此把
                 # 「昨收 → 昨结算」那段价差从昨结算权益里补回去。
@@ -1459,10 +1529,22 @@ class CtpHub:
             status = str(o.get("status") or "")
             vol = int(o.get("volume") or 0)
             traded = int(o.get("traded") or 0)
-            day = str(o.get("trading_day") or "")
+            # 🔴 日期**只认自然日** `InsertDate`，`TradingDay` 一概不用（2026-12-11 用户：
+            # 「tradingday不用作为兜底，就应该是自然日」）。
+            # `TradingDay` 是交易日 —— 周五夜盘那笔是**下周一 12-14**，界面上就
+            # 成了「12-14 21:46」，甚至（我更早一版多减了一天）跑到周日 12-13，
+            # 一个根本不交易的日子。拿它当兜底只会把错误重新引回来。
+            # 拿不到 `InsertDate` 就**只显示时:分:秒**，不猜日期。
+            day = str(o.get("insert_date") or "")
             hms = str(o.get("insert_time") or "")
             pairs.append((_ctp_ts(day, hms), {
                 "order_id": o.get("order_sys_id") or o.get("order_ref") or oid,
+                # OrderRef 单独留一份：`order_id` 拿到 OrderSysID 后就换值了，
+                # 而「来源」列是按 OrderRef 记的（见 `_remember_source`）
+                "order_ref": str(o.get("order_ref") or ""),
+                # 每行都带账户名：`_order_source()` 靠它找 orderbook 的键，
+                # 而 CTP 的委托行原来没有这一列 ⇒ 来源永远查不到
+                "account": self._book_account(),
                 "symbol": str(o.get("instrument") or ""),
                 "direction": {"0": "BUY", "1": "SELL"}.get(str(o.get("direction")), str(o.get("direction") or "")),
                 "offset": {"0": "OPEN", "1": "CLOSE", "3": "CLOSETODAY",
@@ -1476,9 +1558,9 @@ class CtpHub:
                 # 只给「已撤单」等于什么都没说 —— 用户没法判断是价格错了还是权限不够
                 "last_msg": str(o.get("msg") or status),
                 # 「时间」列。**这一列曾经错成显示 `msg`**（委托说明），因为
-                # `ctp_client` 那时根本没读 InsertTime。现在两个字段都落下来了：
-                # InsertTime 只有 HH:MM:SS，要配 TradingDay 才拼得出跨夜的
-                # 「MM-DD HH:MM:SS」
+                # `ctp_client` 那时根本没读 InsertTime。现在字段都落下来了：
+                # InsertTime 只有 HH:MM:SS，要配 **InsertDate** 才拼得出
+                # 「MM-DD HH:MM:SS」。
                 #
                 # 🔴 排序键必须落真值（2026-12-11）：原来是硬写的 `0.0`，界面按它
                 # 排序 ⇒ 全是 0 ⇒ 退化成字典顺序 ⇒ 夜盘那笔跑到日盘前面。
@@ -1514,10 +1596,16 @@ class CtpHub:
                     str(t.get("offset")), str(t.get("offset") or "")),
                 "price": float(t.get("price") or 0.0),
                 "volume": int(t.get("volume") or 0),
-                # 🔴 同上：排序键要真值，否则夜盘成交排到日盘前面
-                "trade_date_time": _ctp_ns(str(t.get("trading_day") or ""),
+                # 🔴 日期**只认自然日** `TradeDate`，不用 `TradingDay`（2026-12-11 用户）。
+                # 拿不到就只显示时:分:秒，不猜（理由同委托那边）。
+                "trade_date_time": _ctp_ns(str(t.get("trade_date") or ""),
                                            str(t.get("time") or "")),
-                "time": str(t.get("time") or ""),
+                # 🔴 显示列也必须是「MM-DD HH:MM:SS」（2026-12-11 用户截图）：
+                # 这里原来直接透 `t["time"]`，而 CTP 的成交时间只有 `HH:MM:SS`，
+                # 于是成交框那一列是「21:03:21」—— 和委托框对不上。
+                # 现在两边同一个函数，口径一致。
+                "time": _ctp_stamp(str(t.get("trade_date") or ""),
+                                   str(t.get("time") or "")),
             })
         # 内部排序也按绝对时间戳（原来按 `MM-DD HH:MM:SS` 字符串，跨月会错：
         # 01-05 会排到 12-28 前面，因为缺年份）
@@ -1559,38 +1647,122 @@ class CtpHub:
     # ---- 写 ----
 
     def place(self, symbol: str, direction: str, offset: str, volume: int,
-              limit_price: float | None = None, account: str = "") -> str:
+              limit_price: float | None = None, account: str = "",
+              source: str = "") -> str:
         """下单。`limit_price` 给 None / 0 就发**市价单**（2026-11-23）。
 
         以前这里抛「只收限价单」，界面上市价那个勾对 CTP / 融航账户直接禁掉。
         🔴 用户现在的口径：「ctp 和融航的下单，现在所有交易所应该都支持市价单了，
         上期所和能源所在 2026 年 7 月 6 日也开放支持市价单了」。所以放开：
         市价单不需要按最小变动价位对齐（价格字段本来就是 0），也不做 tick 校验。
+
+        🔴 `source` 是 GUI 的 `LiveHub.place()` / `LiveSession.place()` 一路传下来的
+        （委托表「来源」列：策略名 / 手动下单 / 一键对齐）。**签名必须收下**，否则
+        界面上每笔 CTP 下单都只得到
+        `TypeError: CtpHub.place() got an unexpected keyword argument 'source'`
+        —— 2026-12-14 中信评测首次实盘下单就撞上。天勤那边 `tqlive.place()` 一直
+        有这个参数，只有 CTP / 融航这条链漏了。
         """
         if self.trader is None:
             raise CtpError("还没连接")
+        # ---- 下单闸门（3.3.3.1 / 3.5 / 3.3.4.2）----
+        # 顺序有讲究：先锁账户（锁了就没必要再校验参数），再查合约字符，
+        # 再查手数，最后才是价格（tick 要等合约信息拿到）。
+        acct = str(account or self._book_account())
+        if order_guard.is_locked(acct):
+            raise CtpError(
+                f"账户「{acct}」已锁定交易权限，禁止下单（到账户表解锁后再试）")
+        bad = order_guard.check_contract(symbol)
+        if bad:
+            raise CtpError(bad)
         ins = ctp_instrument(symbol)
         if not ins:
             raise CtpError("合约代码为空")
+        bad = order_guard.check_lot(ins, volume)
+        if bad:
+            raise CtpError(bad)
         try:
             px = float(limit_price)
         except (TypeError, ValueError):
             px = float("nan")
-        if not (px > 0):                 # None / 0 / NaN 一律按市价
-            # 报单会让查询轮转让开一拍，见 `_last_order_ts`
-            self._last_order_ts = time.monotonic()
-            return self.trader.place(ins, direction, offset, 0.0, int(volume),
-                                     market=True)
-        # 价格按最小变动价位对齐，否则柜台拒单理由是「价格不是最小变动价位整数倍」
-        tick = 0.0
-        info = self.trader.instruments.get(ins)
-        if info:
-            tick = float(info.get("tick") or 0.0)
+        market = not (px > 0)            # None / 0 / NaN 一律按市价
         price = px
-        if tick > 0:
-            price = round(round(price / tick) * tick, 8)
-        self._last_order_ts = time.monotonic()
-        return self.trader.place(ins, direction, offset, price, int(volume))
+        if not market:
+            tick = 0.0
+            info = self.trader.instruments.get(ins)
+            if info:
+                tick = float(info.get("tick") or 0.0)
+            if tick > 0:
+                err = order_guard.price_error(px, tick)
+                if err:
+                    # 手动下单**严格拒绝**（3.3.3.1 要的就是「提示并拒绝」的截图）；
+                    # 策略自动下单默认对齐后照发，只记一条警告 —— 否则改了价格
+                    # 精度就会让自动策略整段不下单（比拒单危险得多）。
+                    manual = str(source or "") == "手动下单"
+                    if manual or not order_guard.config().get("align_strategy_price"):
+                        raise CtpError(err + "（改成整数倍，或勾「市价」直接下）")
+                    price = order_guard.align_price(px, tick)
+                    try:
+                        from ttrade import eventlog
+
+                        eventlog.emit(
+                            "error",
+                            f"价格已对齐 · {ins} {px:g} → {price:g}"
+                            f"（最小变动 {tick:g}，来源={source or '策略'}）")
+                    except Exception:    # noqa: BLE001
+                        pass
+        # 日内报单笔数（3.3.1.2）：**发报文之前**就 +1（和策略侧同口径，见
+        # `strategy_runner._send`），万一抛异常也认这一笔 —— 报文可能已到柜台。
+        # 放在本地校验**之后**：本地就拒掉的错单不该吃掉额度。
+        # 用尽就拒发，否则等于替用户去撞交易所的限制。
+        ex = ""
+        try:
+            ex = str(self.trader.exchange_of(ins) or "")
+        except Exception:                # noqa: BLE001
+            ex = ""
+        if not ex:                       # 兜底：品种表解析（裸代码 rb2701 → SHFE）
+            try:
+                from ttrade import symbols_info
+
+                ex = symbols_info.exchange_of(ins)
+            except Exception:            # noqa: BLE001
+                ex = ""
+        lim = self._day_limit()
+        if lim is not None and not lim.order(ex):
+            from ttrade import daylimit
+
+            raise CtpError(
+                f"「{ex or '未知'}」今日报单已达 {daylimit.order_limit()} 次上限，"
+                "不能再发（再发会被交易所限制交易）；到「日内额度」里看明细")
+        self._last_order_ts = time.monotonic()   # 让查询轮转让开一拍
+        if market:
+            ref = self.trader.place(ins, direction, offset, 0.0, int(volume),
+                                    market=True)
+        else:
+            ref = self.trader.place(ins, direction, offset, price, int(volume))
+        self._remember_source(account, ref, source)
+        return ref
+
+    def _book_account(self) -> str:
+        """orderbook 用的账户键（和天勤 `_book_account()` 同口径：账户名）。"""
+        return str(getattr(self.spec, "name", "") or "default")
+
+    def _remember_source(self, account: str, ref: str, source: str) -> None:
+        """把「这笔单是谁发的」记给委托表。失败不影响下单本身。
+
+        键用 `OrderRef`（place 的返回值）。委托行的 `order_id` 是
+        `OrderSysID or OrderRef` —— 柜台回报到达后才补上 OrderSysID，所以
+        `gui/trade_page._order_source()` 查不到时会再拿 `order_ref` 兜一次。
+        """
+        if not source or not ref:
+            return
+        try:
+            from ttrade import orderbook
+
+            orderbook.remember(account or self._book_account(), str(ref),
+                               str(source))
+        except Exception:                # noqa: BLE001
+            pass
 
     def cancel(self, order_id: str, account: str = "") -> None:
         if self.trader is None:
@@ -1610,6 +1782,27 @@ class CtpHub:
                 f"找不到委托 {oid}：柜台没有这笔单的任何回包 —— "
                 "要么报单没进柜台，要么委托回报没回来")
         self._last_order_ts = time.monotonic()
+        # 日内撤单笔数（3.3.1.2）：手动撤单同样计入，口径同策略侧
+        ins_c = str(target.get("instrument") or target.get("symbol") or "")
+        ex = ""
+        try:
+            ex = str(self.trader.exchange_of(ins_c) or "")
+        except Exception:                # noqa: BLE001
+            ex = ""
+        if not ex:                       # 兜底：裸代码按品种表解析
+            try:
+                from ttrade import symbols_info
+
+                ex = symbols_info.exchange_of(ins_c)
+            except Exception:            # noqa: BLE001
+                ex = ""
+        lim = self._day_limit()
+        if lim is not None and not lim.cancel(ex):
+            from ttrade import daylimit
+
+            raise CtpError(
+                f"「{ex or '未知'}」今日撤单已达 {daylimit.cancel_limit()} 次上限，"
+                "不能再撤（再撤会被交易所限制交易）")
         self.trader.cancel(
             str(target.get("instrument") or ""),
             order_sys_id=str(target.get("order_sys_id") or ""),

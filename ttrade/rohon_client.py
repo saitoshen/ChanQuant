@@ -141,6 +141,59 @@ from .ctp_client import _STATUS as STATUS_TEXT  # noqa: E402
 _MAXF = sys.float_info.max
 
 
+def _rohon_stamp(data, *keys) -> str:
+    """融航的时间 → `MM-DD HH:MM:SS`（2026-12-11 用户：「有些成交记录只有时间，
+    没有日期」）。
+
+    融航回包里的时间字段不统一：有的带完整日期（`20261211 09:30:00` 或
+    `2026-12-11 09:30:00`），有的只有 `09:30:00`（夜盘还会是 `21:05:12`）。
+    只有时间的时候必须补日期，否则：
+      · 表里看着像「今天」的，其实是夜盘那天；
+      · 排序按字符串比 ⇒ 夜盘的 `21:xx` 会排到日盘 `09:xx` **前面**（用户
+        2026-12-11 报的「有些账户把夜盘的排序放在最前头」就是这么来的）。
+
+    补日期用 `TradingDay`（融航和 CTP 一样按交易日给）：夜盘 21:00 属于
+    **下一个**交易日，所以「时刻 ≥ 20:00 而交易日是明天」时要减一天才是自然日。
+    拿不到 `TradingDay` 就用今天。
+
+    `keys` 按顺序找第一个非空字段（不同回调字段名不一样）。都空返回空串 ——
+    绝不拿「现在」冒充成交时刻。
+    """
+    import datetime as _dt
+
+    raw = ""
+    for k in keys:
+        raw = _s(data.get(k)) if data else ""
+        if raw.strip():
+            break
+    raw = raw.strip()
+    if not raw:
+        return ""
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    # ① 带日期：8 位以上数字打头
+    if len(digits) >= 14:
+        return f"{digits[4:6]}-{digits[6:8]} {digits[8:10]}:{digits[10:12]}:{digits[12:14]}"
+    if len(digits) >= 8 and len(raw) > 10:
+        return f"{digits[4:6]}-{digits[6:8]} {digits[8:10]}:{digits[10:12]}:{digits[12:14]}" \
+            if len(digits) >= 14 else raw
+    # ② 只有时间：HH:MM:SS / HHMMSS
+    if len(digits) >= 6:
+        hh, mm, ss = digits[0:2], digits[2:4], digits[4:6]
+    else:
+        return raw
+    # 交易日（YYYYMMDD）
+    td = "".join(ch for ch in _s(data.get("TradingDay")) if ch.isdigit())
+    try:
+        day = (_dt.date(int(td[0:4]), int(td[4:6]), int(td[6:8]))
+               if len(td) >= 8 else _dt.date.today())
+    except Exception:                       # noqa: BLE001
+        day = _dt.date.today()
+    # 夜盘 20:00 以后属于「下一个交易日」⇒ 自然日要退一天才是真正的日历日
+    if int(hh) >= 20:
+        day = day - _dt.timedelta(days=1)
+    return f"{day:%m-%d} {hh}:{mm}:{ss}"
+
+
 def _s(v) -> str:
     if v is None:
         return ""
@@ -795,6 +848,16 @@ def _make_td(outer: RohonTraderClient):
                 "traded": int(_f(data.get("VolumeTraded"))),
                 "status": STATUS_TEXT.get(status, "未知"),
                 "msg": _s(data.get("StatusMsg")),
+                # 🔴 委托行原来**根本没有时间字段** ⇒ 界面上「时间」列整列是空
+                # （2026-12-11）。补上，格式化口径和成交行同一个函数。
+                "time": _rohon_stamp(data, "InsertTime", "OrderTime",
+                                     "InsertDateTime", "TradeTime"),
+                # 🔴 CtpHub._orders() 靠 `insert_date` + `insert_time` 拼「时间」列。
+                # **`insert_date` 必须是自然日**（`InsertDate` / `OrderDate`），
+                # 不能用 `TradingDay`（2026-12-11 用户：「tradingday不用作为兜底，
+                # 就应该是自然日」）。融航回报里两个字段名都见过。
+                "insert_date": _s(data.get("InsertDate")) or _s(data.get("OrderDate")),
+                "insert_time": _s(data.get("InsertTime")) or _s(data.get("OrderTime")),
             }
             with outer._lock:
                 outer.orders[key] = row
@@ -813,7 +876,13 @@ def _make_td(outer: RohonTraderClient):
                 "offset": OFFSET_ROHON2VT.get(_s(data.get("OffsetFlag")), ""),
                 "price": _f(data.get("Price")),
                 "volume": int(_f(data.get("Volume"))),
-                "time": _s(data.get("TradeTime")),
+                # 🔴 只有时间没有日期的那个 bug：`_s(TradeTime)` 原样搬进表里，
+                # 融航有些回报只给 `09:30:00`，界面上就没有日期（2026-12-11）
+                "time": _rohon_stamp(data, "TradeTime", "TradeDateTime"),
+                # 同上：CtpHub._trades() 靠 `trade_date` + `time` 拼绝对时间。
+                # **自然日**（`TradeDate`），不用 `TradingDay`。
+                "trade_date": _s(data.get("TradeDate")),
+                "insert_time": _s(data.get("TradeTime")),
             }
             with outer._lock:
                 outer.trades[tid] = row

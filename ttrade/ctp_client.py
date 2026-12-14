@@ -132,7 +132,30 @@ PRESETS = {
         "app_id": "client_ctp",
         "auth_code": "0000000000000000",
     },
+    #: 中信期货评测柜台（2026-12-14 用户提供，联通线路）。
+    #:
+    #: 🔴 这个柜台是 **CTP 6.5.1**，必须配 6.5.1 的运行时（channel=ctp651）。
+    #: 用系统那份 6.7.2 的 pyd 去连，ReqAuthenticate 发出去柜台不认、一个回调
+    #: 都不回，界面只显示「登录超时（20 秒）」—— 2026-12-14 用官方 6.5.1 demo
+    #: 在同一地址同一账号上一次登录成功，确认根因是 API 版本，不是网络/账号。
+    #:
+    #: 电信线路：101.226.254.149（交易 53205 / 行情 53213）。
+    #: ⚠️ AppID / AuthCode 是评测环境凭证，换生产柜台要改成期货公司分配的。
+    "citics_eval": {
+        "label": "中信期货评测（CTP 6.5.1 仿真）",
+        "md_front": "tcp://140.206.167.53:53213",
+        "td_front": "tcp://140.206.167.53:53205",
+        "broker_id": "66666",
+        "app_id": "client_chanquant_3.8.0",
+        "auth_code": "MUCQUYOCT1V4RCST",
+        "channel": "ctp651",
+    },
 }
+
+
+def channel_for_preset(preset: str) -> str:
+    """预设指定的 CTP 运行时；空串 = 跟随 `CtpConfig.channel` 默认（系统那份）。"""
+    return (PRESETS.get(preset) or {}).get("channel", "") or ""
 
 
 #: 结算确认失败后隔多久重发（秒）。收盘后的结算窗口里，柜台常回
@@ -152,15 +175,35 @@ class CtpConfig:
     broker_id: str = "9999"
     user_id: str = ""
     password: str = ""
-    app_id: str = "simnow_client_test"
-    auth_code: str = "0000000000000000"
+    #: 🔴 默认**空串**，由预设补（`fill_preset`）。原来这里写死 SimNow 那对
+    #: `simnow_client_test` / 16 个 0，看着像「无害的默认值」，实际是个陷阱：
+    #: 选了别的柜台（中信评测 66666 / client_chanquant_3.8.0）但没手填 AppID 时，
+    #: `fill_preset` 只在**空**时补预设 ⇒ 带着 SimNow 的凭证去认证 ⇒ 柜台回
+    #: `[63] CTP:客户端认证失败`，界面只说「认证失败」，完全指不到 AppID 头上
+    #: （2026-12-14 中信评测实测）。空串才能让预设真正生效。
+    app_id: str = ""
+    auth_code: str = ""
     #: 走哪套 CTP 运行时：`ctp` = 系统装的 openctp-ctp；`rohon` = 融航那套
     #: （vendored 6.7.2.8 + 融航 dll）。一个进程只能用一个，见 ctp_channel
     channel: str = "ctp"
 
     def fill_preset(self) -> "CtpConfig":
-        """没填前置地址时按预设补齐。手填过的字段不覆盖。"""
+        """没填前置地址时按预设补齐。手填过的字段不覆盖。
+
+        例外：预设带 `channel`（柜台硬绑了运行时，如中信评测 → ctp651）时，
+        这是一整套柜台凭证 —— **地址 / BrokerID / AppID / AuthCode 一律跟预设走**。
+        不再按「空了才补」：`broker_id` 默认 9999、`app_id` 曾是 SimNow 的，
+        那些默认值不空，会让「选了评测柜台」带着 SimNow 的经纪商代码和凭证去
+        认证，柜台回 `[63] 客户端认证失败`（2026-12-14 实测）。
+        """
         p = PRESETS.get(self.preset) or PRESETS["simnow_7x24"]
+        ch = p.get("channel", "")
+        if ch:
+            for k in ("md_front", "td_front", "broker_id", "app_id", "auth_code"):
+                if p.get(k):
+                    setattr(self, k, p[k])
+            self.channel = ch
+            return self
         if not self.md_front:
             self.md_front = p["md_front"]
         if not self.td_front:
@@ -232,6 +275,16 @@ def _err(pRspInfo) -> str:
         return ""
 
 
+def _ev(kind: str, text: str) -> None:
+    """记一条事件（交易 / 系统 / 监测 / 错误）。写盘失败绝不影响下单。"""
+    try:
+        from ttrade import eventlog
+
+        eventlog.emit(kind, text)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 #: 委托行情 / 状态等的映射**只写一份**。`OnRtnOrder`（增量回报）和
 #: `OnRspQryOrder`（登录后补查当日全部委托）拿到的是同一种
 #: `CThostFtdcOrderField`，字段映射写两遍必然只会改一份 —— 而这里改漏的
@@ -242,10 +295,17 @@ _ORDER_FIELDS = {
     "instrument": "InstrumentID",
     "direction": "Direction",
     "offset": "CombOffsetFlag",
-    # 报单时间：InsertTime 只有 HH:MM:SS，配 TradingDay(YYYYMMDD) 才能拼出
-    # 跨日的 MM-DD HH:MM:SS；缺一个就只能显示半截
+    # 报单时间：InsertTime 只有 HH:MM:SS，要配一个日期才拼得出 MM-DD HH:MM:SS。
+    #
+    # 🔴 **日期必须用 `InsertDate`（自然日），不是 `TradingDay`**（2026-12-11 用户）：
+    # CTP 的 `TradingDay` 是**交易日** —— 周五夜盘 21:00 那笔的 `TradingDay`
+    # 是**下周一**。拿它拼时间，界面上就成了「12-13 21:46:12」，而 12-13 是
+    # **周日、根本不交易**，用户一眼就看出不对。
+    # 用户原话：「明确这边就显示自然日的实际委托和交易时间，不用变化交易日」。
+    # `InsertDate` 是柜台收到报单的自然日期，正是要的。
     "insert_time": "InsertTime",
-    "trading_day": "TradingDay",
+    "insert_date": "InsertDate",
+    "trading_day": "TradingDay",        # 只当兜底（老柜台可能不给 InsertDate）
 }
 
 _TRADE_FIELDS = {
@@ -255,6 +315,8 @@ _TRADE_FIELDS = {
     "direction": "Direction",
     "offset": "OffsetFlag",
     "time": "TradeTime",
+    # 同上：`TradeDate`（自然日）优先，`TradingDay` 只兜底
+    "trade_date": "TradeDate",
     "trading_day": "TradingDay",
 }
 
@@ -1011,6 +1073,17 @@ class TraderClient(_ChannelApi):
         n = self._send("报单", lambda a: a.ReqOrderInsert(req, self._next_req()))
         if n:
             raise CtpError("报单没发出去：" + _req_why(n))
+        try:
+            from ttrade import eventlog
+
+            eventlog.emit(
+                "trade",
+                f"报单已发 · 账户={self.cfg.user_id} · {instrument} "
+                f"{direction} {offset} {int(volume)}手 "
+                f"{'市价' if market else '限价 %.4f' % float(px)}"
+                f" · ExchangeID={ex} · OrderRef={ref}")
+        except Exception:                # noqa: BLE001
+            pass
         return ref
 
     def cancel(self, instrument: str, order_sys_id: str = "", order_ref: str = "") -> None:
@@ -1035,6 +1108,15 @@ class TraderClient(_ChannelApi):
         n = self._send("撤单", lambda a: a.ReqOrderAction(req, self._next_req()))
         if n:
             raise CtpError("撤单没发出去：" + _req_why(n))
+        try:
+            from ttrade import eventlog
+
+            eventlog.emit(
+                "trade",
+                f"撤单已发 · 账户={self.cfg.user_id} · {instrument}"
+                f" · {'OrderSysID=' + str(order_sys_id) if order_sys_id else 'OrderRef=' + str(order_ref)}")
+        except Exception:                # noqa: BLE001
+            pass
 
     # ---- 查询 ----
 
@@ -1190,6 +1272,18 @@ class TraderClient(_ChannelApi):
             self._req = getattr(self, "_req", 0) + 1
             return self._req
 
+    def exchange_of(self, instrument: str) -> str:
+        """合约 → 交易所（认不出返回空串）。**公开入口**。
+
+        日内额度要按交易所分开数（3.3.1.2），而报单前必须先把交易所解析出来
+        才数得到 —— 直接调 `_exchange_of` 也行，但那是私有名，外面用等于把
+        内部实现焊死；这里给它一个名字。
+        """
+        try:
+            return str(self._exchange_of(instrument) or "")
+        except Exception:                # noqa: BLE001 - 解析失败按「未知」桶走
+            return ""
+
     def _exchange_of(self, instrument: str) -> str:
         """合约 → 交易所。按「查表 → 外部解析器 → 品种前缀猜」三级兜底。
 
@@ -1259,6 +1353,18 @@ class TraderClient(_ChannelApi):
                     # —— `start()` 还没把句柄挂上（Init 是异步的），或者 `stop()`
                     # 已经把它收走（这正是 #202「融航认证请求失败」之外的另一半）
                     outer._send("认证", lambda a: a.ReqAuthenticate(req, outer._next_req()))
+                    # 穿透式留痕（2026-12-14 中信期货要求截图）：这条给出「连上
+                    # 前置」的时刻，配合后面认通过/登录成功三条就能看到完整时间线
+                    try:
+                        from ttrade import audit
+
+                        audit.emit(
+                            f"CTP 连上前置 · 交易前置={outer.cfg.td_front}"
+                            f" · BrokerID={outer.cfg.broker_id}"
+                            f" · 投资者={outer.cfg.user_id}"
+                            f" · 开始 AppID 认证（AppID={outer.cfg.app_id}）")
+                    except Exception:    # noqa: BLE001
+                        pass
                 except Exception as exc:  # noqa: BLE001
                     outer.last_error = f"认证请求失败：{exc}"
 
@@ -1267,12 +1373,49 @@ class TraderClient(_ChannelApi):
                 outer.connected.clear()
                 outer.logged_in.clear()
                 outer.settled.clear()
+                # 3.3.1.1「连接异常」的留痕：三态文字下一拍就会被覆盖，
+                # 只有事件日志能证明「确实断过、几点断的、原因码是多少」
+                try:
+                    from ttrade import eventlog
+
+                    eventlog.emit(
+                        "monitor",
+                        f"CTP 连接异常：交易前置断开（{nReason}）"
+                        f" · 前置={outer.cfg.td_front}"
+                        f" · 投资者={outer.cfg.user_id}")
+                except Exception:        # noqa: BLE001
+                    pass
 
             def OnRspAuthenticate(self, pRspAuthenticateField, pRspInfo, nRequestID, bIsLast):  # noqa: N802
                 err = _err(pRspInfo)
                 if err:
                     outer.last_error = f"认证失败：{err}"
+                    try:
+                        from ttrade import audit
+
+                        audit.emit(
+                            f"CTP 认证失败 · AppID={outer.cfg.app_id}"
+                            f" · BrokerID={outer.cfg.broker_id}"
+                            f" · 投资者={outer.cfg.user_id} · {err}")
+                    except Exception:    # noqa: BLE001
+                        pass
                     return
+                # 认证通过这一刻就是穿透式留痕的关键行：AppID + 柜台回执原文
+                try:
+                    from ttrade import audit
+
+                    _eid = int(getattr(pRspInfo, "ErrorID", 0) or 0) \
+                        if pRspInfo is not None else 0
+                    _msg = _s(getattr(pRspInfo, "ErrorMsg", "")) \
+                        if pRspInfo is not None else ""
+                    audit.emit(
+                        f"CTP 穿透式认证通过 · AppID={outer.cfg.app_id}"
+                        f" · BrokerID={outer.cfg.broker_id}"
+                        f" · 投资者={outer.cfg.user_id}"
+                        f" · 交易前置={outer.cfg.td_front}"
+                        f" · 柜台回执={_msg or '正确'}(ErrorID={_eid})")
+                except Exception:        # noqa: BLE001
+                    pass
                 try:
                     req = outer._td.CThostFtdcReqUserLoginField()
                     req.BrokerID = outer.cfg.broker_id
@@ -1294,6 +1437,18 @@ class TraderClient(_ChannelApi):
                 if day:
                     outer.trading_day = day
                 outer.logged_in.set()
+                # 登录成功那一刻的柜台身份（交易日 / FrontID / SessionID）
+                try:
+                    from ttrade import audit
+
+                    audit.emit(
+                        f"CTP 登录成功 · 投资者={outer.cfg.user_id}"
+                        f" · 交易日={day or '-'}"
+                        f" · FrontID={outer.front_id}"
+                        f" · SessionID={outer.session_id}"
+                        f" · 交易前置={outer.cfg.td_front}")
+                except Exception:        # noqa: BLE001
+                    pass
                 # 重新登录（断线重连）之后结算确认要**再来一遍**：清掉旧标志，
                 # 结论一律以柜台的确认回包为准
                 outer.settled.clear()
@@ -1318,6 +1473,14 @@ class TraderClient(_ChannelApi):
                     outer.trading_day = day
                 outer.last_error = ""
                 outer.settled.set()
+                # 结算确认完成 = 真正「可以下单」的时刻，放进同一条时间线
+                try:
+                    from ttrade import audit
+
+                    audit.emit(
+                        f"CTP 结算确认完成 · 交易日={day or outer.trading_day or '-'}")
+                except Exception:        # noqa: BLE001
+                    pass
 
             # ---- 报单 / 成交 ----
 
@@ -1343,6 +1506,10 @@ class TraderClient(_ChannelApi):
                     }
                 if err:
                     outer.last_error = f"下单被拒：{err}"
+                    _ev("error",
+                        f"报单被拒 · 账户={outer.cfg.user_id}"
+                        f" · {_s(getattr(pInputOrder, 'InstrumentID', ''))}"
+                        f" · OrderRef={ref} · 柜台原因={err}")
 
             def OnRtnOrder(self, pOrder):  # noqa: N802
                 row = _order_row(pOrder)
@@ -1362,6 +1529,10 @@ class TraderClient(_ChannelApi):
                 err = _err(pRspInfo)
                 if err:
                     outer.last_error = f"撤单失败：{err}"
+                    _ev("error",
+                        f"撤单被拒 · 账户={outer.cfg.user_id}"
+                        f" · {_s(getattr(pInputOrderAction, 'InstrumentID', ''))}"
+                        f" · 柜台原因={err}")
                     return
                 ref = _s(getattr(pInputOrderAction, "OrderRef", ""))
                 with outer._lock:
@@ -1373,11 +1544,18 @@ class TraderClient(_ChannelApi):
                 err = _err(pRspInfo)
                 if err:
                     outer.last_error = f"报单错误：{err}"
+                    _ev("error",
+                        f"报单错误 · 账户={outer.cfg.user_id}"
+                        f" · OrderRef={_s(getattr(pInputOrder, 'OrderRef', ''))}"
+                        f" · 柜台原因={err}")
 
             def OnErrRtnOrderAction(self, pOrderAction, pRspInfo):  # noqa: N802
                 err = _err(pRspInfo)
                 if err:
                     outer.last_error = f"撤单错误：{err}"
+                    _ev("error",
+                        f"撤单错误 · 账户={outer.cfg.user_id}"
+                        f" · 柜台原因={err}")
 
             # ---- 查询回报 ----
 

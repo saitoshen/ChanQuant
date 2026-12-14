@@ -22,6 +22,12 @@ if not getattr(sys, "frozen", False):
         sys.path.insert(0, _ROOT)
 
 if "--selftest" in sys.argv:
+    # 自检会把真实下单 / 撤单 / 报错路径跑一遍，而那些都会写事件日志。
+    # 落盘目录是**真实用户目录**，于是「交易日志」里混进 `账户=` 空的
+    # `rb2601 BUY OPEN 1手` 和「价格已对齐 · 来源=策略」—— 正是中信要截图
+    # 的那两个文件。自检只写内存、不落盘（`eventlog` 里看这个环境变量）。
+    os.environ["CHANQUANT_NO_EVENTLOG"] = "1"
+
     from ttrade.selftest import run as run_selftest
 
     _code = run_selftest()
