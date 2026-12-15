@@ -496,7 +496,11 @@ def update(api, start: date | None = None, end: date | None = None,
     indicators = load_indicators()
     ids = sorted(indicators)
     start = start or DEFAULT_START
-    end = end or date.today()
+    if end is None:
+        # 终点统一到最新交易日（日线类：收盘前当天读数还没出，目标日退回上一交易日）
+        from .updater import latest_day
+
+        end = latest_day(closed_only=True)
 
     stats = {"ids": len(ids), "rows": 0, "batches": 0,
              "failed": 0, "start": start, "end": end,

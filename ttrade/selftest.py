@@ -14059,6 +14059,8 @@ def _run() -> tuple[bool, list[str]]:
                 _bad.append("定时没有强制三周期")
             if "contracts = True" not in _st or "options = True" not in _st:
                 _bad.append("定时没有强制真实合约/期权")
+            if "edb = True" not in _st:
+                _bad.append("定时没有强制补基本面 EDB")
             if "_checked_periods()" not in _st:
                 _bad.append("手动没按勾选周期走（分拆补会失效）")
             if "force_switch=True" not in _st:
@@ -14132,8 +14134,12 @@ def _run() -> tuple[bool, list[str]]:
             if "while cut > 0 and barclock.is_unfinished" in _fetch:
                 _bad.append("主连还在丢弃尾根（库尾到不了 T 时刻）")
             _ctr = _inspect.getsource(_TQ3.write_contracts)
-            if "not fresh and last.date() >= end - timedelta(days=5)" not in _ctr:
-                _bad.append("真实合约没有「最近 3 天必下」窗口，半根要等 5 天")
+            # 真实合约的库尾也要到最新日：活跃（未到期）合约一律续补，不许因为
+            # 「落后 4~5 天」被跳过 —— 那会让主连天天到最新、合约分钟线却停在旧日。
+            if "not fresh and last.date() >= end - timedelta(days=5)" in _ctr:
+                _bad.append("真实合约还在跳过落后 4~5 天的活跃合约（库尾会停在旧日期）")
+            if "latest_day" not in _ctr:
+                _bad.append("真实合约终点没走统一的最新交易日")
             _main = _inspect.getsource(_TD3.load_main)
             if "_cut_partial(df, symbol, exchange, src, drop_partial)" not in _main:
                 _bad.append("`load_main` 没切半根（会流进信号和回测）")
@@ -17374,6 +17380,99 @@ def _run() -> tuple[bool, list[str]]:
                 "老日期格式不重复补；单时刻日程行为不变")
 
     check("逐因子标准化口径（method_of：仓单分位 / 动量 z 可混用）", _factor_method_of)
+
+    def _latest_day_unified():
+        """所有补数统一到最新日：起点可不同，终点固定；活跃标的判定 / 美股收盘。
+
+        这条判据错了不会有报错，只会让库尾静默停在 T-1：
+          · 交易日前 15:15 当天日线还没出，目标日是上一交易日；收盘后（含 20:00
+            之后）目标日就是今天 —— 旧写法用 daylimit.trading_day()，20:00 后它
+            顺延到明天，盘后补数直接放弃等待；
+          · 美股按北京时间 05:30 判定前一个美股交易日是否已收盘；
+          · 停牌 / 摘牌品种不参与「到最新日」核对，否则永远判不过；
+          · 库尾取**活跃标的最旧的那个**，不拿最新品种冒充整库已到今天。
+        """
+        import inspect as _insp
+        import os as _os
+        import tempfile
+        from datetime import date as _d, datetime as _dt
+
+        from ttrade import updater as _UP
+
+        bad = []
+        cases = [
+            # (函数/参数, 应得)
+            (lambda: _UP.latest_day(True, _dt(2026, 12, 15, 14, 0)), _d(2026, 12, 14)),
+            (lambda: _UP.latest_day(True, _dt(2026, 12, 15, 15, 30)), _d(2026, 12, 15)),
+            (lambda: _UP.latest_day(True, _dt(2026, 12, 15, 20, 5)), _d(2026, 12, 15)),
+            (lambda: _UP.latest_day(False, _dt(2026, 12, 15, 10, 0)), _d(2026, 12, 15)),
+            # 周末（2026-12-12 周六 / 12-13 周日）→ 周五 12-11
+            (lambda: _UP.latest_day(True, _dt(2026, 12, 12, 18, 0)), _d(2026, 12, 11)),
+            (lambda: _UP.latest_day(True, _dt(2026, 12, 13, 18, 0)), _d(2026, 12, 11)),
+            # 美股：周二 17:00 北京 → 周一 12-14 已收；周二 03:00 → 仍是上周五 12-11
+            (lambda: _UP.latest_us_day(_dt(2026, 12, 15, 17, 0)), _d(2026, 12, 14)),
+            (lambda: _UP.latest_us_day(_dt(2026, 12, 15, 3, 0)), _d(2026, 12, 11)),
+            (lambda: _UP.latest_us_day(_dt(2026, 12, 19, 17, 0)), _d(2026, 12, 18)),
+        ]
+        for i, (fn, want) in enumerate(cases):
+            try:
+                got = fn()
+            except Exception as exc:  # noqa: BLE001
+                bad.append(f"用例{i} 抛 {type(exc).__name__}: {exc}")
+                continue
+            if got != want:
+                bad.append(f"用例{i}: 应 {want}，实际 {got}")
+
+        # 活跃标的：一个落后、一个最新、一个十年前的退市品种
+        tmp = tempfile.mkdtemp(prefix="cqlatest_")
+        try:
+            for name, day in (("LAG_X.csv", "2026-12-14"),
+                              ("OK_X.csv", "2026-12-15"),
+                              ("DEAD_X.csv", "2012-10-30")):
+                with open(_os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                    fh.write("date\n" + day + "\n")
+            lag = _UP._lagging_symbols(tmp, "2026-12-15")
+            if lag != ["LAG_X"]:
+                bad.append(f"活跃落后清单应只有 LAG_X，实际 {lag}")
+            ends = list(_UP._csv_ends(tmp).values())
+            got_last = _UP._settled_last(ends, _d(2026, 12, 15))
+            if got_last != "2026-12-14":
+                bad.append(f"库尾应取活跃最旧 2026-12-14，实际 {got_last}")
+        finally:
+            for fn in _os.listdir(tmp):
+                try:
+                    _os.remove(_os.path.join(tmp, fn))
+                except OSError:
+                    pass
+            try:
+                _os.rmdir(tmp)
+            except OSError:
+                pass
+
+        # 源码口径：增量更新跳过已到最新日的标的；等待逻辑统一走 latest_day
+        try:
+            fsrc = _insp.getsource(_UP.update_futures)
+            if "last >= target" not in fsrc:
+                bad.append("期货增量没有跳过已到最新日的标的")
+            wsrc = _insp.getsource(_UP.update_futures_wait_today)
+            if "latest_day" not in wsrc or "from .daylimit" in wsrc:
+                bad.append("期货等待还在用旧的 trading_day 判据")
+            usrc = _insp.getsource(_UP.update_us_wait_latest)
+            if "latest_us_day" not in usrc:
+                bad.append("美股没有等到最新交易日的逻辑")
+            uw = _insp.getsource(_UP.update_us)
+            if "latest_us_day" not in uw or "last >= target" not in uw:
+                bad.append("美股更新没统一到最新日")
+        except Exception as exc:  # noqa: BLE001
+            bad.append(f"{type(exc).__name__}: {exc}")
+        if bad:
+            raise RuntimeError("；".join(bad))
+        return ("日线类 15:15 前退前一交易日 / 收盘后（含 20:00 后）到当天；"
+                "周末回周五；美股按 05:30 判已收盘前一日；退市品种不参与；"
+                "库尾取活跃最旧（不拿最新冒充整库）；手动 + 定时都等到最新日")
+
+    check("补数终点统一为最新交易日（日线 / 天勤 / 美股 / 活跃标的）",
+          _latest_day_unified)
 
     check("每日定时：一条日程两个时刻（08:45 / 20:45）", _auto_two_slots)
 

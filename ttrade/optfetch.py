@@ -634,7 +634,11 @@ def update_free(sess, periods: tuple[str, ...] = ("1d", "1h"),
     进度回调会带上 ETA：全量 21 万个合约按实测 0.45 秒/合约要 27 小时，
     不给个剩余时间的话用户没法判断该不该等。
     """
-    end = end or date.today()
+    if end is None:
+        # 终点统一到最新交易日（盘中也可补当天，和主连 / 真实合约同一口径）
+        from .updater import latest_day
+
+        end = latest_day(closed_only=False)
     api = sess.get() if hasattr(sess, "get") else sess
     chains = list_options(api)
     # 离线能判掉的「老链」先判掉：判断一条链到期日原本要发一个 get_quote，
@@ -801,7 +805,10 @@ def update(sess, periods: tuple[str, ...] = ("1d", "1h"),
 
     返回 `{period: {...}}`，每期有 `chains / rows / skipped / failed / iv`。
     """
-    end = end or date.today()
+    if end is None:
+        from .updater import latest_day
+
+        end = latest_day(closed_only=False)
     api0 = sess.get() if hasattr(sess, "get") else sess
     if free is None:
         free = not _can_download(api0)

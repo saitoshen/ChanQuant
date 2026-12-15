@@ -59,6 +59,23 @@ SLEEP_US = 0.20            # 东财限流较紧，逐标的之间留间隔
 MIN_ROWS_NEW = 200         # 新发现的期货品种少于这么多行视为无效
 RETRIES = 2                # 单标的失败重试次数（默认 5 次会让断网时白等几分钟）
 ABORT_AFTER = 3            # 连续这么多个标的失败且一个没成功，判定为网络问题直接中止
+#: 判断「活跃标的」的回看天数：库尾比目标日早这么多天以上，视为已停牌/摘牌，
+#: 不参与「都补到最新日」的核对（否则十年前摘牌的品种永远把库尾判成没补完）。
+ACTIVE_LOOKBACK_DAYS = 30
+#: 日盘收盘时刻（国债期货 15:15 最后收）。日线类数据的「最新日」以它为准：
+#: 收盘前当天日线还不存在，目标日退回上一个交易日。
+DAY_CLOSE_HM = (15, 15)
+#: 「等数据源发布当日 / 最新交易日数据」的总预算（秒）。
+#:
+#: 2026-12-03 实测：15:30 那道定时跑完，96 个 CSV 的最新日期**全是 12-02**；
+#: 16:20 再手工查 RB/T/IF，12-03 的行都已经有了。也就是说当日行比收盘晚
+#: 半小时到一个半小时才发布，而 `update_futures` 把「今天还没数据」当成正常
+#: 增量（`new.empty → continue`）静默过了 —— 于是「每天收盘后补一次」的结果
+#: 是库尾永远停在 T-1。所有补数（手动 / 定时）都统一等到 `latest_day()` 为止。
+WAIT_TODAY_SEC = 900
+#: 退避阶梯（秒）。发布是「整批出现」的，越往后越可能是真没发布/节假日，
+#: 所以间隔递增；总预算由 `WAIT_TODAY_SEC` 收口。
+_WAIT_STEPS = (60, 120, 240, 480)
 
 
 @dataclass
@@ -138,6 +155,7 @@ def _window_start(days: int, last: date | None) -> date:
     """区间起点：取「今天往前 days 天」与「本地最后一天往前 OVERLAP_DAYS 天」的较早者。
 
     days=0 表示全部，直接回溯 20 年。
+    这里只算**起点** —— 所有补数的**终点**一律是 `latest_day()`，不随区间变。
     """
     today = date.today()
     if days <= 0:
@@ -146,6 +164,105 @@ def _window_start(days: int, last: date | None) -> date:
     if last is not None:
         start = min(start, last - timedelta(days=OVERLAP_DAYS))
     return start
+
+
+def _prev_weekday(d: date) -> date:
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def latest_day(closed_only: bool = True, now: datetime | None = None) -> date:
+    """所有补数任务的**统一终点**：最近一个「该有数据」的交易日。
+
+    起点可以随「近 1 天 / 近 1 周 / 全部」不同，终点一律是这一天 ——
+    下载请求的 end_dt、收尾核对、等待重试都认这一处，不再各写一套 `date.today()`，
+    也就不会出现「某个通道只补到前一日」还各自觉得正常。
+
+    - closed_only=True（日线类：Tushare 期货 / 衍生、EDB、宏观）：
+      交易日 15:15（国债最后收）之前，当天的日线还没生成，目标日退回上一个
+      交易日；收盘后就是当天。周末顺延到周五。
+    - closed_only=False（天勤 K 线）：盘中也要写到当前这根（半根照写并打标记），
+      所以交易日当天就是今天；周末顺延到周五。
+
+    不判法定节假日（与项目里其他地方同一口径）：节假日里按工作日顺延，多等
+    一轮只会在收尾写一条「数据源还没发布」，不会写错数据。
+    """
+    t = now or datetime.now()
+    d = t.date()
+    if closed_only and d.weekday() < 5 and (t.hour, t.minute) < DAY_CLOSE_HM:
+        d -= timedelta(days=1)
+    return _prev_weekday(d)
+
+
+def latest_us_day(now: datetime | None = None) -> date:
+    """美股日线的统一终点：最近一个已经收盘（美东 16:00）的美股交易日。
+
+    美东 16:00 折成北京时间是次日 04:00（夏令时）/ 05:00（冬令时），这里按
+    05:30 保守判定：过了 05:30 才算「前一个美股交易日」收完。周末顺延回周五。
+    """
+    t = now or datetime.now()
+    d = t.date() - timedelta(days=1 if (t.hour, t.minute) >= (5, 30) else 2)
+    return _prev_weekday(d)
+
+
+def _settled_last(ends: list[str], target: date,
+                  lookback_days: int = ACTIVE_LOOKBACK_DAYS) -> str:
+    """活跃标的里**最旧**的那个库尾 —— 「统一到最新日」的判断口径。
+
+    返回「所有活跃标的共同到达的那一天」：只要有一个活跃品种还停在 T-2，
+    这里就报 T-2，不拿最靠前的那个品种的 T 日冒充整库已补到今天。
+    已停牌 / 摘牌的品种（库尾比目标日早 lookback_days 天以上）不参与判断。
+    """
+    vals = sorted(str(e)[:10] for e in ends if e)
+    if not vals:
+        return ""
+    cutoff = (target - timedelta(days=lookback_days)).isoformat()
+    active = [v for v in vals if v >= cutoff]
+    return min(active) if active else max(vals)
+
+
+def _read_last_date(path: str) -> date | None:
+    """只读 CSV 的 date 列取库尾；坏文件 / 空文件返回 None。"""
+    try:
+        df = pd.read_csv(path, usecols=["date"])
+        if df.empty:
+            return None
+        v = pd.to_datetime(df["date"], errors="coerce").dropna().max()
+        return v.date() if pd.notna(v) else None
+    except Exception:  # noqa: BLE001 - 单个坏文件不该让整轮补数起不来
+        return None
+
+
+def _csv_ends(data_dir: str) -> dict[str, str]:
+    """目录下所有行情 CSV 的库尾日期：`{文件名大写: YYYY-MM-DD}`。"""
+    out: dict[str, str] = {}
+    try:
+        names = os.listdir(data_dir)
+    except OSError:
+        return out
+    for fn in names:
+        if not fn.endswith(".csv") or fn.startswith("_"):
+            continue
+        last = _read_last_date(os.path.join(data_dir, fn))
+        if last is not None:
+            out[fn[:-4].upper()] = last.isoformat()
+    return out
+
+
+def _lagging_symbols(data_dir: str, target: str) -> list[str]:
+    """活跃但库尾还没到 `target` 的标的，`["RB_SHFE", …]` 形式。
+
+    只读每个 CSV 的 `date` 列：96 个文件亚秒级；比再问一遍 Tushare
+    「今天有没有」便宜得多，也不会因为某只票停牌 / 摘牌就误判整天没发布。
+    库尾比 `target` 早 `ACTIVE_LOOKBACK_DAYS` 天以上的视为已停牌 / 摘牌，
+    直接忽略 —— 否则那些十年前就退市的品种会让「补到今天」永远判不通过。
+    """
+    target = str(target)[:10]
+    cutoff = (date.fromisoformat(target)
+              - timedelta(days=ACTIVE_LOOKBACK_DAYS)).isoformat()
+    return sorted(k for k, v in _csv_ends(data_dir).items()
+                  if cutoff <= v < target)
 
 
 def _merge(old: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
@@ -251,6 +368,7 @@ def update_us(
     cancel=None,
     source: str = "auto",
     min_interval: float = us_t.DEFAULT_INTERVAL,
+    symbols: list[str] | None = None,
 ) -> UpdateResult:
     """更新美股 CSV。只处理本地已有的文件，不新增标的。
 
@@ -272,8 +390,22 @@ def update_us(
     res = UpdateResult(market="us", range_key=range_key, source=source)
 
     files = _csv_files(data_dir)
+    if symbols:
+        want = {str(s).upper() for s in symbols}
+        files = [fn for fn in files
+                 if fn[:-4].upper() in want
+                 or fn[:-4].replace("_", ".").upper() in want]
     if not files:
         raise FileNotFoundError(f"{data_dir} 下没有 CSV，请先运行 python download.py")
+
+    target = latest_us_day()
+    # 离最新日越远的活跃标的越先补：中途被关掉 / 限频打断，下一轮先补最旧的，
+    # 不会永远卡在「前面那几个天天更新、后面那几个永远停在几天前」。
+    _last0 = {fn: _read_last_date(os.path.join(data_dir, fn)) for fn in files}
+    _cut0 = target - timedelta(days=ACTIVE_LOOKBACK_DAYS)
+    files.sort(key=lambda fn: (
+        0 if (_last0.get(fn) and _last0[fn] >= _cut0) else 1,
+        _last0.get(fn) or date.min, fn))
 
     manifest = _load_manifest(data_dir)
     index = {x.get("symbol"): x for x in manifest}
@@ -302,6 +434,13 @@ def update_us(
             rec = index.get(sym) or {}
             file_src = rec.get("source") or SOURCE_EASTMONEY
             last = pd.to_datetime(old["date"]).max().date()
+            # 增量区间下已经在最新美股交易日的标的不用再请求（「全部」仍整段重下）
+            if days > 0 and last >= target and (
+                    source == "auto" or file_src == source):
+                res.ok += 1
+                consec = 0
+                ends.append(last.isoformat())
+                continue
 
             def window(for_src: str) -> tuple[date, bool]:
                 """返回 (起点, 是否需要整段重下)。
@@ -403,9 +542,90 @@ def update_us(
         time.sleep(SLEEP_US)
 
     _save_manifest(data_dir, manifest)
-    res.last_date = max(ends) if ends else ""
+    res.last_date = _settled_last(ends, latest_us_day())
     res.elapsed = time.time() - t0
     _report(progress, total, total, "完成")
+    return res
+
+
+def update_us_wait_latest(
+    data_dir: str | None = None,
+    range_key: str = "1m",
+    wait_sec: float = WAIT_TODAY_SEC,
+    progress=None,
+    cancel=None,
+    source: str = "auto",
+    min_interval: float = us_t.DEFAULT_INTERVAL,
+) -> UpdateResult:
+    """美股补数：一直补到**最近一个已收盘的美股交易日**，不是「跑一次停在更早」。
+
+    和 `update_futures_wait_today` 同一套判据：目标日由 `latest_us_day()` 统一算，
+    跑完核对 `_lagging_symbols()`，还有活跃标的落后就在预算内退避重试，
+    只重下落后的那几个。预算用完仍没到，会写明停在哪天。
+    """
+    t0 = time.time()
+    res = update_us(data_dir, range_key, progress=progress, cancel=cancel,
+                    source=source, min_interval=min_interval)
+    if wait_sec <= 0 or res.cancelled:
+        return res
+    root = data_dir or resolve_data_dir("us")
+    target = latest_us_day()
+    if str(res.last_date or "")[:10] >= target.isoformat():
+        return res
+    deadline = t0 + float(wait_sec)
+    tries = 0
+    while time.time() < deadline:
+        if _cancelled(cancel):
+            res.cancelled = True
+            break
+        target = latest_us_day()
+        lag = _lagging_symbols(root, target.isoformat())
+        if not lag:
+            res.last_date = target.isoformat()
+            break
+        delay = min(_WAIT_STEPS[min(tries, len(_WAIT_STEPS) - 1)],
+                    max(1.0, deadline - time.time()))
+        left = delay
+        while left > 0:
+            if _cancelled(cancel):
+                res.cancelled = True
+                break
+            time.sleep(min(1.0, left))
+            left -= 1.0
+        if res.cancelled:
+            break
+        tries += 1
+        _report(progress, 0, 0,
+                f"美股日线还没到 {target.isoformat()}（{len(lag)} 个活跃标的停在"
+                f"更早），第 {tries} 次重试…")
+        try:
+            more = update_us(root, range_key, progress=None, cancel=cancel,
+                             source=source, min_interval=min_interval, symbols=lag)
+        except Exception as exc:  # noqa: BLE001
+            res.notes.append(f"重试失败（{type(exc).__name__}: {str(exc)[:80]}）")
+            break
+        res.added += more.added
+        res.ok = more.ok
+        res.failed = more.failed
+        for k, v in (more.sources or {}).items():
+            res.sources[k] = res.sources.get(k, 0) + v
+        for one in more.errors or []:
+            if one not in res.errors:
+                res.errors.append(one)
+        ends_now = _csv_ends(root)
+        res.last_date = _settled_last(list(ends_now.values()), target)
+        if not _lagging_symbols(root, target.isoformat()):
+            res.last_date = target.isoformat()
+            res.notes.append(
+                f"等美股日线更新：第 {tries} 次重试后已到 {target.isoformat()}")
+            break
+    if not res.cancelled and str(res.last_date or "")[:10] < target.isoformat():
+        lag = _lagging_symbols(root, target.isoformat())
+        res.notes.append(
+            f"美股日线还没到最近已收盘交易日 {target.isoformat()}：仍有 "
+            f"{len(lag)} 个活跃标的停在更早（库尾 {res.last_date or '—'}）；"
+            f"下次到点会再补")
+    res.elapsed = time.time() - t0
     return res
 
 
@@ -505,6 +725,17 @@ def update_futures(
     if not targets:
         raise FileNotFoundError(f"{data_dir} 下没有 CSV，请先运行 python download_futures.py")
 
+    target = latest_day(closed_only=True)
+    # 先读每个标的的库尾，按「落后程度」排：活跃且最旧的先补。中途被关掉 /
+    # 限频打断时下一轮先把最旧的追上来，不会出现后半个字母表的品种永远停在旧日期。
+    _last0 = {t["file"]: (_read_last_date(os.path.join(data_dir, t["file"]))
+                          if os.path.exists(os.path.join(data_dir, t["file"]))
+                          else None) for t in targets}
+    _cut0 = target - timedelta(days=ACTIVE_LOOKBACK_DAYS)
+    targets.sort(key=lambda t: (
+        0 if (_last0.get(t["file"]) and _last0[t["file"]] >= _cut0) else 1,
+        _last0.get(t["file"]) or date.min, t["ts_code"]))
+
     total = len(targets)
     ends: list[str] = []
     consec = 0
@@ -523,6 +754,12 @@ def update_futures(
             last = None
             if old is not None and not old.empty:
                 last = pd.to_datetime(old["date"]).max().date()
+            # 增量区间下已经在最新交易日的标的不用再请求（「全部」仍整段重下）
+            if days > 0 and last is not None and last >= target:
+                res.ok += 1
+                consec = 0
+                ends.append(last.isoformat())
+                continue
             start = _window_start(days, last)
             s, e = start.strftime("%Y%m%d"), date.today().strftime("%Y%m%d")
 
@@ -616,74 +853,18 @@ def update_futures(
         time.sleep(0.15)
 
     _save_manifest(data_dir, manifest)
-    res.last_date = max(ends) if ends else ""
+    res.last_date = _settled_last(ends, target)
     res.elapsed = time.time() - t0
-    # 库尾没到今天**必须说出来**。手动这条不等待（用户点了就想看结果），但静默
-    # 跳过会让人以为「补过了、就是没有」—— 2026-12-03 就是这么误判的：15:30 跑
-    # 完 96 个 CSV 全停在 12-02，16:20 一查 Tushare 早就有 12-03 了。日线比收盘
-    # 晚 40 分钟到一小时才发布，用户无从分辨这是「发布滞后」还是「程序没干」。
-    today = date.today().isoformat()
-    if not res.cancelled and str(res.last_date or "")[:10] < today:
-        try:
-            from .daylimit import trading_day
-
-            _trade = trading_day() == today
-        except Exception:      # noqa: BLE001 - 日历坏了不该让整轮更新报错
-            _trade = False
-        if _trade:
-            if datetime.now().time() < datetime.strptime("15:15", "%H:%M").time():
-                res.notes.append(
-                    f"库尾停在 {res.last_date or '—'}：今天还没收盘（商品 15:00 / "
-                    f"国债 15:15），当日的日线要收盘后才有。"
-                )
-            else:
-                res.notes.append(
-                    f"库尾停在 {res.last_date or '—'}：Tushare 当日日线要收盘后 "
-                    f"40~70 分钟才发布（2026-12-03 实测 15:40~16:10）。这条手动"
-                    f"更新不等待；盘后定时那条会在预算内退避重试，直到补到今天。"
-                )
+    # 库尾没到最新交易日**必须说出来**：日线比收盘晚 40 分钟到一小时才发布，
+    # 用户无从分辨这是「发布滞后」还是「程序没干」。等待 / 重试由调用方
+    # （`update_futures_wait_today`）统一做，这里只如实报告停在哪天。
+    if not res.cancelled and str(res.last_date or "")[:10] < target.isoformat():
+        res.notes.append(
+            f"库尾停在 {res.last_date or '—'}：目标是最新交易日 {target.isoformat()}。"
+            f"Tushare 当日日线要收盘后 40~70 分钟才发布（实测 15:40~16:10），"
+            f"若今天不是交易则属正常；等待重试见下一条日志。")
     _report(progress, total, total, "完成")
     return res
-
-
-#: 盘后「等 Tushare 发布当日日线」的总预算（秒）。
-#:
-#: 2026-12-03 实测：15:30 那道定时跑完，96 个 CSV 的最新日期**全是 12-02**；
-#: 16:20 再手工查 RB/T/IF，12-03 的行都已经有了。也就是说当日行比收盘晚
-#: 半小时到一个半小时才发布，而 `update_futures` 把「今天还没数据」当成正常
-#: 增量（`new.empty → continue`）静默过了 —— 于是「每天收盘后补一次」的结果
-#: 是库尾永远停在 T-1，衍生数据（`pending_days` 拿 CSV 的日期当交易日历）
-#: 也跟着少一天。用户看到的就是「补过了，今天还是没有」。
-WAIT_TODAY_SEC = 900
-
-#: 退避阶梯（秒）。发布是「整批出现」的，越往后越可能是真没发布/节假日，
-#: 所以间隔递增；总预算由 `WAIT_TODAY_SEC` 收口。
-_WAIT_STEPS = (60, 120, 240, 480)
-
-
-def _lagging_symbols(data_dir: str, today: str) -> list[str]:
-    """CSV 最新日期还没到 `today` 的标的，`["RB_SHFE", …]` 形式。
-
-    只读 `date` 一列：96 个文件、每个几千行，亚秒级；比再问一遍 Tushare
-    「今天有没有」便宜得多，也不会因为某只票停牌/摘牌就误判整天没发布。
-    """
-    out: list[str] = []
-    try:
-        names = os.listdir(data_dir)
-    except OSError:
-        return out
-    for fn in names:
-        if not fn.endswith(".csv") or fn.startswith("_"):
-            continue
-        try:
-            df = pd.read_csv(os.path.join(data_dir, fn), usecols=["date"])
-        except Exception:      # noqa: BLE001 - 单个坏文件不该让整轮判不出来
-            continue
-        if df.empty:
-            continue
-        if str(df["date"].max())[:10] < today:
-            out.append(fn[:-4].upper())
-    return out
 
 
 def update_futures_wait_today(
@@ -693,21 +874,20 @@ def update_futures_wait_today(
     progress=None,
     cancel=None,
 ) -> UpdateResult:
-    """盘后补数：一直补到**今天**，不是「跑一次、停在 T-1」。
+    """补数：一直补到**最新交易日**（`latest_day(True)`），不是「跑一次停在 T-1」。
 
-    与 `update_futures` 的唯一区别是收尾：跑完看一眼库尾，没到今天就在
-    `wait_sec` 预算内退避重试，**只重下落后的那几个品种**
-    （`update_futures(symbols=…)`，增量只请求尾部两天，代价很小）。
+    与 `update_futures` 的唯一区别是收尾：跑完看一眼**活跃标的**的库尾，
+    没到目标日就在 `wait_sec` 预算内退避重试，**只重下落后的那几个品种**
+    （`update_futures(symbols=…)`，增量只请求尾部几天，代价很小）。
 
-    三条边界：
+    边界都收在 `latest_day()` 里，不再各写一套：
 
-    - **非交易日不空等**：`daylimit.trading_day()` 会把周六周日顺延到周一，
-      算出来不等于今天日期就说明今天不是交易日，直接返回；
-    - **收盘前不假装有数据**：今天还没收盘时 Tushare 当然没有当日行，但这条
-      只给盘后日程用（GUI 里 `wait_today>0` 的调用点都是 15:15 之后），
-      预算用完会写一条 note 说明「本轮停在 X」，不静默；
-    - **取消随时生效**：等待用 1 秒切片轮询 `cancel()`，用户点「取消」不必
-      等满 15 分钟。
+    - 周末 / 收盘前：目标日自动退回上一个交易日（不会假装今天该有数据）；
+    - 收盘后任何时刻（包括 20:00 之后才想起来跑）：目标日就是今天 —— 旧写法
+      用 `daylimit.trading_day()` 判「今天是不是交易日」，20:00 后它会顺延到
+      明天，于是 20:05 才启动的那一轮直接放弃等待，库尾留在 T-1；
+    - 停牌 / 摘牌品种不参与判断：否则库尾永远到不了今天；
+    - 取消随时生效：等待用 1 秒切片轮询 `cancel()`，不必等满 15 分钟。
     """
     t0 = time.time()
     res = update_futures(data_dir, range_key, progress=progress, cancel=cancel)
@@ -715,32 +895,27 @@ def update_futures_wait_today(
         return res
 
     # `update_futures` 那条「库尾停在 X」是**第一遍**跑完时的实况。这条链接下来
-    # 会退避重试，补到今天之后它就是假消息（日志里同时出现「库尾停在 12-02」和
+    # 会退避重试，补到目标日之后它就是假消息（日志里同时出现「库尾停在 12-02」和
     # 「已到 12-03」）。所以一进来就摘掉，收尾由本函数自己说。
     res.notes = [n for n in res.notes if not n.startswith("库尾停在")]
 
-    today = date.today().isoformat()
     root = data_dir or resolve_data_dir("cn")
-
-    from .daylimit import trading_day
-
-    if trading_day() != today:
-        res.notes.append(f"今天不是交易日（{today}），不做盘后等待")
-        return res
-    # 收盘前等也没用：当日日线要收盘后才有。**15:15 是国债期货的收盘时刻**
-    # （商品 15:00、股指 15:00），过了它日盘才算全部结束。
-    from datetime import time as _time
-    if datetime.now().time() < _time(15, 15):
-        res.notes.append("还没到日盘收盘（商品 15:00 / 国债 15:15），不等当日日线")
-        return res
-    if str(res.last_date or "")[:10] >= today:
+    target = latest_day(closed_only=True)
+    if str(res.last_date or "")[:10] >= target.isoformat():
         return res
 
     deadline = t0 + float(wait_sec)
     tries = 0
+    lag: list[str] = []
     while time.time() < deadline:
         if _cancelled(cancel):
             res.cancelled = True
+            break
+        # 跨过 15:15 或跨过零点时目标日会变，每轮重新取（统一判据）
+        target = latest_day(closed_only=True)
+        lag = _lagging_symbols(root, target.isoformat())
+        if not lag:
+            res.last_date = target.isoformat()
             break
         delay = min(_WAIT_STEPS[min(tries, len(_WAIT_STEPS) - 1)],
                     max(1.0, deadline - time.time()))
@@ -753,13 +928,11 @@ def update_futures_wait_today(
             left -= 1.0
         if res.cancelled:
             break
-        lag = _lagging_symbols(root, today)
-        if not lag:
-            break
         tries += 1
         _report(progress, 0, 0,
-                f"Tushare 当日日线还没发布（{len(lag)} 个品种停在 "
-                f"{res.last_date or '—'}），第 {tries} 次重试…")
+                f"Tushare 当日日线还没发布（{len(lag)} 个活跃品种停在 "
+                f"{res.last_date or '—'}，目标 {target.isoformat()}），"
+                f"第 {tries} 次重试…")
         try:
             more = update_futures(root, range_key, progress=None, cancel=cancel,
                                   symbols=lag)
@@ -777,17 +950,20 @@ def update_futures_wait_today(
         for one in more.errors or []:
             if one not in res.errors:
                 res.errors.append(one)
-        if str(more.last_date or "") > str(res.last_date or ""):
-            res.last_date = more.last_date
-        if str(res.last_date or "")[:10] >= today:
+        ends_now = _csv_ends(root)
+        res.last_date = _settled_last(list(ends_now.values()), target)
+        if not _lagging_symbols(root, target.isoformat()):
+            res.last_date = target.isoformat()
             res.notes.append(
-                f"等 Tushare 发布当日日线：第 {tries} 次重试后已到 {res.last_date}")
+                f"等 Tushare 发布当日日线：第 {tries} 次重试后已到 {target.isoformat()}")
             break
 
-    if not res.cancelled and str(res.last_date or "")[:10] < today:
+    if not res.cancelled and str(res.last_date or "")[:10] < target.isoformat():
+        lag = _lagging_symbols(root, target.isoformat())
         res.notes.append(
-            f"今天（{today}）的日线 Tushare 还没发布，本轮停在 "
-            f"{res.last_date or '—'}；下次到点会再补")
+            f"最新交易日 {target.isoformat()} 的日线 Tushare 还没发布 / 仍有 "
+            f"{len(lag)} 个活跃品种停在更早（库尾 {res.last_date or '—'}）；"
+            f"下次到点会再补")
     res.elapsed = time.time() - t0
     return res
 
@@ -816,8 +992,11 @@ def update_aux(
     root = data_root or os.path.dirname(resolve_data_dir("cn"))
     days = _days_of(range_key)
     start = _window_start(days, None).strftime("%Y%m%d")
+    # 终点和别的补数一样统一到最新交易日，不把行情表里偶尔多出的日期也算进来
+    end = latest_day(closed_only=True).strftime("%Y%m%d")
 
-    all_days = C.trading_days(os.path.join(root, "data_futures"), start=start)
+    all_days = C.trading_days(os.path.join(root, "data_futures"), start=start,
+                              end=end)
     if not all_days:
         raise FileNotFoundError(f"{root}/data_futures 下没有行情数据")
 

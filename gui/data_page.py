@@ -156,10 +156,10 @@ class UpdateWorker(QObject):
         self.min_interval = min_interval
         self.aux_contracts = aux_contracts
         self.aux_options = aux_options
-        # 盘后补数要「补到今天」：Tushare 当日日线比收盘晚半小时到一个半小时
+        # 盘后补数要「补到最新日」：Tushare 当日日线比收盘晚半小时到一个半小时
         # 才发布，只跑一次就永远停在 T-1（见 `updater.WAIT_TODAY_SEC`）。
-        # 定时那条传预算秒数，手动点「开始补充」传 0 —— 用户按了按钮就该立刻
-        # 有结果，让他在界面上干等 15 分钟没有意义。
+        # 手动和定时**都传预算**（`_start_tushare` / `_start_auto_next`）：统一
+        # 判据下，用户点了「开始补充」也要看到库尾到最新交易日，而不是停在昨天。
         self.wait_today = float(wait_today or 0.0)
         self._cancel = False
 
@@ -170,11 +170,19 @@ class UpdateWorker(QObject):
         cb = lambda d, t, m: self.progress.emit(d, t, m)  # noqa: E731
         try:
             if self.market == "us":
-                res = updater.update_us(
-                    self.data_dir, self.range_key, progress=cb,
-                    cancel=lambda: self._cancel,
-                    source=self.source, min_interval=self.min_interval,
-                )
+                if self.wait_today > 0:
+                    res = updater.update_us_wait_latest(
+                        self.data_dir, self.range_key,
+                        wait_sec=self.wait_today, progress=cb,
+                        cancel=lambda: self._cancel,
+                        source=self.source, min_interval=self.min_interval,
+                    )
+                else:
+                    res = updater.update_us(
+                        self.data_dir, self.range_key, progress=cb,
+                        cancel=lambda: self._cancel,
+                        source=self.source, min_interval=self.min_interval,
+                    )
             else:
                 if self.wait_today > 0:
                     res = updater.update_futures_wait_today(
@@ -644,6 +652,8 @@ class TqWorker(QObject):
                     note += " 展期因子在早期合约上会退回日线口径。"
             if self.edb and n_edb:
                 note += f"　【基本面】本次写入 {n_edb:,} 行（data_tq/edb.duckdb）"
+            elif self.edb:
+                note += "　【基本面】EDB 已是最新（没有新日期）"
             if self.options and n_opt:
                 note += f"　【期权】本次写入 {n_opt:,} 行（data_tq/option.duckdb）"
             elif self.options:
@@ -1786,7 +1796,7 @@ class DataPage(QWidget):
         """两条日程的勾选文字跟着各自的时刻框刷新（见上面接线的注释）。"""
         t1 = self.time_auto.time().toString("HH:mm")
         t2 = self.time_daily.time().toString("HH:mm")
-        self.chk_auto.setText(f"每天 {t1} 只补天勤：切换表 → 主连 → 合约 → 期权")
+        self.chk_auto.setText(f"每天 {t1} 补天勤：主连日/时/5分→合约→EDB→期权")
         self.chk_daily.setText(f"每天 {t2} 补期货日线 + 衍生，美股走东方财富")
 
     def _sync_sheet_label(self) -> None:
@@ -2549,20 +2559,20 @@ class DataPage(QWidget):
 
         # 文字要短：勾选框不会自动换行，长于卡片宽度就被硬切（实拍 2026-12-03
         # 截到「真实合约 →」就没了）。完整顺序放 tooltip 和下面那行提示里。
-        self.chk_auto = QCheckBox("每天 15:30 只补天勤：切换表 → 主连 → 合约 → 期权")
+        self.chk_auto = QCheckBox("每天 15:30 补天勤：主连日/时/5分→合约→EDB→期权")
         self.chk_auto.setToolTip(
-            "到点只补**天勤**这一路，写 data_tq/tq.duckdb：\n"
-            "　主力切换表 → 主连（日线 / 1 小时 / 5 分钟）→ 真实合约（展期）→\n"
-            "　期权（IV，只日线）→ 复权因子。\n\n"
+            "到点只补**天勤**这一路，写 data_tq：\n"
+            "　基本面 EDB → 期权（IV，只日线）→ 主力切换表 → 主连（日线 / 1 小时 / 5 分钟）→\n"
+            "　真实合约（日线 / 1 小时 / 5 分钟，展期用）→ 复权因子。\n\n"
             "🔴 这一段**不看左边周期/真实合约/期权那几个勾**（用户 12-03 要求）：\n"
-            "定时任务必须补全三个周期、真实合约和期权。以前它跟着界面走，\n"
+            "定时任务必须补全三个周期、真实合约、EDB 和期权。以前它跟着界面走，\n"
             "用户勾掉「真实合约」跑一次，展期族因子就整列「无数据」，日志却正常。\n\n"
             "为什么 15:30：日盘 15:00 收盘（国债 15:15），那时天勤的当日 bar 已经\n"
-            "齐了，跑完就是完整的今天。定在收盘前不会写半根，但当天那根要等下一轮。\n\n"
-            "Tushare 的日线 / 期限结构 / 期权 IV **不在这条**，它排在 17:00 那条：\n"
+            "齐了，跑完就是完整的今天；收盘后的 EDB 读数也一并补到最新日。\n\n"
+            "Tushare 的日线 / 期限结构 / 期权 IV **不在这条**，它排在下面那条日程：\n"
             "Tushare 的当日日线要 15:40~16:10 才发布，摆在 15:30 只会白等或停在昨天。\n\n"
             "区间下拉（近 1 天 / 近 1 周）对这条意味着「往前多补几天」：\n"
-            "隔几天才开一次程序时选「近 1 周」。"
+            "隔几天才开一次程序时选「近 1 周」。终点永远是**最新交易日**。"
         )
         lay.addWidget(self.chk_auto)
 
@@ -2594,15 +2604,16 @@ class DataPage(QWidget):
         self.chk_daily.setToolTip(
             "到点先补国内期货主力连续日线，再补**期货衍生**（真实合约期限结构 +\n"
             "期权 IV，写 data_futures_aux/），最后补美股日线 —— 美股**走东方财富**。\n\n"
-            "为什么 17:00：美东 16:00 收盘折成北京时间 04:00/05:00，17:00 时\n"
-            "两边的日线都收完了；而且 Tushare 的期货当日日线 15:40~16:10 才发布，\n"
-            "17:00 一定有今天那一行 —— 衍生数据靠日线的日期当交易日历，跟着一起就齐了。\n\n"
+            "为什么排在盘后：美东 16:00 收盘折成北京时间次日 04:00/05:00；而且\n"
+            "Tushare 的期货当日日线 15:40~16:10 才发布 —— 放在它们之后，衍生数据\n"
+            "靠日线的日期当交易日历才能跟着到最新日。\n\n"
             "为什么美股不用 Tushare：`us_daily` 实测只有 **5 次/天**，17:30 那轮\n"
             "连续 3 个标的全挂在「频率超频」上（2026-12-03 日志）。东财不限速，\n"
             "而且是后复权，与本地美股历史同口径。\n\n"
             "衍生数据原本在 15:30 那条（那时常常拿到的是昨天的日历，库尾永远差一天），\n"
-            "12-03 挪到这里；15:30 那条只补天勤。跑完会核对库尾，没到今天会在\n"
-            "15 分钟预算内退避重试（只有期货这一段等，美股不等）。"
+            "12-03 挪到这里；15:30 那条只补天勤。跑完统一核对到**最新交易日**：期货\n"
+            "Tushare 当日日线没发布、美股当日还没收完，都在 15 分钟预算内退避重试，\n"
+            "只重下落后的那几个品种 / 标的。"
         )
         lay.addWidget(self.chk_daily)
 
@@ -2623,18 +2634,20 @@ class DataPage(QWidget):
             _e.timeChanged.connect(self._sync_auto_labels)
         self._sync_auto_labels()
 
-        # 基本面（EDB）**不在这里**：它已经和宏观合成一条日程（用户 11-17 17:01
-        # 要求），控件在顶部那张宏观卡的「每天自动更新宏观 + 基本面」那一行。
-        # 两边各留一个开关就是两套判据 —— 同一个任务能不能跑，只许有一个地方说。
+        # 基本面（EDB）现在有**两个入口**：上方宏观卡的「每天自动更新宏观 +
+        # 基本面」（08:00 / 20:30）仍然跑；「每日自动补充」里 15:30 那条现在也
+        # 一起补 EDB（用户 12-15 要求）。两边都是增量、重复跑无害；控件仍只留
+        # 在顶部宏观卡那一处，不再各放一个开关。
         self.lbl_edb_hint = QLabel(
-            "基本面（EDB）已并入上方「每天自动更新宏观 + 基本面」，"
-            "每天两个时刻各跑一遍。"
+            "基本面（EDB）：15:30 的每日自动补充会一并更新；上方「每天自动更新"
+            "宏观 + 基本面」也会在每天两个时刻各跑一遍。"
         )
         self.lbl_edb_hint.setObjectName("Hint")
         self.lbl_edb_hint.setWordWrap(True)
         self.lbl_edb_hint.setToolTip(
             "天勤 EDB 的 243 个基本面指标，写 data_tq/edb.duckdb（和行情库分开）。\n"
             "免费账户没有这个功能位，会直接跳过，行情不受影响。\n"
+            "终点统一到最新交易日（收盘前退回上一交易日）。\n"
             "手动补：勾上天勤那张卡的「一并更新基本面（EDB…）」，再点「开始补充」。"
         )
         lay.addWidget(self.lbl_edb_hint)
@@ -2647,15 +2660,17 @@ class DataPage(QWidget):
         # 不写死时刻：时刻是可改的（盘上存的是 17:30），提示里写「17:00」就会
         # 和下面那行的时刻框对不上，用户分不清哪个在生效。
         self.lbl_tq_hint = QLabel(
-            "天勤那条（切换表 → 主连 → 真实合约 → 期权 → 复权）已并进上面那条，"
-            "Tushare 的期货日线 / 衍生在下面「补期货日线 + 衍生」那条，"
-            "美股也在那条、走东方财富。"
+            "天勤那条已并进上面那条：主连（日/时/5分）+ 真实合约 + EDB + 期权（日线）"
+            "→ 复权因子，终点都是最新交易日；Tushare 的期货日线 / 衍生和美股在下面那条。"
         )
         self.lbl_tq_hint.setObjectName("Hint")
         self.lbl_tq_hint.setWordWrap(True)
         self.lbl_tq_hint.setToolTip(
             "切换表每轮都真刷（不认「今天算过」），换月发生在盘中也能当天修掉；\n"
             "主连固定补 1d + 1h + 5m（日线排第一，它刷新交易日历）。\n\n"
+            "所有补数（手动 / 定时）起点可按区间不同，终点统一是**最新交易日**：\n"
+            "天勤 K 线盘中补到当前这根，收盘后补到当天；日线类（Tushare / EDB）\n"
+            "收盘前退回上一交易日、收盘后就是当天。\n\n"
             "当晚 21:00 起的夜盘归属下一个交易日，由次日这一轮一并补上；\n"
             "要在开盘前就有夜盘数据，把这条日程的时刻改到 08:50 左右即可。"
         )
@@ -3516,7 +3531,7 @@ class DataPage(QWidget):
         「无数据」，所以不能跟着 15:30 一起砍掉。
         """
         return [
-            {"key": "aux", "label": "天勤行情（切换表 + 主连 + 真实合约 + 期权 + 复权）",
+            {"key": "aux", "label": "天勤行情（切换表 + 主连 + 真实合约 + EDB + 期权 + 复权）",
              "chk": self.chk_auto, "times": [self.time_auto],
              "range": self.cb_auto_range, "markets": [],
              "aux": False, "chain": ["tq"]},
@@ -3604,7 +3619,8 @@ class DataPage(QWidget):
         label = (self._markets.get(mk) or {}).get("label") or mk
         # 盘后等 Tushare 发布当日日线。只在定时 + 国内期货上开：美股那条的
         # 「今天」是美东日期，等也没用（东财/ Tushare us_daily 的口径不同）。
-        wait = updater.WAIT_TODAY_SEC if (self._auto_wait and mk == "cn") else 0.0
+        # 正常 15:30 日盘已收盘；若某天晚开机 / 手动在盘后补，也等到当日收盘。
+        wait = updater.WAIT_TODAY_SEC if self._auto_wait and mk in ("cn", "us") else 0.0
         # 源按市场取：期货固定 Tushare；美股由 `_auto_advance` 的 `us_em` 步骤
         # 配成东方财富（`us_daily` 只有 5 次/天，定时那条必须能跑完）。
         src = self._auto_src.get(mk) or updater.SOURCE_TUSHARE
@@ -3681,6 +3697,8 @@ class DataPage(QWidget):
         self._upd_worker = UpdateWorker(
             mk, self.market_dir, key, source, rate,
             aux_contracts=aux_c, aux_options=aux_o,
+            # 手动与定时同一口径：都等到最新交易日，不留 T-1 的库尾
+            wait_today=updater.WAIT_TODAY_SEC,
         )
         self._upd_thread = QThread(self)
         self._upd_worker.moveToThread(self._upd_thread)
@@ -3748,7 +3766,11 @@ class DataPage(QWidget):
             days = next((d for k, _l, d in updater.RANGES
                          if k == self._auto_range), 1) or 1
             contracts = True
-            edb = False
+            # 每日自动补充要带上基本面（EDB）：只补 K 线的话，仓单 / 库存 / 利润
+            # 这些日频基本面会停在进入「每日自动补充」前的旧日期，截面因子和
+            # 品种筛选拿的是旧快照。EDB 只要几秒，放在这轮最前面跑（失败也不
+            # 拖累行情）。
+            edb = True
             options = True
             # 新挂牌合约在 `write_contracts` 里从 `days` 起下（已有数据的按库尾
             # 续），定时用 1 天会让「今天刚上市」的合约只有一根，展期曲线当天
@@ -3794,8 +3816,8 @@ class DataPage(QWidget):
         self.lbl_upd.setVisible(True)
         self.lbl_upd.setText(f"准备从天勤补 {span_lab}…")
         if auto:
-            self._log(f"—— 天勤 {span_lab}：切换表 → 主连（库尾 → 现在）→ "
-                      "真实合约 + 期权（强制）→ 复权因子")
+            self._log(f"—— 天勤 {span_lab}：切换表 → 主连（库尾 → 最新日）→ "
+                      "真实合约 + EDB + 期权（强制）→ 复权因子")
         else:
             span = self.cb_tq_range.currentText()
             self._log(
@@ -3837,8 +3859,11 @@ class DataPage(QWidget):
 
         if problems or err:
             if self._auto_run:
-                # 定时任务多半在没人看着的时候跑，模态框会一直挂在屏幕上
-                self._log("（定时补充：有失败项，见上；下次到点会再试）")
+                # 定时任务多半在没人看着的时候跑，模态框会一直挂在屏幕上；
+                # 但提示要逐条写进日志（否则「库尾停在 X」「仍在重试」全被吞掉）
+                self._log("（定时补充：有提示 / 失败项，见下；下次到点会再试）")
+                for p in problems[:12]:
+                    self._log("  · " + str(p))
             else:
                 more = f"\n… 另有 {len(problems) - 6} 条" if len(problems) > 6 else ""
                 QMessageBox.information(

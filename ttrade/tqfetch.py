@@ -919,7 +919,11 @@ def write_contracts(api, sym: str, ex: str, period: str, years: int,
     # 15m/30m 归到 5m、2h/4h 归到 1h：合约明细只有 5m/1h 两种，其余周期在读取时
     # 合并。不归一的话 `PERIOD_SEC[period]` 直接 KeyError
     period = source_period(period)
-    end = date.today()
+    # 终点统一到「最新交易日」（`updater.latest_day`）：交易日就是今天（盘中半根
+    # 也照写并打标记），周末退到周五。起点按回溯区间 / 库尾算，终点不许跟着变。
+    from .updater import latest_day
+
+    end = latest_day(closed_only=False)
     start = window_start(years, days)
 
     try:
@@ -941,17 +945,15 @@ def write_contracts(api, sym: str, ex: str, period: str, years: int,
             old += 1                      # 到期月份早于回溯区间，整段都不需要
             continue
         last = have.get(ts_code)
-        # 🔴 库尾落在最近 3 个日历日内的合约**一定要重下**，不认下面那个 5 天窗口。
-        # 那一根很可能就是正在走 / 刚走完的半根（这条路径不切尾根，天勤给什么写
-        # 什么），丢给 5 天窗口的话半根要等 5 天后才被覆盖，中间这几天展期因子
-        # 和合约明细全建在半根上。主连靠 `last - 3 天` 每轮重下尾巴自愈，这里
-        # 补上同一口径 —— 增量只有「最近还在成交」的那几个合约，量很小。
-        fresh = last is not None and last.date() >= end - timedelta(days=3)
+        # 🔴 已到期（月份早于当前月）且有数据才跳过；**没到期的一律续补到最新日**。
+        # 以前这里还有一条「`not fresh` 且库尾在 5 天内就跳过」的规则：看着像
+        # 省请求，实际是把「落后 4~5 天」的活跃合约（比如全市场 795 个合约停在
+        # 12-10，今天 12-15 正好差 5 天）每天跳过 —— 于是主连日线天天到最新，
+        # 真实合约的 1h / 5m 却永远停在旧日期，展期族因子整列断掉还不报错。
+        # 「最近 3 天必下」的初衷（半根要当轮覆盖）已由「没到期的全在 todo 里」
+        # 自然满足：它们会从 last-3 天重下到 end。
         if not force:
             if last is not None and _expired(ts_code, end):
-                skipped += 1
-                continue
-            if last is not None and not fresh and last.date() >= end - timedelta(days=5):
                 skipped += 1
                 continue
             if last is None and ts_code in empty and _expired(ts_code, end):
@@ -1057,7 +1059,9 @@ def write_main_many(api, pairs: list[tuple[str, str]], period: str, years: int,
     读取端对得上，也顺带避开 `PERIOD_SEC` 里没有 15m 的 KeyError。
     """
     period = source_period(period)
-    end = date.today()
+    from .updater import latest_day
+
+    end = latest_day(closed_only=False)
     hard_start = window_start(years, days)
     # 免费账户只能取最近一段，补历史缺口那段会拿到同一批数据、白跑一倍请求
     free_mode = not can_download(api)
