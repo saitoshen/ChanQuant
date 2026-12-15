@@ -11,14 +11,34 @@ permissions:
   contents: write
 
 jobs:
+  # 先建 Release，再让三个平台的 build job 各自把 zip 直接当 Release 资产传上去。
+  # 2026-12-15：不再用 upload-artifact / download-artifact 中转 —— 免费账户的
+  # artifact 配额被打爆后（"Artifact storage quota has been hit"，且用量要 6~12
+  # 小时才重算），即使删光旧 artifact，新构建也会在 upload-artifact 一步全红，
+  # 真正的包其实早就打包、自检通过了。直接传 Release 既绕开配额，也少一次
+  # 两三百 MB 的上传+下载。
+  prepare-release:
+    name: 创建 Release
+    if: ${{ contains(github.server_url, 'github.com') && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 创建空 Release（自动生成 release notes）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+
   build:
     name: ${{ matrix.label }}
+    needs: prepare-release
     # 🔴 只在 GitHub 上跑（2026-12-14）：本机 Gitea 也会读 `.github/workflows/`，
     # 它那边只有 Windows runner，macOS 两个矩阵 job 会永远 queued，Windows 也会
     # 重复构建一遍。这里用 server_url 把它挡掉，Windows 的构建交给
     # `.gitea/workflows/build-win.yml`（纯 bash、不依赖 JS action）。
     # GitHub 上 `github.server_url` 恒为 https://github.com。
-    if: contains(github.server_url, 'github.com')
+    # needs 的 prepare-release 只在 tag 时跑；workflow_dispatch 时它是 skipped，
+    # 所以用 !cancelled() + result != failure 让非 tag 的构建照常跑。
+    if: ${{ contains(github.server_url, 'github.com') && !cancelled() && needs.prepare-release.result != 'failure' }}
     runs-on: ${{ matrix.os }}
     # 2026-11-24 起 macOS arm64 **不再允许失败**（用户要求）。
     # 它从 v3.7.4 起自检稳定死在「构建主窗口（端到端）」、退出码 139，与 PySide6
@@ -415,44 +435,13 @@ jobs:
         shell: bash
         run: ls -lh dist/ || dir dist
 
-      - uses: actions/upload-artifact@v4
+      # 直接上传到 Release（2026-12-15）：不再走 upload-artifact，见 prepare-release
+      # 上面的说明。某个平台自检失败时这个 job 提前结束，其余平台照常各传各的。
+      - name: 上传到 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.archive }}
-          if-no-files-found: error
-          # **只留 1 天**。这个 artifact 的唯一用途是交给下面的 release job 拼
-          # Release 资产，几分钟就下走了。原先写 30 天，每次发版堆 1.07 GB，
-          # 攒到 161 个 / 35.7 GB 之后把账户的 artifact 配额打爆 ——
-          # 所有平台都卡在 upload-artifact 这一步，报
-          # "Artifact storage quota has been hit"，整个 Release 被跳过。
-          # 真包在 Release 里，不靠 artifact 长期留存。
-          retention-days: 1
+          tag_name: ${{ github.ref_name }}
+          files: ${{ matrix.archive }}
+          fail_on_unmatched_files: true
 
-  release:
-    name: 发布 Release
-    needs: build
-    # **不要求三个平台全绿**。2026-11-16 实测：同一份代码、同一个 tag，macOS 的
-    # 自检会**概率性**死在「构建主窗口（端到端）」（arm64 与 x64 轮流挂，换个
-    # tag 又都能过）—— 这是内存越界类的非确定性崩溃，不是版本问题，短时间修不掉。
-    # 而 `needs: build` 默认要求所有矩阵 job 成功，结果是一两个平台的偶发崩溃
-    # 把**三个平台的包全扣住**，连续 7 轮 Release 被 skip。
-    # 能出几个平台的包就发几个：Windows 是主力平台，不该被 macOS 的偶发崩溃拖住。
-    # 同上：Gitea 上这一步一律跳过，它的发版由 `.gitea` 的 workflow 直接用
-    # Gitea API 建 Release 并发附件（那边没有 softprops 这套 JS action）。
-    if: ${{ contains(github.server_url, 'github.com') && !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-        # 挂了的那一两个平台没有 artifact，不能让这里把发版也带下去
-        continue-on-error: true
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/**/*.zip
-          # 自动按提交生成 release notes。别同时写 `body` —— 两者一起给时
-          # softprops 会用 body 顶掉自动生成的内容，反而丢了这一版的变更清单。
-          generate_release_notes: true
-          # 某个平台没上传成功时，files 匹配不到不要紧，别让发版再挂一次
-          fail_on_unmatched_files: false
