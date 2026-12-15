@@ -19161,6 +19161,81 @@ def _run() -> tuple[bool, list[str]]:
 
     check("因子行情对照：缩放 + 横向滚动", _fcmp_zoom_scroll)
 
+    def _focus_series_cache():
+        """同一份 (df, 聚焦因子, outcome) 的 `_focus_series` 只算一次（2026-12-15）。
+
+        四格图和「因子行情对照」画的是同一个聚焦因子，各自调一次就会把
+        `factors.raw()` 算两遍：慢因子 `sector_mom_10` 一次 1.4 秒、
+        `macro_us_real10_lag1` 一次 0.8 秒，叠上去换一次因子白等一秒多 ——
+        用户报「加了因子行情对照之后慢了很多」的直接原因。按四件事钉住：
+        ① 同一份数据调两次只算一遍、返回同一份 Series；
+        ② 换因子键要重算（不能拿上一个因子的序列画）；
+        ③ 换 df 对象要重算（同键换了品种 / 周期 / 区间，序列就不同了）；
+        ④ `clear()` 要把缓存清掉（不留上一帧的行情）。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from gui import result_view as RV
+        from ttrade import factors as FAC
+
+        view = RV.ResultView("single")
+        view.pages()
+        try:
+            n = 120
+            idx = pd.bdate_range("2023-01-02", periods=n)
+            rng = np.random.default_rng(17)
+            px = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, n)))
+            df = pd.DataFrame({"open": px, "high": px, "low": px, "close": px,
+                               "volume": np.full(n, 1e5),
+                               "open_interest": np.full(n, 1e5)}, index=idx)
+            df.attrs["symbol"] = "RB"
+
+            calls = []
+            orig = FAC.raw
+
+            def spy(d, k):
+                calls.append(k)
+                return orig(d, k)
+
+            FAC.raw = spy
+            try:
+                s1, t1 = view._focus_series(df, "mom_60")
+                s2, t2 = view._focus_series(df, "mom_60")
+                if len(calls) != 1:
+                    raise RuntimeError(
+                        f"同一 (df, 因子) 调两次 `_focus_series` 算了 "
+                        f"{len(calls)} 遍 `factors.raw`（该只算 1 遍）")
+                if s1 is not s2 or t1 != t2:
+                    raise RuntimeError("缓存命中却没返回同一份序列")
+                view._focus_series(df, "mom_120")
+                if len(calls) != 2:
+                    raise RuntimeError("换了因子键还在用旧缓存（没重算）")
+                view._focus_series(df.copy(), "mom_120")
+                if len(calls) != 3:
+                    raise RuntimeError("换了 df 对象还在用旧缓存（没重算）")
+                # pack.fmat 分支（正常路径：因子就在 fmat 里）同样不许重算
+                ser = pd.Series(rng.normal(0, 1, n), index=idx)
+                from types import SimpleNamespace
+                out = SimpleNamespace(pack=SimpleNamespace(
+                    fmat=pd.DataFrame({"mom_60": ser})))
+                view.outcome = out
+                a1, _ = view._focus_series(df, "mom_60")
+                a2, _ = view._focus_series(df, "mom_60")
+                if a1 is not a2 or len(calls) != 3:
+                    raise RuntimeError("fmat 分支没走缓存 / 又去调了 factors.raw")
+                view.clear("暂无数据")
+                if getattr(view, "_focus_cache_one", None) is not None:
+                    raise RuntimeError("clear() 没清 `_focus_cache_one`")
+            finally:
+                FAC.raw = orig
+        finally:
+            view.deleteLater()
+        return ("同 (df, 因子, outcome) 只算一遍并复用同一 Series；换键 / 换 df "
+                "自动失效；clear() 清缓存（四格图与行情对照不再各算一遍 raw）")
+
+    check("因子行情对照：聚焦因子缓存不重复计算", _focus_series_cache)
+
     def _factor_tab_scope():
         """两页的因子表**范围不同**，谁也别把谁改掉（用户 2026-12-07）。
 

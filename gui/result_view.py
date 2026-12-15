@@ -1531,6 +1531,7 @@ class ResultView(QObject):
         不清的话会留着上一个策略的图，配上一句「数据缺失」，看起来像是这个
         策略算出来了但结论为空 —— 比直接空白更误导。
         """
+        self._focus_cache_one = None
         self.df = self.raw = self.res = self.bh = None
         self._leg_frames = {}
         self.trades = []
@@ -4031,22 +4032,36 @@ class ResultView(QObject):
         （`pack.score`，已经按策略的权重 / 定向合成好），不是某个单因子。
         其余情况用 `pack.fmat` 里那一列（实例列名，带周期后缀的也认），
         拿不到才退回 `factors.raw()` 重算。
+
+        🔴 2026-12-15 缓存「最近一次 (df 对象, key, outcome)」的结果：
+        四格图和右边「因子行情对照」画的是**同一个**聚焦因子，各自调一次会
+        把 `factors.raw()` 算两遍 —— 实测 `macro_us_real10_lag1` 一次 0.8 秒、
+        `sector_mom_10` 一次 1.4 秒，叠上去就是换一次因子白等一秒多（用户报
+        「加了行情对照之后慢了很多」的直接原因）。只缓存最近一份：df 换了
+        （换品种/周期/区间）或 outcome 换了就自动失效，不攒旧行情占内存。
         """
         out = self.outcome
+        cached = getattr(self, "_focus_cache_one", None)
+        if (cached is not None and cached[0] is df and cached[1] == key
+                and cached[2] is out):
+            return cached[3], cached[4]
         if key == COMBO_KEY and out is not None:
             sc = getattr(out.pack, "score", None)
             # `focus_tag` 只写「综合」两字：标题里已经带了「总体组合」，
             # 再拼「综合因子分数」会读成「总体组合综合因子分数」
-            return (sc.astype(float) if sc is not None else None), "（综合）"
-        if out is not None and getattr(out.pack, "fmat", None) is not None:
-            if key in out.pack.fmat.columns:
-                return out.pack.fmat[key].astype(float), ""
-        try:
-            base, _p = factors.split_spec(key)
-            f = factors.raw(df, base)
-            return f, ""
-        except Exception:                        # noqa: BLE001
-            return None, ""
+            res = ((sc.astype(float) if sc is not None else None), "（综合）")
+        elif (out is not None
+              and getattr(out.pack, "fmat", None) is not None
+              and key in out.pack.fmat.columns):
+            res = (out.pack.fmat[key].astype(float), "")
+        else:
+            try:
+                base, _p = factors.split_spec(key)
+                res = (factors.raw(df, base), "")
+            except Exception:                    # noqa: BLE001
+                res = (None, "")
+        self._focus_cache_one = (df, str(key), out, res[0], res[1])
+        return res
 
     def _plot_factor_charts_impl(self, df, cfg, rep, out) -> None:
         # 🔴 窗口在这里折成**根数**：`cfg.window` 存的是「交易日 / 根」两档，
