@@ -27,6 +27,12 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: utf-8
       GITEA: http://127.0.0.1:3000
+      # 2026-12-15：步骤里的 `python` 不要再靠 PATH 碰运气 —— 本机用户 PATH 里
+      # `%LOCALAPPDATA%\Microsoft\WindowsApps` 排在前面，那里的 python.exe 是
+      # 微软商店的占位符（运行直接退 49、无输出），工作流会秒挂且看不出原因。
+      # runner 的 config.yaml 里 envs.PATH 在 host 模式下实测没进到步骤环境，
+      # 所以这里显式钉死 anaconda 的解释器，所有步骤统一用 "$CQ_PY"。
+      CQ_PY: C:/ProgramData/anaconda3/python.exe
     steps:
       - name: 检出代码
         env:
@@ -64,7 +70,9 @@ jobs:
       - name: 检查依赖（不升级本机环境）
         run: |
           set -euo pipefail
-          python - <<'PY'
+          [ -x "$CQ_PY" ] || { echo "找不到 Python：$CQ_PY"; exit 1; }
+          "$CQ_PY" -V
+          "$CQ_PY" - <<'PY'
           import importlib, importlib.metadata as md, sys
 
           mods = ["PySide6.QtWidgets", "numpy", "pandas", "sklearn", "scipy",
@@ -88,12 +96,12 @@ jobs:
               print("\n".join(bad))
               raise SystemExit("依赖缺失：" + ", ".join(b.split(":")[0] for b in bad))
           PY
-          python -m PyInstaller --version || python -m pip install -q -i https://pypi.tuna.tsinghua.edu.cn/simple pyinstaller
+          "$CQ_PY" -m PyInstaller --version || "$CQ_PY" -m pip install -q -i https://pypi.tuna.tsinghua.edu.cn/simple pyinstaller
 
       - name: 确认 CTP 可加载（不重装）
         run: |
           set -euo pipefail
-          python -c "from ttrade import ctp_channel as C; ok, why = C.available('ctp'); print('CTP 可用:', ok, '|', why); raise SystemExit(0 if ok else 1)"
+          "$CQ_PY" -c "from ttrade import ctp_channel as C; ok, why = C.available('ctp'); print('CTP 可用:', ok, '|', why); raise SystemExit(0 if ok else 1)"
 
       # 打包机是**干净克隆**，没有 data_tq/tq_lite.duckdb（它不进 git，288MB）。
       # 从本实例的 data-2026-10 release 取，和 GitHub 那边取的是同一份内容。
@@ -103,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p data_tq
-          python - "$TOKEN" <<'PY'
+          "$CQ_PY" - "$TOKEN" <<'PY'
           import json, os, sys, urllib.request
 
           tok, repo = sys.argv[1], os.environ["GITHUB_REPOSITORY"]
@@ -132,7 +140,7 @@ jobs:
       - name: 打包
         run: |
           set -euo pipefail
-          python build.py
+          "$CQ_PY" build.py
           ls -lh dist/
 
       # 打包版必须**单独**再跑一次自检：源码自检全绿、包里少 DLL 照样能用
@@ -145,7 +153,7 @@ jobs:
           # 删旧日志用 python 而不是 rm：本机从某些 shell 启动 runner 时，PATH 里
           # 的 rm 被替换成带安全检查的包装（第一次跑就是死在
           # `[safe-delete] embedded drive prefix is not allowed`，自检根本没开始）。
-          python - "$log" <<'PY'
+          "$CQ_PY" - "$log" <<'PY'
           import os, sys
           for p in sys.argv[1:]:
               try:
@@ -174,7 +182,7 @@ jobs:
           TOKEN: ${{ secrets.CI_TOKEN }}
         run: |
           set -euo pipefail
-          python - "$TOKEN" <<'PY'
+          "$CQ_PY" - "$TOKEN" <<'PY'
           import json, os, sys, urllib.request
 
           tok = sys.argv[1]
