@@ -163,8 +163,12 @@ def _connect(read_only: bool = False):
 FETCH_TIMEOUT = 90.0
 
 
-def fetch_watchdog(code: str, api=None, timeout: float | None = None) -> pd.Series:
+def fetch_watchdog(code: str, api=None, timeout: float | None = None,
+                   since: date | None = None) -> pd.Series:
     """`fetch()` 的**带超时**版本：超时返回空 Series（当作「无数据」）。
+
+    `since` 传给 `fetch()` 作为增量起点（库里最后一天往前 `OVERLAP_DAYS` 天），
+    没有本地记录时传 None 走全史 `DEFAULT_START`。
 
     ⚠️ 副作用要说清楚：超时后那个线程**还在后台跑**（Python 没有强制杀线程的
     办法）。它跑完会自己退出，不会累积 —— 前提是 `fetch()` 里没有死循环。
@@ -179,7 +183,7 @@ def fetch_watchdog(code: str, api=None, timeout: float | None = None) -> pd.Seri
 
     def _run():
         try:
-            box.append(fetch(code, api=api))
+            box.append(fetch(code, api=api, since=since))
         except Exception as exc:            # noqa: BLE001 - fetch 本来就不该抛
             err.append(exc)
 
@@ -243,9 +247,17 @@ def _span(start: date, end: date, years: int = 3):
         cur = nxt + timedelta(days=1)
 
 
-def _tushare_series(api, code: str) -> pd.Series:
-    """从 Tushare 拉一条日频序列。返回 index=date 的 float Series。"""
-    s, e = DEFAULT_START, date.today()
+def _tushare_series(api, code: str, start: date | None = None) -> pd.Series:
+    """从 Tushare 拉一条日频序列。返回 index=date 的 float Series。
+
+    `start` 是增量起点：库里有记录时只从 `last - OVERLAP_DAYS` 拉，不再每轮
+    从 2006 年整段重下（2026-12-15 用户反馈「下载很慢、还超时」：以前每次
+    SHIBOR 7 个块、美元指数 6 币种 × 7 块 = 42 个请求，一轮上百个请求，
+    碰上 Tushare 限频/抖动就一个个撞 90 秒超时）。
+    """
+    s, e = (start or DEFAULT_START), date.today()
+    if s > e:                       # 库尾已到未来（换了机器时钟）不当空跑
+        s = e
 
     if code in ("shibor_on", "shibor_3m"):
         field = "on" if code == "shibor_on" else "3m"
@@ -269,7 +281,7 @@ def _tushare_series(api, code: str) -> pd.Series:
 
     if code in ("usdcnh", "dxy"):
         if code == "dxy":
-            return _dxy(api)
+            return _dxy(api, start=s)
         # 美元指数在 Tushare 的外汇表里叫 `USDOLLAR.FXCM`，但它 2023-06 就断更了，
         # 而且量纲是 12947 这种（不是 104 那种 DXY 点数）—— 所以不用它，
         # 改成用六个构成货币按 ICE 官方公式合成，见 `_dxy()`。
@@ -335,16 +347,18 @@ def _fx_mid(api, ts_code: str, start: date, end: date) -> pd.Series:
     return _concat(parts)
 
 
-def _dxy(api) -> pd.Series:
+def _dxy(api, start: date | None = None) -> pd.Series:
     """用六个构成货币合成美元指数。
 
     为什么不用现成的：Tushare 的 `USDOLLAR.FXCM` 2023-06 断更，量纲还是
     12947 这种；东方财富的 `100.UDI` 网络不稳（代理经常断）。自己合成
     反而最稳 —— 六个货币对全都有 2006 年以来的日线，公式是公开的。
+
+    `start` 同 `_tushare_series`：增量时只拉最近一段，6 个币种各 1 个请求。
     """
     frames = {}
     for code, w in _DXY_BASKET:
-        s = _fx_mid(api, code, DEFAULT_START, date.today())
+        s = _fx_mid(api, code, start or DEFAULT_START, date.today())
         if len(s) == 0:
             return pd.Series(dtype=float)
         frames[w] = s
@@ -544,8 +558,32 @@ def _em_pmi(start: date) -> pd.Series:
     return _finish(pub, pd.to_numeric(df["MAKE_INDEX"], errors="coerce"))
 
 
-def fetch(code: str, api=None) -> pd.Series:
+_PRO_MACRO = None
+
+
+def _macro_api():
+    """宏观专用的 Tushare 客户端：把单次请求超时降到 20 秒。
+
+    `futures.get_pro()` 默认 timeout=30（tushare 1.4.29 的 `pro_api(timeout=30)`），
+    叠加 `_retry` 3 次 + 退避 = 90 秒以上，正好撞上 `FETCH_TIMEOUT=90` 的看门狗，
+    一次抖动就被判「超时跳过」。20 秒 × 3 次 + 退避 ≈ 65 秒，留出余量；增量后
+    每条序列通常 1~2 个请求、正常 0.2 秒级，20 秒足够。
+    """
+    global _PRO_MACRO
+    if _PRO_MACRO is None:
+        import tushare as ts
+
+        from .futures import read_token
+
+        _PRO_MACRO = ts.pro_api(read_token(), timeout=20)
+    return _PRO_MACRO
+
+
+def fetch(code: str, api=None, since: date | None = None) -> pd.Series:
     """拉一条宏观序列。取不到就返回空 Series（不抛）。
+
+    `since`：增量起点（库尾 - OVERLAP_DAYS）。Tushare 日频按它切块，不再每轮
+    从 2006 年重下全史；东财/财政部/纽约联储本来就是单次或近两年口径。
 
     🔴 **这里没有超时** —— 真正带超时的是 `fetch_watchdog()`。`update()` 走它。
     改这个函数时别在里头加 `requests.get(...)` 之外的阻塞等（重试循环之类），
@@ -572,18 +610,21 @@ def fetch(code: str, api=None) -> pd.Series:
                 from . import macro_nyfed as _NF
 
                 if code == "us_fed_target":
-                    # 2026-12-15：先走 FRED 长历史（2000 起，DFEDTAR + 区间中值），
-                    # FRED 不通再退回纽约联储（只有 2020 起 / 近期 2 年）
-                    try:
-                        s = _NF.fetch_target_history()
-                    except Exception:        # noqa: BLE001
-                        s = pd.Series(dtype=float)
+                    # 日常增量先用纽约联储最近 2 年（2~3 个请求、实测几秒）；
+                    # FRED 长历史（3 条 CSV 串行，实测 10~21 秒一条）只在
+                    # 纽约联储取不到时兜底，手动「补历史」仍走 fetch_target_history。
+                    # 以前每轮都先拉 FRED，光是它就 40 秒以上，一重试就撞 90 秒。
+                    s = _NF.fetch_recent(2)
                     if s is None or not len(s):
-                        s = _NF.fetch_recent(2)
+                        try:
+                            s = _NF.fetch_target_history()
+                        except Exception:    # noqa: BLE001
+                            s = pd.Series(dtype=float)
                 else:
-                    d = _NF.fetch(start=None)
-                    s = (d["effr"].astype(float) if not d.empty
-                         else pd.Series(dtype=float))
+                    # EFFR 也只拉近两年、单次请求（原来 start=None 从 2020 起逐
+                    # 7 年请求，某一年慢就整条超时）；历史早在库里，增量覆盖
+                    # 400 天重叠
+                    s = _NF.fetch_effr_recent(2)
                 if s is not None and len(s):
                     return s
             except Exception:  # noqa: BLE001
@@ -633,36 +674,47 @@ def fetch(code: str, api=None) -> pd.Series:
                 pass
             return pd.Series(dtype=float)
         if api is None:
-            from .futures import get_pro
-
-            api = get_pro()
-        return _tushare_series(api, code)
+            api = _macro_api()
+        return _tushare_series(api, code, start=since)
     except Exception:  # noqa: BLE001
         return pd.Series(dtype=float)
 
 
 def _derive(store: dict[str, pd.Series]) -> None:
-    """合成派生序列：10Y−2Y 利差、标普 20 日波动。"""
-    y2, y10 = store.get("us_y2"), store.get("us_y10")
-    if y2 is not None and y10 is not None and len(y2) and len(y10):
+    """合成派生序列：10Y−2Y 利差、标普 20 日波动。
+
+    依赖项本轮抓取失败/超时时回退到库里已有的序列（`series()`）：以前只用
+    `store`，上游一条超时（比如 us_y10）就把派生 10Y−2Y 一起漏掉。
+    """
+    def _dep(code: str) -> pd.Series:
+        s = store.get(code)
+        if s is not None and len(s):
+            return s
+        try:
+            return series(code)
+        except Exception:  # noqa: BLE001
+            return pd.Series(dtype=float)
+
+    y2, y10 = _dep("us_y2"), _dep("us_y10")
+    if len(y2) and len(y10):
         j = pd.concat([y2.rename("a"), y10.rename("b")], axis=1).dropna()
         if len(j):
             store["us_10y2y"] = (j["b"] - j["a"]).sort_index()
 
-    r5, r10 = store.get("us_real5"), store.get("us_real10")
-    if r5 is not None and r10 is not None and len(r5) and len(r10):
+    r5, r10 = _dep("us_real5"), _dep("us_real10")
+    if len(r5) and len(r10):
         j = pd.concat([r5.rename("a"), r10.rename("b")], axis=1).dropna()
         if len(j):
             store["us_real10_5"] = (j["b"] - j["a"]).sort_index()
 
-    r10b, r30 = store.get("us_real10"), store.get("us_real30")
-    if r10b is not None and r30 is not None and len(r10b) and len(r30):
+    r10b, r30 = _dep("us_real10"), _dep("us_real30")
+    if len(r10b) and len(r30):
         j = pd.concat([r10b.rename("a"), r30.rename("b")], axis=1).dropna()
         if len(j):
             store["us_real30_10"] = (j["b"] - j["a"]).sort_index()
 
-    spx = store.get("spx")
-    if spx is not None and len(spx) > 25:
+    spx = _dep("spx")
+    if len(spx) > 25:
         r = spx.pct_change()
         store["spx_vol20"] = (r.rolling(20, min_periods=15).std(ddof=1)
                               * (244.0 ** 0.5) * 100.0).dropna()
@@ -686,11 +738,9 @@ def update(api=None, codes: list[str] | None = None,
 
     last: dict[str, date] = {}
     if incremental and not replace:
-        # 🔴 先报一声「读库」再进循环（2026-12-11）：读到库里的 last 有可能卡
-        # （DuckDB 被另一个写事务占着，最多重试 0.8 秒后抛，一般是快的），
-        # 但更重要的是**用户要在点下去的一瞬间就看到进度条动了**。
-        # 之前这里一声不响，界面上停在 worker 自己那句「读取本地库…」，
-        # 分不清是在跑还是死了。
+        # 🔴 先报一声「读库」（2026-12-11）。实测读 16MB 库只要 0.03 秒；
+        # 用户看到的「读取本地库很久」其实是第一条序列抓取时的 90 秒超时
+        # （旧版按 2006 起全史重下 + 一次抖动就撞看门狗），说明见下方增量起点。
         if progress is not None:
             progress(0, len(codes), "宏观：读取本地库（增量起点）…")
         try:
@@ -702,42 +752,122 @@ def update(api=None, codes: list[str] | None = None,
                         last[str(c)] = d
         except Exception:  # noqa: BLE001
             last = {}
+            if progress is not None:
+                progress(0, len(codes),
+                         "宏观：本地库暂时读不到（被占用？），只能按全史抓取…")
+        else:
+            if progress is not None:
+                progress(0, len(codes),
+                         f"宏观：库里有 {len(last)} 条记录，按各自库尾增量抓取")
+
+    # 每条序列的增量起点：库尾 - OVERLAP_DAYS（宏观会被修订，往前多抓一段
+    # 覆盖住）。📌 关键改动（2026-12-15）：旧版虽然算出了 cut，但只在下载完
+    # **全史**之后才裁剪；Tushare 序列每条要 7 个块、美元指数 42 个块，一轮
+    # 上百个请求，碰上 Tushare 限频/抖动就连续撞 90 秒超时。现在直接把这个
+    # 起点传给 `fetch()`，正常一轮只剩 1~2 个块/条。
+    since_map: dict[str, date | None] = {}
+    for code in codes:
+        cut = last.get(code)
+        if cut is None:
+            since_map[code] = None
+        else:
+            since_map[code] = max(DEFAULT_START,
+                                  cut - timedelta(days=OVERLAP_DAYS))
+
+    def _extra_rows(code: str, s: pd.Series) -> pd.Series:
+        cut = last.get(code)
+        if cut is None:
+            return s
+        return s[s.index >= pd.Timestamp(cut) - pd.Timedelta(days=OVERLAP_DAYS)]
 
     store: dict[str, pd.Series] = {}
+    retry_codes: list[str] = []
     for i, code in enumerate(codes):
         if cancel is not None and cancel():
             break
         if progress is not None:
             progress(i, len(codes), f"宏观 {i + 1}/{len(codes)}　{SERIES[code][0]}")
         # 🔴 带超时抓取（2026-12-11）：`fetch()` 里的网络请求一个都没设 timeout，
-        # 一条挂住就整轮停死（用户报「8:30 开始到 8:38 没动」）。超时按「无数据」
+        # 一条挂住就整轮停死（用户报「8:30 开始到 8:38 没动」）。超时按「失败」
         # 处理，继续下一条 —— 宁可这一条今天空着，不能把后面 25 条全拖死。
         try:
-            s = fetch_watchdog(code, api=api)
+            s = fetch_watchdog(code, api=api, since=since_map.get(code))
         except TimeoutError as exc:
             stats["failed"] += 1
-            stats["detail"][code] = str(exc)
+            # detail 以「失败」开头，界面 `_on_macro_done` 才会把它列进
+            # 「抓取失败：…」；旧版存的是「xxx 抓取超时」导致超时那几条在
+            # 汇总里静默消失，看起来像「数据漏了」。
+            stats["detail"][code] = f"失败：{exc}"
+            retry_codes.append(code)
             if progress is not None:
-                progress(i + 1, len(codes), f"宏观 {i + 1}/{len(codes)}　超时跳过")
+                progress(i + 1, len(codes),
+                         f"宏观 {i + 1}/{len(codes)}　{code} 超时，稍后重试")
+            continue
+        except Exception as exc:  # noqa: BLE001
+            stats["failed"] += 1
+            stats["detail"][code] = f"失败：{type(exc).__name__}: {exc}"
+            retry_codes.append(code)
+            if progress is not None:
+                progress(i + 1, len(codes),
+                         f"宏观 {i + 1}/{len(codes)}　{code} 出错，稍后重试")
             continue
         if s is None or len(s) == 0:
             stats["empty"] += 1
             stats["detail"][code] = "无数据"
             continue
-        cut = last.get(code)
-        if cut is not None:
-            s = s[s.index >= pd.Timestamp(cut) - pd.Timedelta(days=OVERLAP_DAYS)]
+        s = _extra_rows(code, s)
         if len(s) == 0:
             stats["empty"] += 1
+            stats["detail"][code] = "无数据"
             continue
         store[code] = s
         stats["ok"] += 1
         stats["detail"][code] = f"{len(s)} 行"
 
+    # 第 2 轮：只重试刚才超时/出错的（增量后每条都很轻）。抖动挂掉的序列
+    # 不重试就直接跳过，等于这一轮的数据漏了 —— 用户 2026-12-15 反馈的
+    # 「有些数据还漏了」就是这些超时条目。
+    if retry_codes and not (cancel is not None and cancel()):
+        if progress is not None:
+            progress(0, len(codes),
+                     f"宏观：{len(retry_codes)} 条超时/出错，开始第 2 轮重试…")
+        for code in list(retry_codes):
+            if cancel is not None and cancel():
+                break
+            idx = codes.index(code)
+            if progress is not None:
+                progress(idx, len(codes),
+                         f"宏观 重试 {idx + 1}/{len(codes)}　{SERIES[code][0]}")
+            try:
+                s = fetch_watchdog(code, api=api, since=since_map.get(code))
+            except TimeoutError as exc:
+                if progress is not None:
+                    progress(idx + 1, len(codes),
+                             f"宏观 重试 {idx + 1}/{len(codes)}　{code} 仍然超时")
+                stats["detail"][code] = f"失败：{exc}（重试仍超时）"
+                continue
+            except Exception as exc:  # noqa: BLE001
+                stats["detail"][code] = (
+                    f"失败：{type(exc).__name__}: {exc}（重试仍失败）")
+                continue
+            if s is None or len(s) == 0:
+                continue
+            s = _extra_rows(code, s)
+            if len(s) == 0:
+                continue
+            stats["failed"] = max(0, stats["failed"] - 1)
+            store[code] = s
+            stats["ok"] += 1
+            stats["detail"][code] = f"{len(s)} 行（第 2 轮重试成功）"
+
     _derive(store)
-    # 派生序列在循环里没有对应 code，补记一笔，否则统计里永远是「缺两个」
+    # 派生序列在循环里没有对应 code（fetch 返回空），补记一笔，否则统计里
+    # 永远是「缺两个」；上游超时的情况 `_derive` 会回退库里数据，不再漏掉。
     for code in ("us_10y2y", "us_real10_5", "us_real30_10", "spx_vol20"):
-        if code in store and stats["detail"].get(code) == "无数据":
+        if code not in store:
+            continue
+        _d = str(stats["detail"].get(code, "") or "无数据")
+        if _d == "无数据" or _d.startswith("失败"):
             stats["detail"][code] = f"{len(store[code])} 行（派生）"
             stats["ok"] += 1
             stats["empty"] = max(0, stats["empty"] - 1)

@@ -77,8 +77,11 @@ def _fred_series(series_id: str) -> pd.Series:
 
     # ⚠️ 2026-12-15 实测：带 Chrome UA 走 FRED 会 ReadTimeout（90 秒都回不来），
     # 换简单的 curl UA 9 秒就拿到 —— 别用 `macro_treasury.UA` 那个浏览器 UA。
+    # 2026-12-15：FRED 慢（实测单条 10~21 秒），日常增量已改成优先纽约联储；
+    # 这里只留作兜底 / 手动补历史，超时 30 秒、2 次，别把日常一轮拖过 90 秒。
     txt = _get("https://fred.stlouisfed.org/graph/fredgraph.csv?id=" + series_id,
-               timeout=60, headers={"User-Agent": "curl/8.5.0", "Accept": "*/*"})
+               timeout=30, retries=2,
+               headers={"User-Agent": "curl/8.5.0", "Accept": "*/*"})
     if not txt:
         return pd.Series(dtype=float)
     df = pd.read_csv(io.StringIO(txt))
@@ -152,12 +155,17 @@ def fetch(start: date | None = None, end: date | None = None) -> pd.DataFrame:
         except Exception:        # noqa: BLE001 - 单年失败不拖垮整轮
             pass
         y += 1
-    if not rows:
-        return pd.DataFrame(columns=["effr", "target_lo", "target_hi", "target_mid"])
+    return _rows_to_df(rows)
 
+
+def _rows_to_df(rows: list[dict]) -> pd.DataFrame:
+    """把纽约联储 `refRates` 原始记录整理成按日期升序的 DataFrame。"""
+    cols = ["effr", "target_lo", "target_hi", "target_mid"]
+    if not rows:
+        return pd.DataFrame(columns=cols)
     df = pd.DataFrame(rows)
     if "effectiveDate" not in df.columns:
-        return pd.DataFrame(columns=["effr", "target_lo", "target_hi", "target_mid"])
+        return pd.DataFrame(columns=cols)
     out = pd.DataFrame({
         "dt": pd.to_datetime(df["effectiveDate"], errors="coerce"),
         "effr": pd.to_numeric(df.get("percentRate"), errors="coerce"),
@@ -168,7 +176,22 @@ def fetch(start: date | None = None, end: date | None = None) -> pd.DataFrame:
     # 目标区间的中值：加息/降息看的是它（一次决议跳 25bp，EFFR 只是区间内波动）
     out["target_mid"] = (out["target_lo"] + out["target_hi"]) / 2.0
     out = out.drop_duplicates(subset=["dt"], keep="last").set_index("dt")
-    return out[["effr", "target_lo", "target_hi", "target_mid"]]
+    return out[cols]
+
+
+def _fetch_recent_df(n_years: int = 2) -> pd.DataFrame:
+    """最近 n 年，**一次**请求拿整段（不再按年循环）。
+
+    🔴 2026-12-15：按年循环要 3 次请求，实测经常总耗时 20~50 秒（某一年或代理
+    一抖就要重试 25 秒），日常更新里两条利率直接变成最慢的条目。接口本身支持
+    任意区间，2024-11 ~ 2026-12 一个请求 1.9 秒就拿全 —— 改成单次。
+    """
+    start = max(date.today() - timedelta(days=365 * int(n_years) + 5), EARLIEST)
+    try:
+        rows = _fetch_range(start, date.today())
+    except Exception:            # noqa: BLE001
+        return pd.DataFrame(columns=["effr", "target_lo", "target_hi", "target_mid"])
+    return _rows_to_df(rows)
 
 
 def fetch_recent(n_years: int = 2) -> pd.Series:
@@ -176,11 +199,18 @@ def fetch_recent(n_years: int = 2) -> pd.Series:
 
     返回的是**水平值**（%），因子层会再转扩张分位。
     """
-    start = max(date.today() - timedelta(days=365 * int(n_years) + 5), EARLIEST)
-    df = fetch(start=start)
+    df = _fetch_recent_df(n_years)
     if df.empty:
         return pd.Series(dtype=float)
     return df["target_mid"].astype(float).sort_index()
+
+
+def fetch_effr_recent(n_years: int = 2) -> pd.Series:
+    """增量口径：最近 n 年的 EFFR 实际成交利率（单次请求）。"""
+    df = _fetch_recent_df(n_years)
+    if df.empty:
+        return pd.Series(dtype=float)
+    return df["effr"].astype(float).sort_index()
 
 
 if __name__ == "__main__":       # 手动核对：python -m ttrade.macro_nyfed

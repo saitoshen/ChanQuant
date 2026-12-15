@@ -6100,6 +6100,73 @@ def _run() -> tuple[bool, list[str]]:
 
     check("Tushare 外汇表的标签偏移（用 5m 汇率反推）", _macro_label_offset)
 
+    def _macro_fast_incremental():
+        """宏观更新提速与不漏数的判据（2026-12-15 用户反馈）。
+
+        用户现象：宏观一轮很多「超时跳过」、下载慢、数据还漏。
+        实测网络本身快（Tushare 0.2s、东财 0.1s、财政部 1~2s），根因是：
+          ① 每轮从 2006 重下全史（SHIBOR 7 块、美元指数 42 块，一轮上百请求）；
+          ② 财政部 `_get` 40s×4=160s、Tushare 30s×3=90s+，都超过 90s 看门狗；
+          ③ 纽约联储按年循环（3~7 个请求，实测 20~50s）且目标利率先拉 FRED
+             （3 条 CSV 串行 40s+）；
+          ④ 超时后不重试、detail 不以「失败」开头导致汇总里静默消失，
+             派生序列只看本轮 store，上游一超时就跟着漏。
+        这条用例把修好的关键点钉住：增量起点下传、超时重试、失败标记、
+        派生回退、纽约联储单请求、请求超时预算。
+        """
+        import inspect
+        from ttrade import macro as M
+        from ttrade import macro_treasury as MT
+        from ttrade import macro_nyfed as NF
+
+        bad: list[str] = []
+        if "since" not in inspect.signature(M.fetch_watchdog).parameters:
+            bad.append("fetch_watchdog 没有 since 参数")
+        if "since" not in inspect.signature(M.fetch).parameters:
+            bad.append("fetch 没有 since 参数")
+        if "start" not in inspect.signature(M._tushare_series).parameters:
+            bad.append("_tushare_series 没有 start 参数")
+        if "start or DEFAULT_START" not in inspect.getsource(M._tushare_series):
+            bad.append("_tushare_series 没有用增量起点")
+        if "start or DEFAULT_START" not in inspect.getsource(M._dxy):
+            bad.append("_dxy 仍从 2006 全史拉")
+        usrc = inspect.getsource(M.update)
+        if "since_map" not in usrc:
+            bad.append("update 没把增量起点下传 fetch")
+        if "retry_codes" not in usrc:
+            bad.append("超时后没有第 2 轮重试")
+        if "失败：" not in usrc:
+            bad.append("超时 detail 不以「失败」开头，汇总会漏报")
+        if "超时跳过" in usrc:
+            bad.append("还在用「超时跳过」不重试")
+        fsrc = inspect.getsource(M.fetch)
+        if "fetch_recent(2)" not in fsrc:
+            bad.append("目标利率日常没走纽约联储近期")
+        if "fetch_effr_recent" not in fsrc:
+            bad.append("EFFR 没走纽约联储单请求近期")
+        if "_NF.fetch_target_history()" in fsrc and \
+                fsrc.find("_NF.fetch_recent(2)") > fsrc.find("_NF.fetch_target_history()"):
+            bad.append("目标利率仍先拉 FRED 长历史")
+        if "series(code)" not in inspect.getsource(M._derive):
+            bad.append("派生序列上游缺失时没回退库里数据")
+        if "fetch_effr_recent" not in inspect.getsource(NF) or \
+                "_fetch_recent_df" not in inspect.getsource(NF):
+            bad.append("纽约联储没有单请求近期接口")
+        sig = inspect.signature(MT._get)
+        if int(sig.parameters["timeout"].default) > 25:
+            bad.append(f"财政部 _get timeout={sig.parameters['timeout'].default} 超过看门狗预算")
+        if int(sig.parameters["retries"].default) > 3:
+            bad.append(f"财政部 _get retries={sig.parameters['retries'].default} 过多")
+        if M.FETCH_TIMEOUT > 120:
+            bad.append(f"FETCH_TIMEOUT={M.FETCH_TIMEOUT} 太大")
+        if bad:
+            raise RuntimeError("；".join(bad))
+        return ("增量起点下传 + 超时第2轮重试 + 失败标记 + 派生回退 + "
+                "纽约联储单请求 + 财政部请求预算都在")
+
+    check("宏观更新增量抓取与超时重试（2026-12-15 提速/防漏）",
+          _macro_fast_incremental)
+
     def _macro_index_offset():
         """四个外盘指数的**标签反推**：行 D 必须真的是 D 那天的收盘。
 

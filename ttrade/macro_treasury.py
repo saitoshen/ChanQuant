@@ -93,7 +93,7 @@ DEFAULT_DB = os.path.join(_ROOT, "data_tq", "edb.duckdb")
 
 
 # ── 取数 ────────────────────────────────────────────────────────────────────
-def _get(url: str, timeout: int = 40, retries: int = 4,
+def _get(url: str, timeout: int = 25, retries: int = 3,
          headers: dict | None = None) -> str | None:
     """拿文本。404 当「这一年没有数据」返回 None；其它错重试。
 
@@ -102,7 +102,11 @@ def _get(url: str, timeout: int = 40, retries: int = 4,
     之前三轮重试全走代理，一次抖动就把整年数据静默丢掉（`fetch_year` 吞掉
     RuntimeError → 序列莫名变短）。所以**奇偶轮交替**：偶数轮走环境默认
     （含代理），奇数轮 `trust_env=False` 直连 —— 需要代理的场景和不需要代理
-    的场景都能拿到；超时给足 40 秒，FRED 慢时也不误判。
+    的场景都能拿到。
+    ⚠️ 2026-12-15 二次调整：`timeout=40 / retries=4` 的最坏耗时是 160 秒，
+    而宏观每条序列套着 `FETCH_TIMEOUT=90` 的看门狗 —— 财政部一抖动，美债
+    2Y/10Y/实际 5Y/10Y/30Y 五条会接连撞 90 秒超时、整条丢失。改成 25 秒 ×
+    3 次（最坏约 78 秒）留在看门狗预算内；实测一次 CSV 只要 1~2 秒，25 秒足够。
     """
     import requests
 

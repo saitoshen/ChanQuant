@@ -3835,7 +3835,9 @@ class DataPage(QWidget):
             self.prog_update.setValue(done)
         self.lbl_upd.setText(msg)
         # 每个品种一行太吵，只在有进展时写日志；调用方给的消息里已经带了计数
-        if done > 0 or total == 0:
+        # 宏观例外：第一条序列（done=0）也开始写日志，否则界面一直停在 worker
+        # 那句「读取本地库…」上，看起来像卡在读库（2026-12-15 用户）。
+        if done > 0 or total == 0 or msg.startswith("宏观"):
             self._log(msg)
 
     def _on_update_done(self, res) -> None:
