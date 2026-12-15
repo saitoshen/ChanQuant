@@ -336,14 +336,41 @@ class FactorPanel(QWidget):
         perf = pages.get("绩效对比") or pages.get("绩效")
         if perf is None:                         # 真取不到就报出来，别留白板
             raise RuntimeError(f"ResultView 页签里没有绩效页：{list(pages)}")
+        # 🔴 布局（2026-12-15 用户）：上面只留「因子IC表 + 四格图」两栏；
+        # 「因子行情对照」从上面右侧摘下来，挪到**下面左边**，和「绩效对比」
+        # 并排 —— 绩效对比收窄到右边（以前它横跨整个底部）。
+        # 研究页的「因子分析」页签不走这里，仍是原来的三栏并排。
+        top_page = pages["因子分析"]
+        fcmp = getattr(self.view, "fcmp_panel", None)
+        if fcmp is not None:
+            fcmp.setParent(None)
+            try:
+                fcmp.layout().setContentsMargins(0, 0, 8, 0)   # 挪到左边，边距换边
+            except Exception:                                # noqa: BLE001
+                pass
+            bottom = QSplitter(Qt.Horizontal)
+            bottom.setChildrenCollapsible(False)
+            bottom.addWidget(fcmp)
+            bottom.addWidget(perf)
+            # 行情对照保持原来约 460 的宽度；绩效对比占右边剩余空间（比原来
+            # 横跨全宽时缩窄）
+            bottom.setStretchFactor(0, 0)
+            bottom.setStretchFactor(1, 1)
+            bottom.setSizes([460, 760])
+            fs = getattr(self.view, "_factor_splitter", None)
+            if fs is not None:
+                fs.setSizes([520, 900])
+            lower = bottom
+        else:
+            lower = perf
         split = QSplitter(Qt.Vertical)
         split.setChildrenCollapsible(False)
-        split.addWidget(pages["因子分析"])
-        split.addWidget(perf)
+        split.addWidget(top_page)
+        split.addWidget(lower)
         split.setSizes([520, 420])
         root.addWidget(split, 1)
-        # 双击因子表某一行 ⇒ 切到那个因子（用户 2026-12-05）：右上四格图和右下
-        # 绩效换成它的，左边「单因子」下拉跟着变。
+        # 双击因子表某一行 ⇒ 切到那个因子（用户 2026-12-05）：上面四格图和下面
+        # 左边的行情对照、右边的绩效都换成它的，左边「单因子」下拉跟着变。
         # 表格默认 `NoSelection`，这里放开成「整行单选」—— 双击要有落点，用户
         # 也得看见自己点的是哪一行。
         tbl = getattr(self.view, "tbl_factor", None)

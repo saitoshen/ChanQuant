@@ -1161,6 +1161,11 @@ class ResultView(QObject):
         self.lbl_fcmp_win.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         hb.addWidget(self.lbl_fcmp_win)
         r2.addWidget(bar)
+        # 因子面板那边会把它从上面三栏里摘出来、挪到「绩效对比」左边（2026-12-15
+        # 用户：「把因子行情对照挪到下面左边，绩效对比往右缩」）。研究页的
+        # 「因子分析」页签仍按原样三栏并排，所以这里只存引用，不改变默认布局。
+        self.fcmp_panel = right2
+        self._factor_splitter = splitter
         splitter.addWidget(right2)
 
         splitter.setStretchFactor(0, 0)

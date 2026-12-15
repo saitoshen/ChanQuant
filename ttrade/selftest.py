@@ -18894,6 +18894,11 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("取绩效页没按 single 视图的标题「绩效对比」")
         if "_fill_symbols()" not in src:
             raise RuntimeError("构造后没填下拉 ⇒ 用户点分析只会得到「先选品种和因子」")
+        # 2026-12-15 用户：因子行情对照挪到下面左边，绩效对比缩到右边
+        if "fcmp.setParent(None)" not in src or "bottom.addWidget(fcmp)" not in src:
+            raise RuntimeError("因子行情对照没有从上面右侧摘下来放到下面左边")
+        if "bottom.addWidget(perf)" not in src:
+            raise RuntimeError("绩效对比没和行情对照并排在下面")
 
         from gui import app as GA
 
