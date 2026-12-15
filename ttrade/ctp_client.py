@@ -321,6 +321,50 @@ _TRADE_FIELDS = {
 }
 
 
+def _natural_trade_date(trade_date: str, trading_day: str, trade_time: str) -> str:
+    """成交 `TradeDate` 被柜台填成交易日时，还原成自然日（2026-12-15 融航）。
+
+    标准 CTP 夜盘的 `TradeDate` 本来就是自然日；融航 CTP 兼容 dll 在夜盘给的
+    `TradeDate` 与 `TradingDay` 相同（都是下一交易日）—— 12-14 21:42 的成交在
+    界面上显示成「12-15 21:42:42」，和同一笔委托的「12-14 21:42:40」差一天。
+
+    只在 **`TradeDate == TradingDay` 且时间落在夜盘** 时才换算：
+      · 白天成交两者本来就相等，不能动；
+      · 标准 CTP 的夜盘 `TradeDate` 已是自然日，和 `TradingDay` 不相等，也不会被改；
+      · 周二~周五的凌晨延续段自然日就是交易日当天，本来就对。
+
+    夜盘属于**下一交易日**：
+      · 21:00 之后的晚盘：自然日是前一个工作日 —— 周二~周五交易日退 1 天；
+        周一交易日是周五夜盘，退 3 天（周六周日没有夜盘）；
+      · 00:00~08:00 的凌晨延续段：周二~周五就是当天；周一交易日来自周五夜盘，
+        自然日是周六（退 2 天）。
+    """
+    import datetime as _dt
+
+    d = "".join(ch for ch in _s(trade_date) if ch.isdigit())
+    td = "".join(ch for ch in _s(trading_day) if ch.isdigit())
+    if len(d) < 8 or len(td) < 8 or d[:8] != td[:8]:
+        return trade_date
+    t = "".join(ch for ch in _s(trade_time) if ch.isdigit())
+    if len(t) < 2:
+        return trade_date
+    try:
+        hh = int(t[:2])
+        day = _dt.date(int(td[:4]), int(td[4:6]), int(td[6:8]))
+    except (TypeError, ValueError):
+        return trade_date
+    if hh >= 20:
+        back = 3 if day.weekday() == 0 else 1
+    elif hh < 8:
+        if day.weekday() != 0:
+            return trade_date
+        back = 2
+    else:
+        return trade_date
+    nat = day - _dt.timedelta(days=back)
+    return f"{nat:%Y%m%d}"
+
+
 def _order_row(pOrder) -> dict:
     """`CThostFtdcOrderField` → 内部委托行。增量和历史查询共用。"""
     row = {k: _s(getattr(pOrder, attr, "")) for k, attr in _ORDER_FIELDS.items()}
@@ -341,6 +385,8 @@ def _trade_row(pTrade) -> dict:
     """`CThostFtdcTradeField` → 内部成交行。增量和历史查询共用。"""
     row = {k: _s(getattr(pTrade, attr, "")) for k, attr in _TRADE_FIELDS.items()}
     row["trade_id"] = row["trade_id"] or str(time.time())
+    row["trade_date"] = _natural_trade_date(
+        row.get("trade_date", ""), row.get("trading_day", ""), row.get("time", ""))
     row.update(
         price=float(getattr(pTrade, "Price", 0) or 0),
         volume=int(getattr(pTrade, "Volume", 0) or 0),
