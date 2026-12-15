@@ -1766,7 +1766,8 @@ class DataPage(QWidget):
                     problems.append(msg)
                     continue
                 res = smartsheet.push(by, self._sheet_cfg,
-                                      zero_numbers=not in_win, account=name)
+                                      zero_numbers=not in_win, account=name,
+                                      account_row=smartsheet.find_account_row(state, name))
                 line = smartsheet.summary_line(res)
                 parts.append(f"{name}：{line}")
                 if res.get("error"):

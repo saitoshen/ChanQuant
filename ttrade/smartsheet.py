@@ -55,16 +55,133 @@ SIGNAL_LABEL = {
     ("SELL", "CLOSE"): "卖出平多",
 }
 
+#: 账户专用的三张表（2026-12-15 用户要求）：链接与字段 ID 直接取自对应 watch
+#: 程序，但按 ChanQuant 自己的 `smartsheet.json` 形状存（每张表 `url` + `fields`）。
+#:   · 快期模拟      ← tqwatch `config/tq_position_webhook.json`
+#:   · Simnow091438  ← tbwatch「期货量化波段」系列（`tb_position_webhook.json`
+#:                     账户 66114616 那三张表）
+#:   · 融航zxqhmn01  ← tbwatch「期货量化波段持仓(基本面选品种)」系列（同文件
+#:                     账户 moni11806123 那三张表）
+#: 没列在这里的账户（如 Simnow091435）走顶层 `positions` / `signal` / `pnl`
+#: （默认是「期货量化截面对冲（HL-cross）」那三张表）。
+#:
+#: `symbol_style`：表格里的合约写法。`prefix` = `SHFE.rb2701`（天勤 / ChanQuant
+#: 默认）；`suffix` = `rb2701.SHFE`（tbwatch 的写法，原样保留代码大小写）。
+DEFAULT_ACCOUNT_SHEETS = {
+    "快期模拟": {
+        "_comment": "tqwatch（config/tq_position_webhook.json）的快期模拟三张表",
+        "strategy_label": "快期模拟",
+        "symbol_style": "prefix",
+        "positions": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "1a6wRllQSG6ZMwnNWjqS3aJJCQwlnVan5J4fDRoV2i17h"
+                "lAusTQgGXNhD3RAquM48ZAyOiRkWVmm6ED8nCpfrOkMFq"
+                "3DI9nHaark22V1sDqY"),
+            "fields": {"symbol": "fkPHMx", "side": "foWm2j",
+                       "volume": "fVhX1A", "hold_pnl": "fPlXXv",
+                       "day_pnl": "fWw96R"},
+        },
+        "signal": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "5XKuHJx4snV5c6P2tLOLQhtfmySgdIcItXGgFs703AN46"
+                "BkUONWPdGWu1ymIykXStZFxJ9bbj8JE7cd4bFzzIjS8L3"
+                "r1fKvtmK6AqMmS30O2"),
+            "fields": {"symbol": "fbMaei", "time": "fnjDxd", "side": "fSd5DV",
+                       "volume": "fjupic", "price": "fZWRiS",
+                       "strategy": "f71aTw"},
+        },
+        "pnl": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "63j2X1pMI6NogdFkiKTzWvpafNfKiJuAZqfDcIff4BmFU"
+                "4yf4rfcPrkC4Fu8W90wrbCMjB6cQ3oJolxyr8PeTV8DdC"
+                "9qao8DkJ0L4qbkqYyS"),
+            "fields": {"date": "fKP88S", "total": "f4STVh"},
+        },
+    },
+    "Simnow091438": {
+        "_comment": "tbwatch『期货量化波段』系列（66114616 那三张表）",
+        "strategy_label": "手动",
+        "symbol_style": "suffix",
+        "positions": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "1PcDQ49ez5uhYI9yARkCTEMRopVeiTzYmHZFXEN66eOVa"
+                "n57oJ7KtkCPdNzWtX2S1vxhd0kxQQwDOBEZHhMHwybam3"
+                "UuMNQtaliNx3bhk83x"),
+            "fields": {"symbol": "fkPHMx", "side": "foWm2j",
+                       "volume": "fVhX1A", "hold_pnl": "fPlXXv",
+                       "day_pnl": "fWw96R"},
+        },
+        "signal": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "3taX34zyea6LOIhSnnrem6As2sPX7N5CYz8Sz5hmvmIFb"
+                "46EI5ahGZpLCUl4wG1GGZdKZgJASMBcYcsPC6ce9n77h0"
+                "dGumjXFZc9ufLH4zJb"),
+            "fields": {"symbol": "fbMaei", "time": "fnjDxd", "side": "fSd5DV",
+                       "volume": "fjupic", "price": "fZWRiS",
+                       "strategy": "f71aTw"},
+        },
+        "pnl": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "6sRcBGYgGRVUxrXpULRY38U74rEHlq5U8QSwIxGiyBH7P"
+                "pfQbZCIGrQ2UkP6hGXMa0to7zPbyNTGHkfYAkGhFk454E"
+                "emQ31jJwKJCxx9Pt5y"),
+            "fields": {"date": "fKP88S", "total": "f4STVh"},
+        },
+    },
+    "融航zxqhmn01": {
+        "_comment": "tbwatch『期货量化波段持仓(基本面选品种)』系列（moni11806123 那三张表）",
+        "strategy_label": "手动",
+        "symbol_style": "suffix",
+        "positions": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "3MQtsXCZmTNcSr8fV96kpBuvKvEMfsM77goptC2KFXeUU"
+                "L1nRRRrjQbZjssTvZjSvjdWo3fR08vEOESjeR1TcfSiIT"
+                "iIIqQQXtdUPTtk9iAG"),
+            "fields": {"symbol": "fkPHMx", "side": "foWm2j",
+                       "volume": "fVhX1A", "hold_pnl": "fnC7XN",
+                       "day_pnl": "fahkV3"},
+        },
+        "signal": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "6UQHFvEPrKvQ8IVbWcF4GxC1FLxAPHLBej6p2m9PA6yFR"
+                "cQV71V6uDTg8FtqdYaL8H9FG3XZ56XSNkVc3wSYJL2XnH"
+                "y5UbEn3wqTMS0XBUP5"),
+            "fields": {"symbol": "fbMaei", "time": "fnjDxd", "side": "fSd5DV",
+                       "volume": "fjupic", "price": "fZWRiS",
+                       "strategy": "f71aTw"},
+        },
+        "pnl": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "7NBJYUyq4g2865uqqpu3v2Q4KZqL4gC7b0SdinjvZdBuV"
+                "SZyhRq3qitlw0DAu7rXIVXjMQYki3LuuXkLrARCTUYkc9"
+                "zNt7N8LYWF1U1ZzYLV"),
+            "fields": {"date": "fKP88S", "total": "f4STVh"},
+        },
+    },
+}
+
 #: 第一次运行种进配置的默认值 —— 就是「期货量化截面对冲（HL-cross）」那三张表，
 #: 与原 `future_quant/config/hl_smartsheet_webhook.json` 的 xsec 组同一份。
 DEFAULT_CONFIG = {
     "_comment": "企业微信智能表格。字段 ID 必须是 fkPHMx 这种，不能写中文标题；"
-                "三张表都可以留空（跳过）。由「数据管理 → 企业微信智能表格」维护。",
+                "三张表都可以留空（跳过）。由「数据管理 → 企业微信智能表格」维护。"
+                "account_sheets 里是各账户专用的三张表（快期模拟 / Simnow091438 / "
+                "融航zxqhmn01），没列的账户走顶层 positions/signal/pnl。",
     "enabled": False,
     "account": "",              # 旧版单账户字段（兼容读取；新逻辑看 accounts）
     "accounts": [],             # 勾选推送的账户名列表（2026-12-15 多账户）
     "interval": 60,             # 自动推送间隔（秒）
     "strategy_label": "HL-cross",
+    "symbol_style": "prefix",  # 顶层默认（账户块可覆盖，见 DEFAULT_ACCOUNT_SHEETS）
     "closed_volume": 0,
     "timeout": 20,
     "retries": 3,
@@ -92,6 +209,7 @@ DEFAULT_CONFIG = {
                 "JdCinKPMzsxDdlW7UUgSySdCM7mUbQxP46l59gDC8U1YQAuPv4T12H3TNy1V6d4bwS7gMB76r0CLio4ZgnJDK8MOq25Y7qVN6CnsVaik8Gp"),
         "fields": {"date": "fKP88S", "total": "f4STVh"},
     },
+    "account_sheets": DEFAULT_ACCOUNT_SHEETS,
 }
 
 
@@ -124,18 +242,51 @@ def load(path: str | None = None) -> dict:
     # 否则用户把勾选全取消会被旧字段又带回一个）
     if isinstance(raw, dict) and "accounts" not in raw and raw.get("account"):
         cfg["accounts"] = [str(raw.get("account") or "").strip()]
+    # 每账户专用表格（2026-12-15）：旧文件里没有 `account_sheets` 这一段，
+    # 把默认的账户表补进去（用户已改过某个账户块则块内字段优先，不覆盖）。
+    _defaults_map = DEFAULT_CONFIG.get("account_sheets") or {}
+    _raw_map = raw.get("account_sheets") if isinstance(raw, dict) else None
+    _merged_map = json.loads(json.dumps(_defaults_map))
+    if isinstance(_raw_map, dict):
+        for _k, _v in _raw_map.items():
+            if isinstance(_v, dict) and isinstance(_merged_map.get(_k), dict):
+                _ent = dict(_merged_map[_k])
+                for _sk, _sv in _v.items():
+                    if isinstance(_sv, dict) and isinstance(_ent.get(_sk), dict):
+                        _ent[_sk] = {**_ent[_sk], **_sv}
+                    else:
+                        _ent[_sk] = _sv
+                _merged_map[_k] = _ent
+            else:
+                _merged_map[_k] = _v
+    cfg["account_sheets"] = _merged_map
+    _seed = bool(raw) and (not isinstance(_raw_map, dict)
+                           or any(k not in _raw_map for k in _defaults_map)
+                           or "symbol_style" not in raw)
     before = json.dumps(cfg, ensure_ascii=False, sort_keys=True)
     cfg = _normalize(cfg)
     # 🔴 归一化改动了什么就**落盘**。只在内存里改的话，用户打开配置文件看到的
     # 还是旧值（2026-12-03 用户就是对着文件问「为什么还是截断的链接」）——
     # 明明运行期已经修好了，却让人怀疑没生效。
     try:
-        if json.dumps(cfg, ensure_ascii=False, sort_keys=True) != before:
+        if _seed or json.dumps(cfg, ensure_ascii=False, sort_keys=True) != before:
             save(cfg, p)
             logger.info("智能表格配置已就地更新：%s", p)
     except Exception:                                 # noqa: BLE001
         pass
     return cfg
+
+
+def _norm_section(sect) -> dict:
+    """一张表的配置 → `{url, fields, ...}`（保留 `_comment` 等附加键）。"""
+    if not isinstance(sect, dict):
+        return {"url": "", "fields": {}}
+    out = dict(sect)
+    out["url"] = str(out.get("url") or "").strip()
+    out["fields"] = {str(k): str(v).strip()
+                     for k, v in (out.get("fields") or {}).items()
+                     if str(v or "").strip()}
+    return out
 
 
 def _normalize(cfg: dict) -> dict:
@@ -147,19 +298,16 @@ def _normalize(cfg: dict) -> dict:
             "UgSySdCM7mUbQxP46l"):
         _pnl["url"] = DEFAULT_CONFIG["pnl"]["url"]
     for key in SHEETS:
-        sect = cfg.get(key)
-        if not isinstance(sect, dict):
-            cfg[key] = {"url": "", "fields": {}}
-            continue
-        sect["url"] = str(sect.get("url") or "").strip()
-        sect["fields"] = {k: str(v).strip() for k, v in (sect.get("fields") or {}).items()
-                          if str(v or "").strip()}
+        cfg[key] = _norm_section(cfg.get(key))
     try:
         cfg["interval"] = max(10, int(cfg.get("interval") or 60))
     except (TypeError, ValueError):
         cfg["interval"] = 60
     cfg["enabled"] = bool(cfg.get("enabled"))
     cfg["account"] = str(cfg.get("account") or "")
+    cfg["symbol_style"] = ("suffix"
+                           if str(cfg.get("symbol_style") or "").strip().lower()
+                           == "suffix" else "prefix")
     accts = cfg.get("accounts")
     if isinstance(accts, str):
         accts = [accts]
@@ -172,7 +320,71 @@ def _normalize(cfg: dict) -> dict:
             cleaned.append(a)
     cfg["accounts"] = cleaned
     cfg["strategy_label"] = str(cfg.get("strategy_label") or "HL-cross")
+    # 每账户专用表格块：只归一化 url/fields，不改用户的额外键；
+    # `symbol_style` 只认 prefix / suffix 两种（写错就退回 prefix）
+    amap = cfg.get("account_sheets")
+    if not isinstance(amap, dict):
+        amap = {}
+    clean_map: dict = {}
+    for k, ent in amap.items():
+        nm = str(k or "").strip()
+        if not nm or not isinstance(ent, dict):
+            continue
+        ne = dict(ent)
+        for key in SHEETS:
+            if key in ne:
+                ne[key] = _norm_section(ne[key])
+        if "strategy_label" in ne:
+            ne["strategy_label"] = str(ne.get("strategy_label") or "").strip()
+        ne["symbol_style"] = (
+            "suffix" if str(ne.get("symbol_style") or "").strip().lower()
+            == "suffix" else "prefix")
+        clean_map[nm] = ne
+    cfg["account_sheets"] = clean_map
     return cfg
+
+
+def account_entry(cfg: dict, account: str) -> dict:
+    """取该账户的专用配置块（`account_sheets[账户名]`）；没有返回 `{}`。
+
+    精确名优先；其次做一次**唯一**包含匹配（和 `pick_account` 同口径，
+    界面传短名、配置写全名时不至于配不上）。多个候选时不猜。
+    """
+    amap = (cfg or {}).get("account_sheets")
+    if not isinstance(amap, dict):
+        return {}
+    name = str(account or "").strip()
+    if not name:
+        return {}
+    ent = amap.get(name)
+    if isinstance(ent, dict):
+        return ent
+    hits = [v for k, v in amap.items()
+            if isinstance(v, dict) and k and (name in k or k in name)]
+    return hits[0] if len(hits) == 1 else {}
+
+
+def effective_config(cfg: dict, account: str = "") -> dict:
+    """该账户这一轮实际生效的配置：顶层默认 + `account_sheets[账户]` 覆盖。
+
+    账户块里的 `positions` / `signal` / `pnl` 是**整块替换** —— 不同表的字段 ID
+    本来就不一样，缺的字段就是「这张表不写这一列」，不能把别的表的默认字段
+    拼进来。`strategy_label` / `symbol_style` / `closed_volume` / `timeout` /
+    `retries` 有值就覆盖。
+    """
+    cfg = cfg or {}
+    out = dict(cfg)
+    ent = account_entry(cfg, account)
+    if not ent:
+        return out
+    for key in SHEETS:
+        if isinstance(ent.get(key), dict):
+            out[key] = _norm_section(ent[key])
+    for key in ("strategy_label", "symbol_style", "closed_volume",
+                "timeout", "retries"):
+        if key in ent and ent.get(key) not in (None, ""):
+            out[key] = ent[key]
+    return out
 
 
 def enabled_accounts(cfg: dict | None) -> list[str]:
@@ -254,19 +466,58 @@ def _ms(ts) -> str:
     return str(int(time.time() * 1000))
 
 
-def full_symbol(symbol: str) -> str:
-    """裸合约 → `GFEX.lc2701`（表里一直用带交易所的形式）。"""
-    s = str(symbol or "")
+#: 已知交易所代码（判断 `A.B` 哪一边是交易所，见 `_split_exchange`）
+_EXCHANGES = {"SHFE", "DCE", "CZCE", "CFFEX", "INE", "GFEX",
+              "SSE", "SZSE", "HKFE"}
+
+
+def _split_exchange(symbol: str) -> tuple[str, str]:
+    """`SHFE.rb2701` / `rb2701.SHFE` / `rb2701` → `(交易所, 裸合约)`。
+
+    认不出交易所时交易所给空串、合约原样返回；带点但两边都不像交易所的
+    直接原样返回（不瞎拆）。
+    """
+    s = str(symbol or "").strip()
+    if not s:
+        return "", ""
     if "." in s:
-        return s
+        a, _, b = s.partition(".")
+        if a.upper() in _EXCHANGES:
+            return a.upper(), b
+        if b.upper() in _EXCHANGES:
+            return b.upper(), a
+        return "", s
     # 🔴 `_exchange_of` 吃的是**品种**（`lc`）而不是合约（`lc2701`），而且要给它
-    # 数据目录 —— 直接扔合约进去会「认不出来 → 表里就少一截交易所前缀」。
+    # 数据目录 —— 直接扔合约进去会「认不出来 → 表里就少一截交易所」。
     prod = "".join(c for c in s if c.isalpha()).upper()
     try:
         ex = specs._exchange_of(prod, specs.data_dir("cn")) or ""
     except Exception:                                 # noqa: BLE001
         ex = ""
-    return f"{ex}.{s}" if ex else s
+    return str(ex).upper(), s
+
+
+def format_symbol(symbol: str, style: str = "prefix") -> str:
+    """表格里的合约写法（2026-12-15）。
+
+    - `prefix`（默认，tqwatch / ChanQuant 原本的写法）：`SHFE.rb2701`
+    - `suffix`（tbwatch 的「期货量化波段」表）：`rb2701.SHFE`
+
+    两种都**保留合约代码原有大小写**：tbwatch 的表里商品交易所是小写
+    （`ag2612.SHFE` / `sc2611.INE`），中金所和郑商所是大写
+    （`T2612.CFFEX` / `SA701.CZCE`）—— 大写化会把商品改得对不上 tbwatch。
+    """
+    ex, code = _split_exchange(symbol)
+    if not code:
+        return str(symbol or "")
+    if str(style or "").lower() == "suffix":
+        return f"{code}.{ex}" if ex else code
+    return f"{ex}.{code}" if ex else code
+
+
+def full_symbol(symbol: str) -> str:
+    """裸合约 → `GFEX.lc2701`（表里一直用带交易所的形式）。"""
+    return format_symbol(symbol, "prefix")
 
 
 def _trading_day() -> str:
@@ -279,11 +530,15 @@ def _trading_day() -> str:
 
 # --------------------------------------------------------------------- 组行
 
-def position_rows(by_acct: dict) -> list[dict]:
-    """`LiveState.by_account[name]` → 持仓表的行（每个「合约×方向」一行）。"""
+def position_rows(by_acct: dict, symbol_style: str = "prefix") -> list[dict]:
+    """`LiveState.by_account[name]` → 持仓表的行（每个「合约×方向」一行）。
+
+    `symbol_style` 见 `format_symbol`：`prefix` = `SHFE.rb2701`，tbwatch 的表
+    用 `suffix` = `rb2701.SHFE`（按账户在 `account_sheets` 里配）。
+    """
     rows = []
     for p in (by_acct or {}).get("positions") or []:
-        sym = full_symbol(p.get("symbol"))
+        sym = format_symbol(p.get("symbol"), symbol_style)
         long_q = int(_f(p.get("pos_long")))
         short_q = int(_f(p.get("pos_short")))
         if long_q > 0:
@@ -299,8 +554,42 @@ def position_rows(by_acct: dict) -> list[dict]:
     return rows
 
 
-def signal_rows(by_acct: dict, label: str = "HL-cross") -> list[dict]:
-    """`LiveState.by_account[name]` → 交易信号表（逐笔成交）。"""
+def _trade_source(account: str, t: dict, data: dict | None) -> str:
+    """这笔成交的下单来源（策略名 / 手动下单 / 一键对齐）—— 查 orderbook 台账。
+
+    tbwatch 的「策略」列写 `Order.create_source`（策略路径）或「手动」；
+    ChanQuant 下单时由 `ttrade.orderbook.remember()` 记了同一份信息（2026-12-11
+    给委托表「来源」列加的），这里直接复用。
+
+    查不到（不是本程序发的 / 记录已过日 / 账户名对不上）返回**空串**，由调用方
+    用该账户配置的 `strategy_label` 兜底 —— 不自己编一个「未知」。
+    """
+    if not account:
+        return ""
+    oid = str(t.get("order_id") or "")
+    if not oid:
+        return ""
+    try:
+        from ttrade import orderbook
+
+        src = orderbook.source_of(account, oid, data)
+        if not src:
+            oref = str(t.get("order_ref") or "")
+            if oref and oref != oid:
+                src = orderbook.source_of(account, oref, data)
+        return str(src or "")
+    except Exception:                                 # noqa: BLE001
+        return ""
+
+
+def signal_rows(by_acct: dict, label: str = "HL-cross",
+                symbol_style: str = "prefix", *,
+                account: str = "", source_data: dict | None = None) -> list[dict]:
+    """`LiveState.by_account[name]` → 交易信号表（逐笔成交）。
+
+    「策略」列：先查 `orderbook` 台账（ChanQuant 下的单知道是哪条策略 / 手动下单），
+    查不到才用 `label`（该账户配置的 `strategy_label`）兜底。
+    """
     out = []
     for t in (by_acct or {}).get("trades") or []:
         direction = str(t.get("direction") or "").upper()
@@ -312,23 +601,54 @@ def signal_rows(by_acct: dict, label: str = "HL-cross") -> list[dict]:
             continue
         tid = str(t.get("trade_id") or "")
         oid = str(t.get("order_id") or "")
+        src = _trade_source(account, t, source_data) or str(label or "")
         out.append({
             "key": f"{oid}|{tid}",
-            "symbol": full_symbol(t.get("symbol")),
+            "symbol": format_symbol(t.get("symbol"), symbol_style),
             "time_ms": _ms(t.get("trade_date_time") or t.get("time")),
             "side": side,
             "volume": int(_f(t.get("volume"))),
             "price": round(_f(t.get("price")), 4),
-            "strategy": str(label or ""),
+            "strategy": src,
         })
     out.sort(key=lambda r: int(r["time_ms"]))
     return out
 
 
-def pnl_value(by_acct: dict) -> float:
-    """当日盈亏 = 权益 − 上日权益（CTP 口径，含手续费与已平仓）。"""
+def pnl_value(by_acct: dict, account_row: dict | None = None) -> float:
+    """汇总表的当日盈亏 = 账户表「当日盈亏（按结算）」那一列（2026-12-15 用户）。
+
+    口径：最新权益 − 柜台给的**昨结算权益**（`pre_balance`）。交易页账户表
+    同一口径的 `settle_pnl` 已经在 `_close_eq()` 里算好（`balance − settle_equity`），
+    这里优先直接用它（保证表里与界面逐分钱一致）；dry-run / 还没跑过一轮
+    `on_state` 时按同一公式现算。
+
+    柜台没给昨结算（`pre_balance <= 0`）时返回 **0.0**，不再拿 `balance − 0`
+    把整个权益冒充当日盈亏（那会写出一笔离谱的大数）。
+    """
+    if isinstance(account_row, dict) and account_row.get("settle_pnl") is not None:
+        return round(_f(account_row.get("settle_pnl")), 2)
     acc = (by_acct or {}).get("account") or {}
-    return round(_f(acc.get("balance")) - _f(acc.get("pre_balance")), 2)
+    bal = _f(acc.get("balance"))
+    pre = _f(acc.get("pre_balance"))
+    if bal <= 0 or pre <= 0:
+        return 0.0
+    return round(bal - pre, 2)
+
+
+def find_account_row(state, name: str) -> dict | None:
+    """在 `LiveState.accounts` 里找该账户的那一行（交易页算好 `settle_pnl` 的那行）。"""
+    rows = getattr(state, "accounts", None) or []
+    want = str(name or "").strip()
+    if not want:
+        return None
+    for r in rows:
+        if isinstance(r, dict) and str(r.get("name") or "") == want:
+            return r
+    hits = [r for r in rows if isinstance(r, dict)
+            and str(r.get("name") or "")
+            and (want in str(r.get("name")) or str(r.get("name")) in want)]
+    return hits[0] if len(hits) == 1 else None
 
 
 #: 允许推送的时段（本地时间，两端都含）。用户 2026-12-03：
@@ -474,12 +794,22 @@ def _acct_state(st: dict, acct: str) -> dict:
 
 
 def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
-         zero_numbers: bool = False, account: str = "") -> dict:
+         zero_numbers: bool = False, account: str = "",
+         account_row: dict | None = None) -> dict:
     """把一份账户明细推到三张表。返回 `{"positions": n, "signal": n, "pnl": n}`。
 
     不抛异常（推送失败不该把界面打挂）：每个表的失败原因写进日志与返回值。
     `account` 是这份明细的账户名（多账户时状态按它分开存；不传就退回配置里
     旧字段 `account`，再不行用空名一个桶 —— 老调用方仍然兼容）。
+
+    **每账户专用的三张表**（2026-12-15）：`cfg["account_sheets"][账户]` 里的
+    链接 / 字段 / `symbol_style` / `strategy_label` 会覆盖顶层默认（见
+    `effective_config`）—— 快期模拟 → tqwatch 的快期模拟三张表、Simnow091438 →
+    tbwatch「期货量化波段」、融航zxqhmn01 → tbwatch「期货量化波段持仓(基本面选品种)」。
+
+    `account_row` 是交易页 `LiveState.accounts` 里该账户那一行（算好 `settle_pnl`
+    的那行）；汇总表的当日盈亏就用它（「当日盈亏（按结算）」= 权益 − 柜台昨结算）。
+    不传时退回同公式现算。
 
     `zero_numbers=True` 把**数值**（持仓盈亏 / 当日盈亏）一律按 0 推。用户
     2026-12-03 的口径：「其余时间不推送……推送把本来数值用 0 替代」。自动那条
@@ -489,6 +819,8 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
     """
     cfg = cfg or load()
     acct_name = str(account or cfg.get("account") or "")
+    cfg = effective_config(cfg, acct_name)
+    symbol_style = str(cfg.get("symbol_style") or "prefix")
     st = _load_state()
     ast = _acct_state(st, acct_name)
     out = {"positions": 0, "signal": 0, "pnl": 0, "error": ""}
@@ -503,7 +835,7 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
     sect = cfg.get("positions") or {}
     if sect.get("url") and sect.get("fields"):
         f = sect["fields"]
-        rows = position_rows(by_acct)
+        rows = position_rows(by_acct, symbol_style)
         if zero_numbers:
             rows = [{**r, "hold_pnl": 0, "day_pnl": 0} for r in rows]
         prev = ast["pos"]
@@ -568,7 +900,14 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
             seen_ids = set(pushed)
         except TypeError:
             seen_ids = set()
-        rows = [r for r in signal_rows(by_acct, cfg.get("strategy_label"))
+        try:
+            from ttrade import orderbook as _ob
+            ob_data = _ob.load_all()
+        except Exception:                             # noqa: BLE001
+            ob_data = None
+        rows = [r for r in signal_rows(
+                    by_acct, cfg.get("strategy_label"), symbol_style,
+                    account=acct_name, source_data=ob_data)
                 if r["key"] not in seen_ids]
         if rows:
             payload = []
@@ -601,7 +940,7 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
     if sect.get("url") and sect.get("fields"):
         f = sect["fields"]
         day = _trading_day()
-        val = 0.0 if zero_numbers else pnl_value(by_acct)
+        val = 0.0 if zero_numbers else pnl_value(by_acct, account_row)
         vals = {}
         if "date" in f:
             vals[f["date"]] = _ms(day)

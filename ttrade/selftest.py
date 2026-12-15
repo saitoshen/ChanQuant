@@ -3133,6 +3133,11 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(f"郑商所大写品种认错：{S.full_symbol('SR701')}")
         if S.full_symbol("GFEX.lc2701") != "GFEX.lc2701":
             raise RuntimeError("已经带交易所的符号被改写了")
+        if (S.format_symbol("rb2701", "suffix") != "rb2701.SHFE"
+                or S.format_symbol("SHFE.rb2701", "suffix") != "rb2701.SHFE"
+                or S.format_symbol("T2612", "suffix") != "T2612.CFFEX"
+                or S.format_symbol("rb2701") != "SHFE.rb2701"):
+            raise RuntimeError("tbwatch 的 suffix 写法 / 默认 prefix 写法不对")
 
         by = {
             "account": {"balance": 1_001_400.0, "pre_balance": 1_000_000.0},
@@ -3175,6 +3180,11 @@ def _run() -> tuple[bool, list[str]]:
 
         if abs(S.pnl_value(by) - 1400.0) > 1e-9:
             raise RuntimeError(f"当日盈亏口径不对：{S.pnl_value(by)}")
+        if abs(S.pnl_value(by, {"settle_pnl": 888.5}) - 888.5) > 1e-9:
+            raise RuntimeError("汇总当日盈亏没用账户行的『当日盈亏（按结算）』")
+        if S.pnl_value({"account": {"balance": 1_000_000.0,
+                                    "pre_balance": 0.0}}) != 0.0:
+            raise RuntimeError("没昨结算时把整个权益当当日盈亏了")
 
         cfg = S._normalize({"enabled": "x", "interval": 0, "positions": None})
         if not cfg["enabled"] or cfg["interval"] != 60:
@@ -3199,6 +3209,56 @@ def _run() -> tuple[bool, list[str]]:
         if any(k in _st for k in ("pos", "sig", "pnl")):
             raise RuntimeError("旧状态字段没迁走")
 
+        # 每账户专用表（2026-12-15）：快期模拟 ← tqwatch；Simnow091438 ← tbwatch
+        # 「期货量化波段」；融航zxqhmn01 ← tbwatch「期货量化波段持仓(基本面选品种)」。
+        # 链接 / 字段 ID 串表就会把别的账户的持仓写花，按已知尾巴钉住。
+        import json as _json
+        _am = S.DEFAULT_CONFIG["account_sheets"]
+        _tails = {
+            "快期模拟": ("3DI9nHaark22V1sDqY", "fPlXXv", "fWw96R", "prefix"),
+            "Simnow091438": ("UuMNQtaliNx3bhk83x", "fPlXXv", "fWw96R", "suffix"),
+            "融航zxqhmn01": ("iIIqQQXtdUPTtk9iAG", "fnC7XN", "fahkV3", "suffix"),
+        }
+        for _nm, (_tail, _hp, _dp, _sty) in _tails.items():
+            _ent = _am.get(_nm) or {}
+            if not str((_ent.get("positions") or {}).get("url") or "").endswith(_tail):
+                raise RuntimeError(f"{_nm} 的持仓表链接不是约定的那张表")
+            _pf = (_ent.get("positions") or {}).get("fields") or {}
+            if _pf.get("hold_pnl") != _hp or _pf.get("day_pnl") != _dp:
+                raise RuntimeError(f"{_nm} 的持仓盈亏字段 ID 串表了：{_pf}")
+            if _ent.get("symbol_style") != _sty:
+                raise RuntimeError(f"{_nm} 的 symbol_style 应为 {_sty}")
+        _full = S._normalize(_json.loads(_json.dumps(S.DEFAULT_CONFIG)))
+        _full["accounts"] = ["融航zxqhmn01", "Simnow091435"]
+        _e1 = S.effective_config(_full, "融航zxqhmn01")
+        _e2 = S.effective_config(_full, "Simnow091435")
+        if (_e1["positions"]["fields"].get("hold_pnl") != "fnC7XN"
+                or _e1["symbol_style"] != "suffix"):
+            raise RuntimeError("effective_config 没换上账户专用表")
+        if (_e2["positions"]["fields"].get("hold_pnl") != "fPlXXv"
+                or _e2["symbol_style"] != "prefix"):
+            raise RuntimeError("没配账户表的账户该走顶层默认（HL-cross）")
+
+        # tbwatch 表里的合约写法是 `rb2701.SHFE`（不是 ChanQuant 默认的
+        # `SHFE.rb2701`），两个 tbwatch 账户必须按 suffix 写；查不到来源时
+        # 「策略」列用该账户配置的 label 兜底
+        _by_tb = {
+            "account": {"balance": 1_002_000.0, "pre_balance": 1_000_000.0},
+            "positions": [{"symbol": "rb2701", "pos_long": 1, "pos_short": 0,
+                           "float_profit_long": 10.0, "position_profit": 20.0}],
+            "trades": [{"trade_id": "t1", "order_id": "o1", "symbol": "rb2701",
+                        "direction": "BUY", "offset": "OPEN", "price": 3000.0,
+                        "volume": 1, "time": "09:35:12"}],
+        }
+        _p_tb = S.position_rows(_by_tb, "suffix")
+        _s_tb = S.signal_rows(_by_tb, "手动", "suffix")
+        if (_p_tb[0]["symbol"] != "rb2701.SHFE"
+                or _s_tb[0]["symbol"] != "rb2701.SHFE"):
+            raise RuntimeError("tbwatch 表没用 suffix 写法（rb2701.SHFE）")
+        if _s_tb[0]["strategy"] != "手动":
+            raise RuntimeError(
+                f"查不到下单来源时没用 label 兜底：{_s_tb[0]['strategy']}")
+
         # 状态文件必须换成临时路径：真实的 `smartsheet_state.json` 里已经记着
         # 用户点过「立即推送」之后的行 id，拿它算计数会莫名其妙多出几十条
         import os as _os
@@ -3208,10 +3268,18 @@ def _run() -> tuple[bool, list[str]]:
         S.state_path = lambda: _os.path.join(_tmp, "state.json")
         try:
             res = S.push(by, S.load(), dry=True)
+            _res_tb = S.push(_by_tb, S.load(), dry=True, account="Simnow091438")
+            _res_rh = S.push(_by_tb, S.load(), dry=True, account="融航zxqhmn01",
+                             account_row={"settle_pnl": 2500.0})
         finally:
             S.state_path = _orig
         if res["positions"] != 2 or res["signal"] != 2 or res["pnl"] != 1 or res["error"]:
             raise RuntimeError(f"dry-run 计数不对：{res}")
+        if (_res_tb["positions"] != 1 or _res_tb["signal"] != 1
+                or _res_tb["pnl"] != 1 or _res_tb["error"]):
+            raise RuntimeError(f"Simnow091438 专用表 dry-run 不对：{_res_tb}")
+        if _res_rh["positions"] != 1 or _res_rh["signal"] != 1 or _res_rh["error"]:
+            raise RuntimeError(f"融航zxqhmn01 专用表 dry-run 不对：{_res_rh}")
         if S.push({}, S.load(), dry=True).get("error") == "":
             raise RuntimeError("空账户没报错")
 
@@ -3230,7 +3298,8 @@ def _run() -> tuple[bool, list[str]]:
         if not S.account_ready({"account": {"balance": 1e6}})[0]:
             raise RuntimeError("正常权益被判成不能推")
         return ("符号补交易所 / 方向文本 / 平昨映射 / 毫秒时间 / 去重键 / 当日盈亏口径 / "
-                "配置归一化 / dry-run 三表计数 / 推送时段（含跨零点）/ 登录检查")
+                "配置归一化 / 多账户表链接与 suffix 写法 / dry-run 三表计数 / "
+                "推送时段（含跨零点）/ 登录检查")
 
     check("企业微信智能表格：LiveState → 三张表", _smartsheet_rows)
 
