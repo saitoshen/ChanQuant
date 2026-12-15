@@ -3182,6 +3182,23 @@ def _run() -> tuple[bool, list[str]]:
         if cfg["positions"] != {"url": "", "fields": {}}:
             raise RuntimeError(f"缺表时没补空结构：{cfg['positions']}")
 
+        # 多账户（2026-12-15）：勾选列表归一化 / 旧单账户迁移 / 状态分账户隔离
+        _cfg2 = S._normalize({"accounts": ["甲", "甲", " ", "乙"], "account": "甲"})
+        if _cfg2["accounts"] != ["甲", "乙"]:
+            raise RuntimeError(f"多账户归一化不对：{_cfg2['accounts']}")
+        if S.enabled_accounts({"accounts": [], "account": "旧"}) != []:
+            raise RuntimeError("accounts=[] 时还拿旧 account 兜底（取消勾选会失效）")
+        if S.enabled_accounts({"account": "旧"}) != ["旧"]:
+            raise RuntimeError("旧单账户配置没迁进 enabled_accounts")
+        _st = {"pos": {"A|LONG": {"rid": "r1"}}, "sig": ["o|t"],
+               "pnl": {"2026-12-15": "r2"}}
+        _a = S._acct_state(_st, "甲")
+        _b = S._acct_state(_st, "乙")
+        if set(_st.get("by_account", {})) != {"甲", "乙"} or _a["pos"] == _b["pos"]:
+            raise RuntimeError(f"多账户状态没分开：{_st}")
+        if any(k in _st for k in ("pos", "sig", "pnl")):
+            raise RuntimeError("旧状态字段没迁走")
+
         # 状态文件必须换成临时路径：真实的 `smartsheet_state.json` 里已经记着
         # 用户点过「立即推送」之后的行 id，拿它算计数会莫名其妙多出几十条
         import os as _os
@@ -17520,6 +17537,36 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError("委托「时间」列又显示成委托说明了")
         if rows[0]["last_msg"] != "已提交":
             raise RuntimeError("委托说明被挪没了（拒单理由要靠它看）")
+        # 🔴 融航夜盘成交：dll 给的 `TradeDate` 是**交易日**（12-15），不是自然日
+        # （2026-12-15 用户截图：委托 12-14 21:42:40，成交却显示 12-15 21:42:42）。
+        # 只在 TradeDate == TradingDay 且时间在夜盘时换算；标准 CTP（TradeDate 已是
+        # 自然日）与白天成交都不能动。
+        import types as _types
+
+        for _td, _tday, _tt, _want in (
+            ("20261215", "20261215", "21:42:42", "20261214"),  # 周二交易日 ← 周一晚夜盘
+            ("20261214", "20261214", "21:46:13", "20261211"),  # 周一交易日 ← 周五晚夜盘
+            ("20261214", "20261214", "00:30:00", "20261212"),  # 周一交易日 ← 周六凌晨
+            ("20261215", "20261215", "01:00:00", "20261215"),  # 周二凌晨自然日即交易日
+            ("20261215", "20261215", "14:30:00", "20261215"),  # 日盘不动
+            ("20261214", "20261215", "21:42:42", "20261214"),  # 标准 CTP 已是自然日
+        ):
+            _r = ctp_client._trade_row(_types.SimpleNamespace(
+                TradeDate=_td, TradingDay=_tday, TradeTime=_tt,
+                TradeID="t1", OrderRef="o1", InstrumentID="al2702",
+                Direction="0", OffsetFlag="4", Price=18875.0, Volume=5))
+            if _r["trade_date"] != _want or _r["trading_day"] != _tday:
+                raise RuntimeError(
+                    f"成交日期口径错了（{_td}/{_tday} {_tt}）："
+                    f"trade_date={_r['trade_date']} trading_day={_r['trading_day']}，"
+                    f"应为自然日 {_want}")
+        _trh = CtpHub([])._trades({"t1": ctp_client._trade_row(_types.SimpleNamespace(
+            TradeDate="20261215", TradingDay="20261215", TradeTime="21:42:42",
+            TradeID="t1", OrderRef="o1", InstrumentID="al2702",
+            Direction="0", OffsetFlag="4", Price=18875.0, Volume=5))})
+        if not _trh or _trh[0]["time"] != "12-14 21:42:42" \
+                or _trh[0]["trade_date_time"] <= 0:
+            raise RuntimeError(f"融航夜盘成交时间显示不对：{_trh[:1]}")
         spi_src = inspect.getsource(ctp_client)
         if "InsertTime" not in spi_src or "TradingDay" not in spi_src:
             raise RuntimeError("ctp_client 没把 InsertTime / TradingDay 落下来")

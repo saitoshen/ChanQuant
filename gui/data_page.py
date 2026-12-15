@@ -816,6 +816,114 @@ class _CredDialog(QDialog):
         return {k: e.text().strip() for k, e in self._edits.items()}
 
 
+class _SmartSheetDialog(QDialog):
+    """「企业微信智能表格设置」弹框（2026-12-15 用户要求）。
+
+    原来启用 / 账户 / 间隔 / 立即推送 / 打开配置 全铺在数据页一条横条上。
+    加多账户后一条横条放不下（每个账户都要一个启用勾选框），所以整条设置收进
+    这个弹框，数据页只留标题 + 设置按钮 + 状态行。
+
+    弹框里的改动**立即生效并落盘**（和原横条一致，没有「确定/取消」的歧义）：
+    勾选/取消账户、改间隔、开关启用都马上写 `smartsheet.json` 并作用于定时器。
+    """
+
+    def __init__(self, page, parent=None) -> None:
+        super().__init__(parent or page)
+        self._page = page
+        self.setWindowTitle("企业微信智能表格设置")
+        self.setMinimumWidth(480)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(10)
+
+        hint = QLabel(
+            "把实盘持仓 / 逐笔成交 / 当日盈亏推到企业微信智能表格。"
+            "数据来自<b>交易页已经连着的那条会话</b>，不另开登录。\n"
+            "只在 09:00–15:15 与 21:00–02:30 自动推；手动「立即推送」照推，"
+            "但时段外数值按 0。"
+        )
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        cfg = page._sheet_cfg
+
+        self.chk_enabled = QCheckBox("启用自动推送")
+        self.chk_enabled.setChecked(bool(cfg.get("enabled")))
+        self.chk_enabled.setToolTip(
+            "把实盘持仓 / 逐笔成交 / 当日盈亏推到企业微信智能表格。\n"
+            "只在 09:00–15:15 与 21:00–02:30 推（其余时段跳过）：非交易时段反复\n"
+            "读账户会把 SimNow 的登录挤掉 —— 同一投资者只让先来的会话查持仓。\n"
+            "账户没登录 / 权益还没回来时也不推，两条一起当保险。\n"
+            "手动点「立即推送」在时段外照推，但数值按 0。")
+        self.chk_enabled.toggled.connect(page._set_sheet_enabled)
+        lay.addWidget(self.chk_enabled)
+
+        row_iv = QHBoxLayout()
+        row_iv.setSpacing(8)
+        row_iv.addWidget(QLabel("间隔"))
+        self.sp_interval = QSpinBox()
+        self.sp_interval.setRange(10, 600)
+        self.sp_interval.setSuffix(" 秒")
+        self.sp_interval.setValue(int(cfg.get("interval") or 60))
+        self.sp_interval.setToolTip("自动推送的间隔（秒），10–600")
+        self.sp_interval.valueChanged.connect(page._set_sheet_interval)
+        row_iv.addWidget(self.sp_interval)
+        row_iv.addStretch(1)
+        lay.addLayout(row_iv)
+
+        lbl_acct = QLabel("推送账户（勾选的账户每轮各推一次）")
+        lbl_acct.setObjectName("CardTitle")
+        lay.addWidget(lbl_acct)
+
+        names = page._sheet_account_names()
+        chosen = set(smartsheet.enabled_accounts(cfg))
+        self._acct_boxes: dict[str, QCheckBox] = {}
+        if not names:
+            none_lb = QLabel("还没有配置交易账户：先到交易页的账户表里添加账户，"
+                             "再回来勾选要推送的账户。")
+            none_lb.setObjectName("Hint")
+            none_lb.setWordWrap(True)
+            lay.addWidget(none_lb)
+        else:
+            box = QFrame()
+            box.setObjectName("Card")
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(10, 6, 10, 6)
+            bl.setSpacing(5)
+            for name in names:
+                cb = QCheckBox(name)
+                cb.setChecked(name in chosen)
+                cb.setToolTip(f"勾上后每轮把「{name}」的持仓 / 成交 / 盈亏推到智能表格")
+                cb.toggled.connect(
+                    lambda on, n=name: page._set_sheet_account(n, on))
+                bl.addWidget(cb)
+                self._acct_boxes[name] = cb
+            lay.addWidget(box)
+
+        self.lbl_status = QLabel(page.lbl_sheet.text())
+        self.lbl_status.setObjectName("AppSub")
+        self.lbl_status.setWordWrap(True)
+        lay.addWidget(self.lbl_status)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self.btn_push = QPushButton("立即推送")
+        self.btn_push.setToolTip("立即推一次（勾选的账户各推一次），不改配置")
+        self.btn_push.clicked.connect(lambda: page._sheet_push(manual=True))
+        btns.addWidget(self.btn_push)
+        self.btn_open = QPushButton("打开配置")
+        self.btn_open.setToolTip("用系统默认程序打开 smartsheet.json")
+        self.btn_open.clicked.connect(page._on_sheet_open)
+        btns.addWidget(self.btn_open)
+        btns.addStretch(1)
+        btn_close = QPushButton("关闭")
+        btn_close.clicked.connect(self.accept)
+        btns.addWidget(btn_close)
+        lay.addLayout(btns)
+
+
 class ManualSeriesDialog(QDialog):
     """手工 / 剪贴板录入一条 EDB 序列。
 
@@ -1460,10 +1568,9 @@ class DataPage(QWidget):
         outer.addWidget(self._build_cred_bar())
         # 宏观因子也是全市场共用的一条独立链路（Tushare + 东方财富），
         # 和凭据横条同理：放在页级而不是塞进某张卡，三个市场下都点得到。
+        # 企业微信智能表格的设置按钮并进这条横条的右边（用户 2026-12-15：
+        # 「和宏观因子这个行并成一行，左边宏观设置，右边智能表格设置按钮」）。
         outer.addWidget(self._build_macro_bar())
-        # 企业微信智能表格：全市场共用一条链路（读的是交易页那条 CTP/天勤会话），
-        # 所以和凭据、宏观一样放在**页级**，不塞进任何一张卡
-        outer.addWidget(self._build_sheet_bar())
 
         body = QHBoxLayout()
         body.setSpacing(12)
@@ -1496,90 +1603,86 @@ class DataPage(QWidget):
         self._live_provider = fn
         self._sync_sheet_label()
 
-    def _build_sheet_bar(self) -> QWidget:
-        card = QFrame()
-        card.setObjectName("Card")
-        lay = QHBoxLayout(card)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lay.setSpacing(10)
+    def _init_sheet_controls(self) -> None:
+        """建企业微信智能表格的控件（不单独占一行）。
 
-        title = QLabel("企业微信智能表格")
-        title.setObjectName("CardTitle")
-        lay.addWidget(title)
-
-        self.chk_sheet = QCheckBox("启用")
-        self.chk_sheet.setToolTip(
-            "把实盘持仓 / 逐笔成交 / 当日盈亏推到企业微信智能表格。\n"
-            "数据来自**交易页已经连着的那条会话**，不另开 CTP 登录。\n"
-            "链接与字段 ID 在同目录的 smartsheet.json（「打开配置」可直接改）。\n\n"
-            "只在 09:00–15:15 与 21:00–02:30 推（其余时段跳过）：非交易时段反复\n"
-            "读账户会把 SimNow 的登录挤掉 —— 同一投资者只让先来的会话查持仓。\n"
-            "账户没登录 / 权益还没回来时也不推，两条一起当保险。\n"
-            "手动点「立即推送」在时段外照推，但数值按 0，不会把几小时前的\n"
-            "仓位和盈亏当成现在。")
-        lay.addWidget(self.chk_sheet)
-
-        lay.addWidget(QLabel("账户"))
-        self.cb_sheet_acct = QComboBox()
-        self.cb_sheet_acct.setMinimumWidth(150)
-        self.cb_sheet_acct.setToolTip("留「当前选中」＝用交易页当前选中的那个账户")
-        lay.addWidget(self.cb_sheet_acct)
-
-        lay.addWidget(QLabel("间隔"))
-        self.sp_sheet_iv = QSpinBox()
-        self.sp_sheet_iv.setRange(10, 600)
-        self.sp_sheet_iv.setSuffix(" 秒")
-        lay.addWidget(self.sp_sheet_iv)
-
-        self.btn_sheet_push = QPushButton("立即推送")
-        self.btn_sheet_push.setToolTip("推一次三张表，不改任何配置")
-        lay.addWidget(self.btn_sheet_push)
-
-        self.btn_sheet_open = QPushButton("打开配置")
-        self.btn_sheet_open.setToolTip("用系统默认程序打开 smartsheet.json")
-        lay.addWidget(self.btn_sheet_open)
-
-        self.lbl_sheet = QLabel("—")
-        self.lbl_sheet.setObjectName("AppSub")
-        self.lbl_sheet.setWordWrap(False)
-        lay.addWidget(self.lbl_sheet, 1)
-
+        设置按钮并进宏观因子横条的右边（用户 2026-12-15）；弹框、定时器、
+        状态这里的成员跟原来 `_build_sheet_bar` 一样，只是不再返回一条横条。
+        """
         self._sheet_cfg = smartsheet.load()
         self._live_provider = None
-        self._fill_sheet_accts()
-        self.chk_sheet.setChecked(bool(self._sheet_cfg.get("enabled")))
-        self.sp_sheet_iv.setValue(int(self._sheet_cfg.get("interval") or 60))
-        self.chk_sheet.toggled.connect(self._on_sheet_toggle)
-        self.sp_sheet_iv.valueChanged.connect(self._on_sheet_interval)
-        self.cb_sheet_acct.currentIndexChanged.connect(self._on_sheet_account)
-        self.btn_sheet_push.clicked.connect(lambda: self._sheet_push(manual=True))
-        self.btn_sheet_open.clicked.connect(self._on_sheet_open)
+        self._sheet_dialog = None
+
+        self.btn_sheet_setup = QPushButton("企业微信智能表格设置")
+        self.btn_sheet_setup.setToolTip(
+            "打开设置：启用 / 间隔 / 推送账户（可多选）/ 立即推送 / 打开配置文件")
+        self.btn_sheet_setup.clicked.connect(self._open_sheet_settings)
+
+        # 状态行保留成员（弹框同步、set_live_provider 刷新都读它），但不占布局 ——
+        # 横条上只留按钮，状态放进按钮的 tooltip
+        self.lbl_sheet = QLabel("—")
+        self.lbl_sheet.setObjectName("AppSub")
+        self.lbl_sheet.setVisible(False)
 
         self._sheet_timer = QTimer(self)
         self._sheet_timer.setInterval(int(self._sheet_cfg.get("interval") or 60) * 1000)
         self._sheet_timer.timeout.connect(lambda: self._sheet_push(manual=False))
         if self._sheet_cfg.get("enabled"):
             self._sheet_timer.start()
-        return card
+        self._sync_sheet_label()
 
-    def _fill_sheet_accts(self) -> None:
-        self.cb_sheet_acct.blockSignals(True)
-        self.cb_sheet_acct.clear()
-        self.cb_sheet_acct.addItem("当前选中", "")
+    def _open_sheet_settings(self) -> None:
+        dlg = _SmartSheetDialog(self)
+        self._sheet_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._sheet_dialog = None
+
+    def _sheet_account_names(self) -> list[str]:
+        """所有「已有的账户」：账户配置 + 配置里勾过的 + 当前在线会话里的。"""
+        names: list[str] = []
         try:
             from ttrade import tqlive
             for spec in tqlive.load_accounts() or []:
-                name = str(getattr(spec, "name", "") or "")
-                if name:
-                    self.cb_sheet_acct.addItem(name, name)
+                n = str(getattr(spec, "name", "") or "").strip()
+                if n and n not in names:
+                    names.append(n)
         except Exception:                              # noqa: BLE001
             pass
-        want = str(self._sheet_cfg.get("account") or "")
-        i = self.cb_sheet_acct.findData(want) if want else 0
-        self.cb_sheet_acct.setCurrentIndex(max(0, i))
-        self.cb_sheet_acct.blockSignals(False)
+        # 已经勾过、但现在读不到定义（改过账户名 / 手改配置）的也留着 ——
+        # 不然打开弹框会把人的勾选悄悄弄没
+        for n in smartsheet.enabled_accounts(self._sheet_cfg):
+            if n not in names:
+                names.append(n)
+        # 在线快照里的账户（临时登录 / 还没落盘）也要能勾
+        if self._live_provider is not None:
+            try:
+                st = self._live_provider()
+                for n in (getattr(st, "by_account", None) or {}):
+                    n = str(n or "").strip()
+                    if n and n not in names:
+                        names.append(n)
+            except Exception:                          # noqa: BLE001
+                pass
+        return names
 
-    def _on_sheet_toggle(self, on: bool) -> None:
+    def _sheet_set_status(self, text: str) -> None:
+        """状态：弹框一起刷新，数据页上挂在设置按钮的 tooltip 里。"""
+        if hasattr(self, "lbl_sheet"):
+            self.lbl_sheet.setText(text)
+        if hasattr(self, "btn_sheet_setup"):
+            self.btn_sheet_setup.setToolTip(
+                "打开设置：启用 / 间隔 / 推送账户（可多选）/ 立即推送 / 打开配置文件\n"
+                f"当前状态：{text}")
+        dlg = getattr(self, "_sheet_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.lbl_status.setText(text)
+            except Exception:                          # noqa: BLE001
+                pass
+
+    def _set_sheet_enabled(self, on: bool) -> None:
         self._sheet_cfg["enabled"] = bool(on)
         smartsheet.save(self._sheet_cfg)
         if on:
@@ -1589,14 +1692,24 @@ class DataPage(QWidget):
             self._sheet_timer.stop()
         self._sync_sheet_label()
 
-    def _on_sheet_interval(self, val: int) -> None:
+    def _set_sheet_interval(self, val: int) -> None:
         self._sheet_cfg["interval"] = int(val)
         smartsheet.save(self._sheet_cfg)
         self._sheet_timer.setInterval(int(val) * 1000)
+        self._sync_sheet_label()
 
-    def _on_sheet_account(self, _i: int = 0) -> None:
-        self._sheet_cfg["account"] = str(self.cb_sheet_acct.currentData() or "")
+    def _set_sheet_account(self, name: str, on: bool) -> None:
+        accts = list(self._sheet_cfg.get("accounts") or [])
+        if on:
+            if name not in accts:
+                accts.append(name)
+        elif name in accts:
+            accts.remove(name)
+        self._sheet_cfg["accounts"] = accts
+        # 旧字段只为老版本读配置兼容：恰好只勾一个时同步成它
+        self._sheet_cfg["account"] = accts[0] if len(accts) == 1 else ""
         smartsheet.save(self._sheet_cfg)
+        self._sync_sheet_label()
 
     def _on_sheet_open(self) -> None:
         path = smartsheet.config_path()
@@ -1613,16 +1726,12 @@ class DataPage(QWidget):
             self._log(f"打不开配置文件：{exc}（路径：{path}）")
 
     def _sheet_push(self, manual: bool = False) -> None:
-        """推一次。**不抛异常**：失败只写状态行，别把界面打挂。
+        """推一轮：配置里勾选的每个账户各推一次（多账户）。
 
-        两道保险（用户 2026-12-03）：
-
-        1. **时段**：只在 09:00–15:15 与 21:00–02:30 之间推。非交易时段反复去读
-           账户会把 SimNow 的登录挤掉（同一投资者只让先来的会话查持仓/资金）。
-           自动那条在时段外**直接跳过**；手动那条人在跟前、明确要推，就照推，
-           但数值一律按 0 —— 表格上不会把几小时前的仓位和盈亏当成现在。
-        2. **登录**：账户没登录 / 权益还没回（首帧 NaN）就不推，自动手动都一样。
-           拿一份旧快照推上去，表格看着正常，其实仓位早变了。
+        不抛异常（失败只写状态行/日志，别把界面打挂）。两道保险不变：
+        1. **时段**：自动那条只在 09:00–15:15 与 21:00–02:30 跑；手动在人
+           跟前，照推，但数值按 0（不把几小时前的仓位/盈亏当成现在）。
+        2. **登录**：账户没登录 / 权益还没回来（NaN）不推，免得拿旧快照冒充。
         """
         if self._live_provider is None:
             if manual:
@@ -1630,28 +1739,46 @@ class DataPage(QWidget):
             return
         in_win = smartsheet.in_push_window()
         if not manual and not in_win:
-            self.lbl_sheet.setText(
+            self._sheet_set_status(
                 f"非推送时段（{smartsheet.push_window_text()}），本轮跳过")
             return
         try:
             state = self._live_provider()
-            name, by = smartsheet.pick_account(state, self._sheet_cfg.get("account"))
-            ready, why = smartsheet.account_ready(by)
-            if not ready or not bool(getattr(state, "connected", True)):
-                why = why or "账户未连接"
-                self.lbl_sheet.setText(f"{why}，本轮不推")
+            names = smartsheet.enabled_accounts(self._sheet_cfg)
+            if not names:
+                self._sheet_set_status("未勾选推送账户（点「企业微信智能表格设置」勾选）")
                 if manual:
-                    self._log(f"智能表格：{why}，本轮不推")
+                    self._log("智能表格：未勾选推送账户，本轮不推")
                 return
-            res = smartsheet.push(by, self._sheet_cfg, zero_numbers=not in_win)
+            if state is None or not getattr(state, "connected", True):
+                self._sheet_set_status("交易会话未连接，本轮不推")
+                if manual:
+                    self._log("智能表格：交易会话未连接，本轮不推")
+                return
+            parts: list[str] = []
+            problems: list[str] = []
+            for want in names:
+                name, by = smartsheet.pick_account(state, want)
+                ready, why = smartsheet.account_ready(by)
+                if not ready:
+                    msg = f"{want}：{why}"
+                    parts.append(msg)
+                    problems.append(msg)
+                    continue
+                res = smartsheet.push(by, self._sheet_cfg,
+                                      zero_numbers=not in_win, account=name)
+                line = smartsheet.summary_line(res)
+                parts.append(f"{name}：{line}")
+                if res.get("error"):
+                    problems.append(f"{name}：{res['error']}")
             stamp = datetime.now().strftime("%H:%M:%S")
             tail = "（非推送时段，数值按 0）" if not in_win else ""
-            self.lbl_sheet.setText(
-                f"{stamp} · {name} · {smartsheet.summary_line(res)}{tail}")
-            if manual or res.get("error"):
-                self._log(f"智能表格 {stamp}：{name} {smartsheet.summary_line(res)}{tail}")
+            text = f"{stamp} · " + "；".join(parts) + tail
+            self._sheet_set_status(text)
+            if manual or problems:
+                self._log(f"智能表格 {stamp}：{text}")
         except Exception as exc:                       # noqa: BLE001
-            self.lbl_sheet.setText(f"推送失败：{type(exc).__name__}: {exc}")
+            self._sheet_set_status(f"推送失败：{type(exc).__name__}: {exc}")
             self._log(f"智能表格推送失败：{type(exc).__name__}: {exc}")
 
     def _sync_auto_labels(self, *_args) -> None:
@@ -1663,19 +1790,28 @@ class DataPage(QWidget):
 
     def _sync_sheet_label(self) -> None:
         cfg = self._sheet_cfg
+        if not hasattr(self, "lbl_sheet"):
+            return
         if not cfg.get("enabled"):
-            self.lbl_sheet.setText("未启用")
+            self._sheet_set_status("未启用")
+            return
+        accts = smartsheet.enabled_accounts(cfg)
+        if not accts:
+            self._sheet_set_status("已启用 · 还没勾选推送账户")
             return
         if self._live_provider is None:
-            self.lbl_sheet.setText("等交易页连上账户…")
+            self._sheet_set_status("等交易页连上账户…")
             return
         # 时段外要明说「在休息」：否则状态行一直停在上一轮的时刻（比如 17:06），
         # 用户会以为它还在每分钟推，实际已经被拦住了。
         if not smartsheet.in_push_window():
-            self.lbl_sheet.setText(
-                f"已启用 · 非推送时段（{smartsheet.push_window_text()}），跳过推送")
+            self._sheet_set_status(
+                f"已启用 · {len(accts)} 个账户 · "
+                f"非推送时段（{smartsheet.push_window_text()}），跳过推送")
             return
-        self.lbl_sheet.setText("已启用，等待下一轮推送…")
+        self._sheet_set_status(
+            f"已启用 · {len(accts)} 个账户 · 每 {int(cfg.get('interval') or 60)} 秒 · "
+            "等待下一轮推送…")
 
     def _build_cred_bar(self) -> QWidget:
         """账号 / 密钥横条：两条通道各一行状态 + 一个配置按钮。
@@ -1805,6 +1941,10 @@ class DataPage(QWidget):
             "不会被自动更新覆盖。支持从 Excel 复制两列「日期 / 值」直接粘贴。")
         self.btn_manual.clicked.connect(self._manual_entry)
         lay.addWidget(self.btn_manual)
+
+        # 企业微信智能表格：设置弹框按钮并到这一行最右边（用户 2026-12-15）
+        self._init_sheet_controls()
+        lay.addWidget(self.btn_sheet_setup)
         outer.addLayout(lay)
 
         # 第二行：定时开关。宏观序列和基本面（EDB）**共用一条日程**（用户 11-17

@@ -61,7 +61,8 @@ DEFAULT_CONFIG = {
     "_comment": "企业微信智能表格。字段 ID 必须是 fkPHMx 这种，不能写中文标题；"
                 "三张表都可以留空（跳过）。由「数据管理 → 企业微信智能表格」维护。",
     "enabled": False,
-    "account": "",              # 空 = 用界面上选中的账户
+    "account": "",              # 旧版单账户字段（兼容读取；新逻辑看 accounts）
+    "accounts": [],             # 勾选推送的账户名列表（2026-12-15 多账户）
     "interval": 60,             # 自动推送间隔（秒）
     "strategy_label": "HL-cross",
     "closed_volume": 0,
@@ -110,13 +111,19 @@ def load(path: str | None = None) -> dict:
     """读配置。文件不存在时用 `DEFAULT_CONFIG`（不自动写盘，等用户点保存）。"""
     p = path or config_path()
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))     # 深拷贝，别让调用方改到常量
+    raw: dict = {}
     try:
         with open(p, encoding="utf-8") as fh:
-            cfg.update(json.load(fh) or {})
+            raw = json.load(fh) or {}
+        cfg.update(raw)
     except FileNotFoundError:
         pass
     except Exception as exc:                          # noqa: BLE001
         logger.warning("智能表格配置读不出来（%s），按默认值处理", exc)
+    # 旧配置只有单账户 `account`：迁到多账户列表（只在文件里没有 accounts 时做，
+    # 否则用户把勾选全取消会被旧字段又带回一个）
+    if isinstance(raw, dict) and "accounts" not in raw and raw.get("account"):
+        cfg["accounts"] = [str(raw.get("account") or "").strip()]
     before = json.dumps(cfg, ensure_ascii=False, sort_keys=True)
     cfg = _normalize(cfg)
     # 🔴 归一化改动了什么就**落盘**。只在内存里改的话，用户打开配置文件看到的
@@ -153,8 +160,43 @@ def _normalize(cfg: dict) -> dict:
         cfg["interval"] = 60
     cfg["enabled"] = bool(cfg.get("enabled"))
     cfg["account"] = str(cfg.get("account") or "")
+    accts = cfg.get("accounts")
+    if isinstance(accts, str):
+        accts = [accts]
+    if not isinstance(accts, (list, tuple)):
+        accts = []
+    cleaned: list[str] = []
+    for a in accts:
+        a = str(a or "").strip()
+        if a and a not in cleaned:
+            cleaned.append(a)
+    cfg["accounts"] = cleaned
     cfg["strategy_label"] = str(cfg.get("strategy_label") or "HL-cross")
     return cfg
+
+
+def enabled_accounts(cfg: dict | None) -> list[str]:
+    """配置里勾选推送的账户名（去重保序）。
+
+    没有 `accounts` 键的老配置退回旧字段 `account`（非空才算一个）；
+    `accounts` 是空列表就是**明确一个都不勾**，不能拿旧 `account` 兜底。
+    """
+    cfg = cfg or {}
+    if "accounts" in cfg:
+        raw = cfg.get("accounts")
+    else:
+        legacy = str(cfg.get("account") or "").strip()
+        raw = [legacy] if legacy else []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for a in raw:
+        a = str(a or "").strip()
+        if a and a not in out:
+            out.append(a)
+    return out
 
 
 def save(cfg: dict, path: str | None = None) -> bool:
@@ -400,11 +442,44 @@ def _save_state(doc: dict) -> None:
         logger.warning("智能表格状态写不进去：%s", exc)
 
 
+def _acct_state(st: dict, acct: str) -> dict:
+    """取该账户的推送状态桶；旧版单账户格式自动迁到第一个用它的账户。
+
+    2026-12-15 多账户后必须按账户分开记账：持仓的 `sym|方向` 键、成交的
+    `order|trade` 去重键、盈亏的交易日 rid 都是按单账户设计的 —— 混在一份里，
+    第二个账户推上去会把第一个账户的行当成"要更新"的旧行改掉/覆盖掉。
+    """
+    buckets = st.get("by_account")
+    if not isinstance(buckets, dict):
+        buckets = {}
+        st["by_account"] = buckets
+        legacy = {k: st.pop(k) for k in ("pos", "sig", "pnl") if k in st}
+        if legacy:
+            buckets[acct or ""] = {
+                "pos": legacy.get("pos") if isinstance(legacy.get("pos"), dict) else {},
+                "sig": legacy.get("sig") if isinstance(legacy.get("sig"), list) else [],
+                "pnl": legacy.get("pnl") if isinstance(legacy.get("pnl"), dict) else {},
+            }
+    b = buckets.get(acct or "")
+    if not isinstance(b, dict):
+        b = {"pos": {}, "sig": [], "pnl": {}}
+        buckets[acct or ""] = b
+    if not isinstance(b.get("pos"), dict):
+        b["pos"] = {}
+    if not isinstance(b.get("sig"), list):
+        b["sig"] = []
+    if not isinstance(b.get("pnl"), dict):
+        b["pnl"] = {}
+    return b
+
+
 def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
-         zero_numbers: bool = False) -> dict:
+         zero_numbers: bool = False, account: str = "") -> dict:
     """把一份账户明细推到三张表。返回 `{"positions": n, "signal": n, "pnl": n}`。
 
     不抛异常（推送失败不该把界面打挂）：每个表的失败原因写进日志与返回值。
+    `account` 是这份明细的账户名（多账户时状态按它分开存；不传就退回配置里
+    旧字段 `account`，再不行用空名一个桶 —— 老调用方仍然兼容）。
 
     `zero_numbers=True` 把**数值**（持仓盈亏 / 当日盈亏）一律按 0 推。用户
     2026-12-03 的口径：「其余时间不推送……推送把本来数值用 0 替代」。自动那条
@@ -413,8 +488,9 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
     信号表不动：那是逐笔成交，没有「时效数值」这回事。
     """
     cfg = cfg or load()
-    acct_name = str(cfg.get("account") or "")
+    acct_name = str(account or cfg.get("account") or "")
     st = _load_state()
+    ast = _acct_state(st, acct_name)
     out = {"positions": 0, "signal": 0, "pnl": 0, "error": ""}
     if not by_acct:
         out["error"] = "没有该账户的数据（未登录 / 账户名不对）"
@@ -430,7 +506,7 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
         rows = position_rows(by_acct)
         if zero_numbers:
             rows = [{**r, "hold_pnl": 0, "day_pnl": 0} for r in rows]
-        prev = st.setdefault("pos", {})
+        prev = ast["pos"]
         seen, adds, upd = set(), [], []
         for r in rows:
             seen.add(r["key"])
@@ -487,7 +563,7 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
     sect = cfg.get("signal") or {}
     if sect.get("url") and sect.get("fields"):
         f = sect["fields"]
-        pushed = st.setdefault("sig", [])
+        pushed = ast["sig"]
         try:
             seen_ids = set(pushed)
         except TypeError:
@@ -531,7 +607,7 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
             vals[f["date"]] = _ms(day)
         if "total" in f:
             vals[f["total"]] = val
-        rows = st.setdefault("pnl", {})
+        rows = ast["pnl"]
         rid = str(rows.get(day) or "")
         if dry:
             out["pnl"] = 1
@@ -562,15 +638,21 @@ def push(by_acct: dict, cfg: dict | None = None, dry: bool = False,
 
 
 def pick_account(state, account: str = "") -> tuple[str, dict]:
-    """从一份 `LiveState` 里挑出要推的账户 → `(账户名, by_account 那一份)`。"""
+    """从一份 `LiveState` 里挑出要推的账户 → `(账户名, by_account 那一份)`。
+
+    指定了 `account` 就只认这个名字（精确 → 包含匹配）；**找不到返回空**，
+    不再退到「只有一户就用它」—— 多账户时勾了 A、实际只连着 B，退过去会把
+    B 的持仓推到 A 的账上。只有不指定账户（旧「当前选中」）才允许单户兜底。
+    """
     by = dict(getattr(state, "by_account", None) or {})
     name = str(account or "")
-    if name and name in by:
-        return name, by[name]
-    if name:                                   # 名字带后缀之类，做一次包含匹配
-        for k in by:
+    if name:
+        if name in by:
+            return name, by[name]
+        for k in by:                               # 名字带后缀之类，做一次包含匹配
             if name in k or k in name:
                 return k, by[k]
+        return "", {}
     if len(by) == 1:
         k = next(iter(by))
         return k, by[k]
