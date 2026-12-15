@@ -12685,8 +12685,27 @@ def _run() -> tuple[bool, list[str]]:
         assert seen[-1] == ("rb2611", "BUY", "CLOSE", 0.0, 2, True), seen[-1]
         hub.place("rb2611", "SELL", "OPEN", 1, 0.0)
         assert seen[-1][3] == 0.0 and seen[-1][5] is True, seen[-1]
-        # 给了价格就还是限价单，并且按最小变动价位对齐（rb 一跳 1 元）
-        hub.place("rb2611", "SELL", "OPEN", 1, 3000.4)
+        # 给了价格就还是限价单；非最小变动价位整数倍必须由程序内部校验并拒绝
+        # （3.3.3.1，2026-12-15 中信反馈：手动 / 策略 / 一键对齐同一口径）
+        try:
+            hub.place("rb2611", "SELL", "OPEN", 1, 3000.4)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            assert "最小变动价位" in msg and "拒绝下单" in msg, (
+                f"非整 tick 的报错话术不对：{msg}")
+        else:
+            raise RuntimeError("非最小变动价位整数倍的价格没被拒绝（直接发了）")
+        # 合约表里查不到 tick 时退回品种表补齐校验，不能因为没订阅就跳过
+        hub.trader.instruments = {}
+        try:
+            hub.place("rb2611", "SELL", "OPEN", 1, 3000.4)
+        except Exception as exc:  # noqa: BLE001
+            assert "最小变动价位" in str(exc), f"品种表兜底没生效：{exc}"
+        else:
+            raise RuntimeError("合约表为空时跳过了最小变动价位校验")
+        hub.trader.instruments = {"rb2611": {"tick": 1.0, "multiple": 10.0,
+                                             "exchange": "SHFE"}}
+        hub.place("rb2611", "SELL", "OPEN", 1, 3000.0)
         assert (seen[-1][3], seen[-1][5]) == (3000.0, False), seen[-1]
 
         # 委托状态表：这张表错一格，界面上活单会显示成「已撤单」、成交单显示成

@@ -72,6 +72,7 @@ C_UP = "#d92b2b"      # 红涨 / 盈利
 C_DOWN = "#0f9d58"    # 绿跌 / 亏损
 C_OK = "#16a34a"
 C_BAD = "#dc2626"
+C_WARN = "#d97706"
 C_IDLE = "#94a3b8"
 
 OFFSETS = [("开仓", "OPEN"), ("平今", "CLOSETODAY"), ("平仓", "CLOSE")]
@@ -239,6 +240,37 @@ def _tick_decimals(tick: float) -> int:
     """最小变动价位要几位小数。实现在 `symbols_info` —— 组合页的价格列用的是
     同一个换算，两边各写一份早晚会走样。这里留个名字，自检按这个名字取。"""
     return symbols_info.tick_decimals(tick)
+
+
+class _PriceSpin(QDoubleSpinBox):
+    """价格输入框：内部始终保留 4 位小数，显示按最小变动价位收。
+
+    为什么不能直接把 `decimals()` 设成 0（tick=1 的品种）：`QDoubleSpinBox`
+    会在 `setValue` / 键入时把值四舍五入到 `decimals` 位 —— 测试员想录入
+    `3500.5` 会被悄悄改成 `3501`，程序内部的最小变动价位校验就永远触发不到
+    （中信反馈「需要程序内部校验并拒绝」）。这里让输入精度固定 4 位，
+    只把**显示**按 tick 收（3550 / 8240 / 3550.5），非整 tick 的价能录进来、
+    再交给下单闸门校验并拒绝。
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._show_dec = 2
+        self.setDecimals(4)
+
+    def setShowDecimals(self, n: int) -> None:
+        self._show_dec = max(0, int(n))
+        self.update()
+
+    def textFromValue(self, v: float) -> str:  # noqa: N802 - Qt 虚函数
+        try:
+            n = int(self._show_dec)
+            if abs(float(v) - round(float(v), n)) > 1e-9:
+                # 录入的价不在 tick 网格上：如实显示（别把 3500.5 显示成 3501）
+                return f"{float(v):.4f}".rstrip("0").rstrip(".")
+            return f"{float(v):.{n}f}"
+        except Exception:                    # noqa: BLE001
+            return super().textFromValue(v)
 
 
 def _sym_info(sym: str) -> dict:
@@ -818,6 +850,9 @@ class TradePage(QWidget):
         super().__init__(parent)
         self.live = live
         self._state = LiveState()
+        #: 顶部连接状态的相位（"" 正常 / "disconnected" 连接异常 / "reconnecting" 重连中）
+        self._conn_phase = ""
+        self._conn_phase_text = ""
         self._sig: dict[str, object] = {}     # 每张表上次画的内容，没变就不重画
         self._accounts: list[AccountSpec] = tqlive.load_accounts()
         # 下单面板要不要按「股票口径」显示（股数 / 只有买卖 / 没有平今）。
@@ -1369,8 +1404,7 @@ class TradePage(QWidget):
         lay.addWidget(self.sp_vol)
 
         lay.addWidget(QLabel("价格"))
-        self.sp_price = QDoubleSpinBox()
-        self.sp_price.setDecimals(4)
+        self.sp_price = _PriceSpin()
         self.sp_price.setRange(0, 9_999_999)
         self.sp_price.setSingleStep(1)
         lay.addWidget(self.sp_price)
@@ -1573,7 +1607,11 @@ class TradePage(QWidget):
         if abs(cur - round(cur, want)) > 1e-9:
             # 现价表示不出来 ⇒ 别动位数（动了就会悄悄改掉用户填的价）
             want = max(want, self.sp_price.decimals())
-        if want != self.sp_price.decimals():
+        if hasattr(self.sp_price, "setShowDecimals"):
+            # 页面里的价格框：输入精度固定 4 位（能录 3500.5 交给内部校验），
+            # 只调显示位数
+            self.sp_price.setShowDecimals(want)
+        elif want != self.sp_price.decimals():
             self.sp_price.setDecimals(want)
         return tick
 
@@ -2337,7 +2375,19 @@ class TradePage(QWidget):
                 if self.live.is_running(s.name) and s.name not in names}
         left = [s.name for s in self._accounts
                 if s.name not in names and s.name not in pend]
-        if not names:
+        phase = str(getattr(self, "_conn_phase", "") or "")
+        ptext = str(getattr(self, "_conn_phase_text", "") or "")
+        if phase == "disconnected":
+            # 3.3.1.1 连接异常：与柜台连接中断，红点 + 红字 + 断线原因
+            self.lbl_dot.setStyleSheet(f"color: {C_BAD}; font-size: 15px;")
+            self.lbl_conn.setText(f"连接异常：{ptext or '与柜台连接中断'}")
+            self.lbl_conn.setStyleSheet(f"color: {C_BAD}; font-size: 11px;")
+        elif phase == "reconnecting":
+            # 3.3.1.1 重新连接：CTP 自动重连的认证 / 登录 / 结算确认过程
+            self.lbl_dot.setStyleSheet(f"color: {C_WARN}; font-size: 15px;")
+            self.lbl_conn.setText(f"重新连接中：{ptext or '正在重连…'}")
+            self.lbl_conn.setStyleSheet(f"color: {C_WARN}; font-size: 11px;")
+        elif not names:
             self.lbl_dot.setStyleSheet(
                 f"color: {C_BAD if pend else C_IDLE}; font-size: 15px;")
             self.lbl_conn.setText(
@@ -2381,6 +2431,14 @@ class TradePage(QWidget):
 
     def on_state(self, st: LiveState, force: bool = False) -> None:
         self._state = st
+        # 3.3.1.1：顶部连接状态要能看见「连接异常」与「重新连接中」
+        phase = str(getattr(st, "conn_state", "") or "")
+        ptext = str(getattr(st, "conn_text", "") or "")
+        if (phase, ptext) != (getattr(self, "_conn_phase", ""),
+                              getattr(self, "_conn_phase_text", "")):
+            self._conn_phase = phase
+            self._conn_phase_text = ptext
+            self._sync_conn_label()
         # 🔴 台账整份读一次，给本轮所有「查来源」的地方共用（2026-12-14）：
         # 以前每笔委托都去 open 一次 `live_orders.json`，Windows 上单次
         # 470~570ms，十几笔就冻住十几秒（`uitrace` 连拍 16 次同一条栈）。

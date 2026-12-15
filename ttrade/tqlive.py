@@ -1037,6 +1037,11 @@ class LiveState:
 
     connected: bool = False
     error: str = ""
+    #: 连接相位（3.3.1.1）："" 正常 / "disconnected" 已断开（连接异常）/
+    #: "reconnecting" 断线后正在重连。界面顶部状态用它显示异常与重连中。
+    conn_state: str = ""
+    #: 连接异常 / 重连中的一句话说明（如「交易前置断开（4097）」）
+    conn_text: str = ""
     key: str = ""
     period: str = ""
     underlying: str = ""
@@ -1077,10 +1082,25 @@ def merge_states(parts, feed: str = "") -> LiveState:
         # 选的那路没连上（或者调用方没指定）：退到第一个报得动行情的
         src = next((st for name, st in parts if (st.quote or st.key)), parts[0][1])
 
+    # 连接相位：只要有一路「已断开」就报连接异常；否则有一路重连中就报重连中
+    disc = [(n, p) for n, p in parts
+            if getattr(p, "conn_state", "") == "disconnected"]
+    recon = [(n, p) for n, p in parts
+             if getattr(p, "conn_state", "") == "reconnecting"]
+    pick = disc or recon
+    if pick:
+        conn_state = "disconnected" if disc else "reconnecting"
+        conn_text = "；".join(
+            f"{getattr(p, 'conn_text', '') or ('与柜台连接中断' if disc else '正在重连')}"
+            for _n, p in pick)
+    else:
+        conn_state, conn_text = "", ""
     st = LiveState(
         connected=any(p.connected for _, p in parts),
         error="；".join(f"[{BACKEND_LABELS.get(n, n)}] {p.error}"
                        for n, p in parts if p.error),
+        conn_state=conn_state,
+        conn_text=conn_text,
         key=src.key,
         period=src.period,
         underlying=src.underlying,
@@ -1929,6 +1949,37 @@ class LiveHub:
             raise ValueError("A 股只有限价委托：填一个价格，不能下市价单")
         kwargs = {}
         if limit_price is not None and limit_price > 0:
+            # 3.3.3.1 合约最小变动价位：程序内部校验并拒绝（手动 / 策略都走这里）
+            try:
+                from ttrade import order_guard, symbols_info
+
+                prod, ex = symbols_info.contract_product(str(symbol or ""))
+                tick = symbols_info.tick_of(prod, ex) if prod else 0.0
+                if not (tick > 0):
+                    try:
+                        q = self.api.get_quote(symbol) or {}
+                        tick = float(q.get("price_tick") or 0.0)
+                    except Exception:            # noqa: BLE001
+                        tick = 0.0
+                bad = order_guard.price_error(float(limit_price), tick) if tick > 0 else ""
+                if bad:
+                    try:
+                        from ttrade import eventlog
+
+                        eventlog.emit(
+                            "error",
+                            f"下单被拒（最小变动价位） · {symbol} · 价格={limit_price:g}"
+                            f" · 最小变动={tick:g} · 来源={source or '策略'}"
+                            " · 程序内部校验未通过，已拒绝下单")
+                    except Exception:            # noqa: BLE001
+                        pass
+                    raise ValueError(
+                        bad + "（程序内校验未通过，已拒绝下单；"
+                        "改成最小变动价位的整数倍，或改用市价）")
+            except ValueError:
+                raise
+            except Exception:                    # noqa: BLE001 - 校验本身不能误伤下单
+                pass
             kwargs["limit_price"] = float(limit_price)
         else:
             # 市价单：**按交易所给这个版本的天勤能接受的写法**

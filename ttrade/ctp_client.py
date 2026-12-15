@@ -467,6 +467,8 @@ class MdClient(_ChannelApi):
         self.api = None
         self.ready = threading.Event()
         self.last_error = ""
+        #: 上一次连接是不是断过（用来在日志里区分「首次登录」和「重新连接」）
+        self._disconnected = False
         self.ticks: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._spi = None
@@ -530,19 +532,68 @@ class MdClient(_ChannelApi):
                     req.UserID = outer.cfg.user_id
                     req.Password = outer.cfg.password
                     outer._send("行情登录", lambda a: a.ReqUserLogin(req, 1))
+                    # 3.3.1.1 连接状态留痕：首次连接 / 断线重连都落在监测日志里
+                    try:
+                        from ttrade import eventlog
+
+                        tag = ("CTP 行情重新连接中：已连上行情前置"
+                               if getattr(outer, "_disconnected", False)
+                               else "CTP 行情连上前置")
+                        eventlog.emit(
+                            "monitor",
+                            f"{tag} · 行情前置={outer.cfg.md_front}"
+                            f" · 投资者={outer.cfg.user_id}")
+                    except Exception:        # noqa: BLE001
+                        pass
                 except Exception as exc:  # noqa: BLE001
                     outer.last_error = f"行情登录请求失败：{exc}"
 
             def OnFrontDisconnected(self, nReason):  # noqa: N802
                 outer.last_error = f"行情前置断开（{nReason}）"
                 outer.ready.clear()
+                outer._disconnected = True
+                # 3.3.1.1「连接异常」：行情前置断开同样必须是可查的证据
+                try:
+                    from ttrade import eventlog
+
+                    eventlog.emit(
+                        "monitor",
+                        f"CTP 行情连接异常：行情前置断开（{nReason}）"
+                        f" · 行情前置={outer.cfg.md_front}"
+                        f" · 投资者={outer.cfg.user_id}")
+                except Exception:            # noqa: BLE001
+                    pass
 
             def OnRspUserLogin(self, pRspUserLogin, pRspInfo, nRequestID, bIsLast):  # noqa: N802
                 err = _err(pRspInfo)
                 if err:
                     outer.last_error = f"行情登录失败：{err}"
+                    try:
+                        from ttrade import eventlog
+
+                        tag = ("CTP 行情重新连接失败" if getattr(outer, "_disconnected", False)
+                               else "CTP 行情登录失败")
+                        eventlog.emit(
+                            "monitor",
+                            f"{tag}：{err} · 行情前置={outer.cfg.md_front}"
+                            f" · 投资者={outer.cfg.user_id}")
+                    except Exception:        # noqa: BLE001
+                        pass
                     return
+                was_disconnected = bool(getattr(outer, "_disconnected", False))
+                outer._disconnected = False
                 outer.ready.set()
+                try:
+                    from ttrade import eventlog
+
+                    tag = ("CTP 行情重新连接成功：行情登录已恢复" if was_disconnected
+                           else "CTP 行情登录成功")
+                    eventlog.emit(
+                        "monitor",
+                        f"{tag} · 投资者={outer.cfg.user_id}"
+                        f" · 行情前置={outer.cfg.md_front}")
+                except Exception:            # noqa: BLE001
+                    pass
                 if outer._instruments:
                     outer.subscribe(outer._instruments)
 
@@ -781,6 +832,10 @@ class TraderClient(_ChannelApi):
         self.logged_in = threading.Event()      # 登录成功
         self.settled = threading.Event()        # 结算已确认（可以下单）
         self.last_error = ""
+        #: 断线重连留痕：断过就置真，登录成功时转成 `_relogin`，等结算确认完再清。
+        #: 日志里据此把「首次登录」和「重新连接」分开写（3.3.1.1 取证用）。
+        self._disconnected = False
+        self._relogin = False
         # 结算确认的重试 / 交易日跟踪。见 `confirm_settlement()`
         self.trading_day = ""       # 登录回包里的交易日（YYYYMMDD）
         self._settle_at = 0.0
@@ -1358,8 +1413,11 @@ class TraderClient(_ChannelApi):
                     try:
                         from ttrade import audit
 
+                        tag = ("CTP 重新连接中：已连上交易前置"
+                               if getattr(outer, "_disconnected", False)
+                               else "CTP 连上前置")
                         audit.emit(
-                            f"CTP 连上前置 · 交易前置={outer.cfg.td_front}"
+                            f"{tag} · 交易前置={outer.cfg.td_front}"
                             f" · BrokerID={outer.cfg.broker_id}"
                             f" · 投资者={outer.cfg.user_id}"
                             f" · 开始 AppID 认证（AppID={outer.cfg.app_id}）")
@@ -1373,6 +1431,8 @@ class TraderClient(_ChannelApi):
                 outer.connected.clear()
                 outer.logged_in.clear()
                 outer.settled.clear()
+                outer._disconnected = True
+                outer._relogin = False
                 # 3.3.1.1「连接异常」的留痕：三态文字下一拍就会被覆盖，
                 # 只有事件日志能证明「确实断过、几点断的、原因码是多少」
                 try:
@@ -1429,6 +1489,16 @@ class TraderClient(_ChannelApi):
                 err = _err(pRspInfo)
                 if err:
                     outer.last_error = f"登录失败：{err}"
+                    try:
+                        from ttrade import audit
+
+                        tag = ("CTP 重新连接失败" if getattr(outer, "_disconnected", False)
+                               else "CTP 登录失败")
+                        audit.emit(
+                            f"{tag} · 投资者={outer.cfg.user_id}"
+                            f" · 交易前置={outer.cfg.td_front} · {err}")
+                    except Exception:        # noqa: BLE001
+                        pass
                     return
                 outer.front_id = getattr(pRspUserLogin, "FrontID", 0) or 0
                 outer.session_id = getattr(pRspUserLogin, "SessionID", 0) or 0
@@ -1437,12 +1507,17 @@ class TraderClient(_ChannelApi):
                 if day:
                     outer.trading_day = day
                 outer.logged_in.set()
+                relogin = bool(getattr(outer, "_disconnected", False))
+                outer._disconnected = False
+                outer._relogin = relogin
                 # 登录成功那一刻的柜台身份（交易日 / FrontID / SessionID）
                 try:
                     from ttrade import audit
 
+                    tag = ("CTP 重新连接成功：登录已恢复" if relogin
+                           else "CTP 登录成功")
                     audit.emit(
-                        f"CTP 登录成功 · 投资者={outer.cfg.user_id}"
+                        f"{tag} · 投资者={outer.cfg.user_id}"
                         f" · 交易日={day or '-'}"
                         f" · FrontID={outer.front_id}"
                         f" · SessionID={outer.session_id}"
@@ -1473,12 +1548,21 @@ class TraderClient(_ChannelApi):
                     outer.trading_day = day
                 outer.last_error = ""
                 outer.settled.set()
+                relogin = bool(getattr(outer, "_relogin", False))
+                outer._relogin = False
                 # 结算确认完成 = 真正「可以下单」的时刻，放进同一条时间线
                 try:
                     from ttrade import audit
 
-                    audit.emit(
-                        f"CTP 结算确认完成 · 交易日={day or outer.trading_day or '-'}")
+                    if relogin:
+                        audit.emit(
+                            "CTP 重新连接完成：结算已确认，已恢复可下单"
+                            f" · 投资者={outer.cfg.user_id}"
+                            f" · 交易日={day or outer.trading_day or '-'}"
+                            f" · 交易前置={outer.cfg.td_front}")
+                    else:
+                        audit.emit(
+                            f"CTP 结算确认完成 · 交易日={day or outer.trading_day or '-'}")
                 except Exception:        # noqa: BLE001
                     pass
 

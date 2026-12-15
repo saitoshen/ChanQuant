@@ -1264,10 +1264,43 @@ class CtpHub:
         return out
 
     def state(self) -> LiveState:
-        st = LiveState(connected=bool(self.trader and self.trader.logged_in.is_set()),
-                       error=self.last_error, key=self.key, period=self.period,
-                       underlying=self.underlying)
-        if self.trader is None:
+        tr = self.trader
+        err = self.last_error
+        conn_state = ""
+        conn_text = ""
+        if tr is not None:
+            def _ev(name: str) -> bool:
+                ev = getattr(tr, name, None)
+                try:
+                    return True if ev is None else bool(ev.is_set())
+                except Exception:            # noqa: BLE001
+                    return True
+
+            connected = _ev("connected")
+            logged = _ev("logged_in")
+            settled = _ev("settled")
+            disc = bool(getattr(tr, "_disconnected", False))
+            relog = bool(getattr(tr, "_relogin", False))
+            terr = str(getattr(tr, "last_error", "") or "")
+            acct = str(getattr(getattr(self, "spec", None), "name", "") or "")
+            prefix = f"{acct} · " if acct else ""
+            if not settled and terr:
+                err = err if (not err or terr in err) else f"{err}；{terr}"
+            if not connected:
+                # 3.3.1.1 连接异常：柜台断了，顶部状态必须立刻变成红字
+                conn_state = "disconnected"
+                conn_text = prefix + (terr or "与柜台连接中断")
+            elif not settled and (disc or relog or not logged):
+                # 断线后 CTP 自动重连：认证 / 登录 / 结算确认期间显示「重新连接中」
+                conn_state = "reconnecting"
+                stage = ("交易前置已连上，正在认证/登录…" if not logged
+                         else "登录已恢复，正在确认结算…")
+                conn_text = prefix + stage
+        st = LiveState(connected=bool(tr and tr.logged_in.is_set()),
+                       error=err, key=self.key, period=self.period,
+                       underlying=self.underlying,
+                       conn_state=conn_state, conn_text=conn_text)
+        if tr is None:
             return st
         snap = self.trader.snapshot()
         account = self._account(snap.get("account") or {})
@@ -1646,6 +1679,39 @@ class CtpHub:
 
     # ---- 写 ----
 
+    def _tick_of(self, ins: str) -> float:
+        """合约最小变动价位：优先用柜台查回来的合约表，查不到退回品种表。
+
+        不能只看 `trader.instruments` —— 那张表只在订阅该合约后才有；策略直接
+        对一个没订阅的合约下单时它是空的，tick 会退化成 0 从而跳过校验。
+        """
+        info = (getattr(self.trader, "instruments", None) or {}).get(ins) or {}
+        try:
+            tick = float(info.get("tick") or 0.0)
+        except (TypeError, ValueError):
+            tick = 0.0
+        if tick > 0:
+            return tick
+        try:
+            from ttrade import symbols_info
+
+            prod = order_guard.symbol_of(ins)
+            if not prod:
+                return 0.0
+            ex = ""
+            try:
+                ex = str(self.trader.exchange_of(ins) or "")
+            except Exception:                # noqa: BLE001
+                ex = ""
+            if not ex:
+                try:
+                    ex = symbols_info.exchange_of(ins)
+                except Exception:            # noqa: BLE001
+                    ex = ""
+            return float(symbols_info.tick_of(prod, ex) or 0.0)
+        except Exception:                    # noqa: BLE001
+            return 0.0
+
     def place(self, symbol: str, direction: str, offset: str, volume: int,
               limit_price: float | None = None, account: str = "",
               source: str = "") -> str:
@@ -1688,29 +1754,25 @@ class CtpHub:
         market = not (px > 0)            # None / 0 / NaN 一律按市价
         price = px
         if not market:
-            tick = 0.0
-            info = self.trader.instruments.get(ins)
-            if info:
-                tick = float(info.get("tick") or 0.0)
+            tick = self._tick_of(ins)
             if tick > 0:
                 err = order_guard.price_error(px, tick)
                 if err:
-                    # 手动下单**严格拒绝**（3.3.3.1 要的就是「提示并拒绝」的截图）；
-                    # 策略自动下单默认对齐后照发，只记一条警告 —— 否则改了价格
-                    # 精度就会让自动策略整段不下单（比拒单危险得多）。
-                    manual = str(source or "") == "手动下单"
-                    if manual or not order_guard.config().get("align_strategy_price"):
-                        raise CtpError(err + "（改成整数倍，或勾「市价」直接下）")
-                    price = order_guard.align_price(px, tick)
+                    # 3.3.3.1：最小变动价位必须是**程序内部校验并拒绝** ——
+                    # 手动、策略、一键对齐所有路径都走这里，非整数倍一律不发报文。
                     try:
                         from ttrade import eventlog
 
                         eventlog.emit(
                             "error",
-                            f"价格已对齐 · {ins} {px:g} → {price:g}"
-                            f"（最小变动 {tick:g}，来源={source or '策略'}）")
+                            f"下单被拒（最小变动价位） · {ins} · 价格={px:g}"
+                            f" · 最小变动={tick:g} · 来源={source or '策略'}"
+                            " · 程序内部校验未通过，已拒绝下单")
                     except Exception:    # noqa: BLE001
                         pass
+                    raise CtpError(
+                        err + "（程序内校验未通过，已拒绝下单；"
+                        "改成最小变动价位的整数倍，或勾「市价」直接下）")
         # 日内报单笔数（3.3.1.2）：**发报文之前**就 +1（和策略侧同口径，见
         # `strategy_runner._send`），万一抛异常也认这一笔 —— 报文可能已到柜台。
         # 放在本地校验**之后**：本地就拒掉的错单不该吃掉额度。
