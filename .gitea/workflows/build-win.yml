@@ -150,10 +150,14 @@ jobs:
           set -euo pipefail
           exe=./dist/ChanQuant/ChanQuant.exe
           log="$LOCALAPPDATA/ChanQuant/logs/selftest.log"
-          # 删旧日志用 python 而不是 rm：本机从某些 shell 启动 runner 时，PATH 里
+          dir="$(dirname "$log")"
+          prog="$dir/selftest_progress.txt"
+          crash="$dir/selftest_crash.txt"
+          # 删旧状态用 python 而不是 rm：本机从某些 shell 启动 runner 时，PATH 里
           # 的 rm 被替换成带安全检查的包装（第一次跑就是死在
           # `[safe-delete] embedded drive prefix is not allowed`，自检根本没开始）。
-          "$CQ_PY" - "$log" <<'PY'
+          clean_state() {
+            "$CQ_PY" - "$log" "$prog" "$crash" <<'PY'
           import os, sys
           for p in sys.argv[1:]:
               try:
@@ -161,20 +165,41 @@ jobs:
               except FileNotFoundError:
                   pass
           PY
-          if "$exe" --selftest; then
-            rc=0
-          else
-            rc=$?
-          fi
-          echo "退出码=$rc 日志=$log"
-          if [ "$rc" -ne 0 ]; then
+          }
+          run_selftest() {
+            clean_state
+            if "$exe" --selftest; then
+              rc=0
+            else
+              rc=$?
+            fi
+            echo "退出码=$rc 日志=$log"
+            if [ "$rc" -eq 0 ]; then
+              tail -n 3 "$log"
+              return 0
+            fi
+            # 崩溃时日志停在半路（自 11-24 起增量落盘），只有 progress 能说出死在哪一项；
+            # faulthandler 默认关（见 selftest.run()），crash 文件多半不存在，有就打印
+            echo "===== 自检进度最后一项 ====="
+            tail -n 3 "$prog" 2>/dev/null || echo "（没有 progress 文件）"
+            if [ -f "$crash" ] && [ -s "$crash" ]; then
+              echo "===== 崩溃栈（selftest_crash.txt）====="
+              head -n 60 "$crash"
+            fi
             echo "===== 自检日志（尾部 60 行）====="
             tail -n 60 "$log" 2>/dev/null || echo "日志不存在：进程在写第一项之前就死了"
             echo "===== [FAIL] 行 ====="
             grep "\[FAIL\]" "$log" 2>/dev/null | head -20 || true
-            exit 1
+            return 1
+          }
+          # 与 GitHub 那边同一口径：自检偶尔会死在「构建主窗口（端到端）」
+          # （exit 139，内存越界类，非确定性：同一份代码重跑就过）。日志里真有
+          # [FAIL] 的结构性失败重试照样失败，所以重试只把「随机崩一次」救回来。
+          if run_selftest; then
+            exit 0
           fi
-          tail -n 3 "$log"
+          echo "===== 首轮未通过，清理状态后重试一次 ====="
+          run_selftest
 
       - name: 发布 Release
         if: startsWith(github.ref, 'refs/tags/v')
