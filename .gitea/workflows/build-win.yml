@@ -30,7 +30,7 @@ jobs:
     steps:
       - name: 检出代码
         env:
-          TOKEN: ${{ secrets.GITEA_TOKEN }}
+          TOKEN: ${{ secrets.CI_TOKEN }}
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -99,7 +99,7 @@ jobs:
       # 从本实例的 data-2026-10 release 取，和 GitHub 那边取的是同一份内容。
       - name: 取天勤轻量库
         env:
-          TOKEN: ${{ secrets.GITEA_TOKEN }}
+          TOKEN: ${{ secrets.CI_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p data_tq
@@ -171,7 +171,7 @@ jobs:
       - name: 发布 Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          TOKEN: ${{ secrets.GITEA_TOKEN }}
+          TOKEN: ${{ secrets.CI_TOKEN }}
         run: |
           set -euo pipefail
           python - "$TOKEN" <<'PY'
