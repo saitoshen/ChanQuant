@@ -472,6 +472,75 @@ def _run() -> tuple[bool, list[str]]:
 
     check("期货日线品种标记（基本面因子）", _fund_attrs)
 
+    def _manual_edb():
+        """「库存（钢联）」因子注册 + 手工录入序列的写入口径。
+
+        两件事合成一项，因为它们共用 `edb.add_series` 这条路：
+
+        · **注册**：`mlinv_*` 四个因子必须在 `FACTORS` 里、类别是「库存钢联」、
+          类别进了 `CATEGORIES`（否则界面上根本选不到）；钢联也不能和交易所
+          口径的 `inventory` 共用一个类别 —— `_fund()` 是按类别挑序列的
+          （观测数最多的那条），混在一起会串台（2026-12-14 用户要求分开）。
+        · **写入**：同名第二次保存必须**续写同一条**。写成两条平行序列的话，
+          `_fund()` 只挑中其中一条，另一条静默失效，用户会以为「录了没生效」。
+          同一天重复录入则取后一个（改今天这个数，不是追加两行）。
+
+        用临时库（`TRENDDESK_EDB_DB`），不碰 `data_tq/edb.duckdb`。
+        """
+        import os
+        import tempfile
+
+        from ttrade import edb as E
+        from ttrade import factors as F
+
+        need = ["mlinv_val", "mlinv_chg_5", "mlinv_pct", "mlinv_oi"]
+        miss = [k for k in need if k not in F.FACTORS]
+        assert not miss, f"库存（钢联）因子没注册：{miss}"
+        wrong = [k for k in need if F.FACTORS[k].category != "库存钢联"]
+        assert not wrong, f"这些因子的类别不是「库存钢联」：{wrong}"
+        assert "库存钢联" in F.CATEGORIES, "库存钢联 没进 CATEGORIES（界面上选不到）"
+        assert E.CATEGORY_LABEL.get("inv_ml") and E.CATEGORY_LABEL.get("manual"), \
+            "inv_ml / manual 没给中文名"
+
+        old = os.environ.get("TRENDDESK_EDB_DB")
+        tmp = os.path.join(tempfile.mkdtemp(prefix="cqselftest_"), "edb.duckdb")
+        os.environ["TRENDDESK_EDB_DB"] = tmp
+        try:
+            eid = E.add_series("测试序列", {"2026-01-05": 1.0, "2026-01-06": 2.0},
+                               variety="cu", category="manual",
+                               unit="万吨", freq="月")
+            assert E.find_series("测试序列", "manual", "cu") == eid, \
+                "find_series 没找到刚写的序列"
+            assert E.find_series("测试序列", "inventory") is None, \
+                "find_series 窜类别了（带了别的 category 还能命中）"
+            # 同名 → 续写，不是新建
+            eid2 = E.add_series("测试序列", {"2026-01-06": 9.0, "2026-02-01": 3.0},
+                                variety="cu", category="manual")
+            assert eid2 == eid, f"同名该续写 edb_id={eid}，却新建了 {eid2}"
+            df = E.list_series(["manual"])
+            assert len(df) == 1, f"manual 类别该只有 1 条序列，实际 {len(df)}"
+            rows = int(df.iloc[0]["rows"])
+            assert rows == 3, f"行数该 3（01-05 / 01-06 / 02-01），实际 {rows}"
+            v = E.load(ids=[eid], wide=False)
+            one = v[v["dt"].astype(str).str.startswith("2026-01-06")]
+            assert len(one) == 1, "2026-01-06 该只有一行（同日去重失败）"
+            assert abs(float(one.iloc[0]["value"]) - 9.0) < 1e-9, \
+                f"同一天该被覆盖成 9.0，实际 {one.iloc[0]['value']}"
+        finally:
+            if old is None:
+                os.environ.pop("TRENDDESK_EDB_DB", None)
+            else:
+                os.environ["TRENDDESK_EDB_DB"] = old
+            for p in (tmp, tmp + ".wal"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        return "4 个钢联因子已注册；手工序列 写入/续写/同日覆盖 全过"
+
+    check("库存（钢联）因子 + 手工录入序列", _manual_edb)
+
+
     def _qfq_tail():
         """前复权之后，最后一根必须等于真实盘面价。
 
@@ -1114,21 +1183,74 @@ def _run() -> tuple[bool, list[str]]:
             rows.append(lay)
         if rows[0].indexOf(bar.tabs) < 0:
             raise RuntimeError("工作区页签不在第一行")
-        # 2026-11-30：导入 / 导出是工作区操作，挪到第一行「删除工作区」旁边
-        imp = next((b for b in bar.findChildren(QPushButton) if b.text() == "导入"), None)
-        exp = next((b for b in bar.findChildren(QPushButton) if b.text() == "导出"), None)
-        dele = next((b for b in bar.findChildren(QPushButton)
-                     if b.text() == "删除工作区"), None)
-        if imp is None or exp is None or dele is None:
-            raise RuntimeError("第一行缺「导入/导出/删除工作区」按钮")
-        for b, name in ((imp, "导入"), (exp, "导出")):
-            if rows[0].indexOf(b) < 0:
-                raise RuntimeError(f"「{name}」不在第一行（删除工作区那一行）")
-            if rows[1].indexOf(b) >= 0:
-                raise RuntimeError(f"「{name}」还留在资金分配那一行")
-        if not (rows[0].indexOf(dele) < rows[0].indexOf(imp)
-                < rows[0].indexOf(exp)):
-            raise RuntimeError("导入/导出没挨在「删除工作区」后面")
+        # 2026-12-14：原来平铺的「改名 / 删除工作区 / 导入 / 导出」四个按钮收进
+        # 一个「工作区管理」下拉菜单（另补了「打开 / 保存」）。收进去不只是少几个
+        # 按钮 —— 那四个占第一行近 200px，页签一多就冒滚动箭头。
+        # 所以这里改钉**菜单**的结构：六项、顺序、都挂在第一行的按钮上。
+        if rows[0].indexOf(bar.btn_manage) < 0:
+            raise RuntimeError("「工作区管理」不在第一行")
+        if rows[1].indexOf(bar.btn_manage) >= 0:
+            raise RuntimeError("「工作区管理」跑到了资金分配那一行")
+        menu = bar.btn_manage.menu()
+        if menu is None:
+            raise RuntimeError("「工作区管理」没挂菜单（点了不会有任何反应）")
+        want = ["打开工作区", "保存当前工作区…", "导入工作区…",
+                "导出全部工作区…", "关闭工作区", "改名…", "删除工作区…"]
+        got = [a.text() for a in menu.actions() if not a.isSeparator()]
+        if got != want:
+            raise RuntimeError(f"工作区管理菜单项不对：{got}（应为 {want}）")
+        if sum(1 for a in menu.actions() if a.isSeparator()) < 3:
+            raise RuntimeError("菜单分隔线不够 —— 「关闭」和「删除」必须隔开")
+        # 除「打开工作区」（子菜单，本身不发信号）外，其余每一项都必须真的接线：
+        # `QAction.triggered` 没连上的表现是「点了什么都不发生」，而且不报错。
+        acts = [a for a in menu.actions() if not a.isSeparator()]
+        sig_of = {"保存当前工作区…": "save_workspace",
+                  "导入工作区…": "import_workspace",
+                  "导出全部工作区…": "export_workspace",
+                  "关闭工作区": "close_workspace",
+                  "改名…": "rename",
+                  "删除工作区…": "remove"}
+        for act in acts:
+            sig_name = sig_of.get(act.text())
+            if sig_name is None:
+                continue
+            hit: list = []
+            getattr(bar, sig_name).connect(lambda *_: hit.append(1))
+            act.trigger()
+            if not hit:
+                raise RuntimeError(
+                    f"「{act.text()}」点了不发 {sig_name} —— 这个菜单项是死的")
+
+        # ---- 打开工作区（子菜单）：已关闭的列在这里 + 「从文件打开…」 ----
+        sub = getattr(bar, "menu_open", None)
+        if sub is None:
+            raise RuntimeError("「打开工作区」不是子菜单（关闭的工作区就没地方打开了）")
+        bar.set_closed([("idA", "股指组"), ("idB", "化工组")])
+        texts = [a.text() for a in sub.actions() if not a.isSeparator()]
+        if texts[:2] != ["股指组", "化工组"]:
+            raise RuntimeError(f"已关闭的工作区没列出来：{texts}")
+        if texts[-1] != "从文件打开…":
+            raise RuntimeError(f"子菜单最后一项该是「从文件打开…」：{texts}")
+        # 点第二个必须回传**第二个**的 id：闭包里不绑默认参数的话，
+        # 所有菜单项都会指向最后一个 id（Qt 里的经典坑）
+        got_ids: list = []
+        bar.reopen_workspace.connect(got_ids.append)
+        [a for a in sub.actions() if not a.isSeparator()][1].trigger()
+        if got_ids != ["idB"]:
+            raise RuntimeError(f"reopen 传回的 id 不对：{got_ids}（应为 ['idB']）")
+        file_hits: list = []
+        bar.open_workspace.connect(lambda: file_hits.append(1))
+        [a for a in sub.actions() if not a.isSeparator()][-1].trigger()
+        if not file_hits:
+            raise RuntimeError("「从文件打开…」没连到 open_workspace")
+        bar.set_closed([])      # 复原，别影响后面的断言
+        if "没有已关闭" not in [a.text() for a in sub.actions()][0]:
+            raise RuntimeError("没有已关闭工作区时，子菜单该给一句占位提示")
+        # 平铺按钮不许再回来：回来了就说明有人在第一行又加了一遍（宽度又不够了）
+        flat = [b.text() for b in bar.findChildren(QPushButton)
+                if b.text() in ("导入", "导出", "改名", "删除工作区")]
+        if flat:
+            raise RuntimeError(f"第一行还有平铺按钮 {flat}，应该都收进菜单")
         for w, name in ((bar.sp_total, "总资金"), (bar.cb_mode, "分配方式"),
                         (bar.cb_basis, "校准"), (bar.cb_knob, "调整"),
                         (bar.btn_measure, "量一下占用"), (bar.btn_preview, "分配预览")):
@@ -1136,10 +1258,17 @@ def _run() -> tuple[bool, list[str]]:
                 raise RuntimeError(f"「{name}」没有落在第二行")
             if rows[0].indexOf(w) >= 0:
                 raise RuntimeError(f"「{name}」还挤在工作区那一行")
-        # 页签宽度要够：被压窄时 QTabBar 会冒滚动箭头，这一条是那个症状的判据
+        # 页签宽度要够：被压窄时 QTabBar 会冒滚动箭头，这一条是那个症状的判据。
+        # 🔴 阈值不能写 150（老值是照着「套上全局 QSS 时 237px」定的）：这条断言
+        # 在**没有 QSS** 的环境里跑，两个页签的 sizeHint 只有 144px，150 会让它
+        # 恒红。真正被压窄时的实测值是 123px，所以取 130 当分界 —— 既能抓住
+        # 「又往第一行塞平铺按钮」的回归，也不受字体/QSS 摆布。
+        # 更可靠的是下面那条**相对**判据（加长提示后页签宽度不许变），这条只是兜底。
         hint = bar.tabs.sizeHint().width()
-        if hint < 150:
-            raise RuntimeError(f"页签 sizeHint 只有 {hint}px，工作区名一长就看不见")
+        if hint < 130:
+            raise RuntimeError(
+                f"页签 sizeHint 只有 {hint}px（被压窄时约 123px），"
+                "工作区名一长就看不见 —— 第一行又塞太多控件了")
         # 「新建」不能让固定宽度把文字吃掉（原来 `setFixedWidth(30)`，sizeHint 却是
         # 42 —— 全局按钮内边距 2×14px，内容只剩 2px，渲染出来是个空框）
         add = next((b for b in bar.findChildren(QPushButton)
@@ -1162,7 +1291,8 @@ def _run() -> tuple[bool, list[str]]:
                 "按全文算宽了 —— 会把第一行的页签压窄")
         if bar.tabs.sizeHint().width() != tab_before:
             raise RuntimeError("加了长提示之后页签宽度变了，说明提示在抢这一行的宽度")
-        return (f"两行：工作区（页签 + 新建/改名/删除工作区/导入/导出）｜"
+        return (f"两行：工作区（页签 + 新建 + 工作区管理 ▾[打开(含已关闭列表)/保存/"
+                f"导入/导出/关闭/改名/删除]）｜"
                 "资金分配（总资金/分配方式/校准/调整/量一下占用/分配预览）")
 
     def _portfolio_no_dup_login_feed():
@@ -17611,6 +17741,147 @@ def _run() -> tuple[bool, list[str]]:
                 "合计 3 笔 4 手 ≈8.50*/+370.00 且加粗，开关翻页、空成交不留空合计行")
 
     check("组合页工作区工具条：工作区一行、资金分配一行", _ws_bar_two_rows)
+
+    def _ws_close_keeps_config():
+        """「关闭工作区」= 收进列表、**配置不丢**、能再打开（用户 2026-12-14）。
+
+        这条钉的是三件容易 silently 错的事：
+
+        ① `closed` 必须落盘。只从内存列表里摘掉、不写标记的话，重启就全回来了
+           —— 用户看到「关掉的又冒出来」，会以为是关不掉。
+        ② **写盘时不能把已关闭的冲掉**。页面只持有打开着的那些，`_save_ws()`
+           一律整份重写 —— 少带一摞，关闭一次就等于删除一次，而且没有任何报错。
+        ③ 老文件没有 `closed` 键时必须当「打开」。当成关闭的话，升级一次所有
+           分页全消失。
+
+        用临时目录（`set_store_dir`），不碰用户的组合文件。
+        """
+        import tempfile
+
+        from ttrade import strategy_store as SS
+        from ttrade import workspace_store as WS
+
+        tmp = tempfile.mkdtemp(prefix="cq_wsclose_")
+        old_dir = SS.set_store_dir(tmp, seed=False)
+        try:
+            a = WS.new_workspace("开着的", 500000.0)
+            b = WS.new_workspace("要关的", 300000.0)
+            a.add("sid_a", 200000.0)
+            b.add("sid_b", 100000.0)
+            WS.save_workspaces([a, b], a.id)
+
+            # ① 关闭 → 落盘 → 重读
+            WS.set_closed(b.id, True)
+            all_ws = WS.load_workspaces([])
+            opened = [w for w in all_ws if not w.closed]
+            closed = [w for w in all_ws if w.closed]
+            if [w.name for w in opened] != ["开着的"]:
+                raise RuntimeError(f"关闭后还留在页签里：{[w.name for w in opened]}")
+            if [w.name for w in closed] != ["要关的"]:
+                raise RuntimeError(f"已关闭列表不对：{[w.name for w in closed]}")
+            if closed[0].id != b.id:
+                raise RuntimeError("关闭后 id 变了")
+            if closed[0].principal_of("sid_b") != 100000.0:
+                raise RuntimeError("关闭之后成员本金丢了")
+
+            # ② 危险写法先复现一次：只写打开的那些，已关闭的会从文件里消失
+            #    （页面 `_save_ws()` 一旦漏带 `_closed` 就是这个后果 —— 关闭
+            #    一次等于删除一次，而且没有任何报错）
+            WS.save_workspaces(list(opened), opened[0].id)
+            if len(WS.load_workspaces([])) != 1:
+                raise RuntimeError("只写打开的那些竟然没丢 —— 这条断言的前提变了")
+            # 正确写法：带上已关闭的一起写，条数必须回来
+            WS.save_workspaces(list(opened) + list(closed), opened[0].id)
+            if len(WS.load_workspaces([])) != 2:
+                raise RuntimeError("带上已关闭的一起写之后条数又不对了")
+
+            # ③ 重新打开
+            WS.set_closed(b.id, False)
+            if any(w.closed for w in WS.load_workspaces([])):
+                raise RuntimeError("重新打开之后还是 closed")
+            if len(WS.load_workspaces([])) != 2:
+                raise RuntimeError("重新打开之后条数不对")
+
+            # ④ 老文件（没有 closed 键）当打开
+            raw = WS._raw()
+            for d in raw.get("items") or []:
+                d.pop("closed", None)
+            SS._save(WS.FILE, raw)                       # noqa: SLF001
+            if any(w.closed for w in WS.load_workspaces([])):
+                raise RuntimeError("没有 closed 键的老文件被当成已关闭了")
+
+            # ⑤ 空成员 + 已关闭 的分页也要保留（否则关一个空分页 = 删掉）
+            c = WS.new_workspace("空页", 0.0)
+            WS.save_workspaces([a, c], a.id)
+            WS.set_closed(c.id, True)
+            if not any(w.id == c.id for w in WS.load_workspaces([])):
+                raise RuntimeError("空的已关闭分页被 load 过滤掉了（关了等于删了）")
+
+            # ⑥ 页面层：关闭前「有改动没保存」要提醒；关闭时先停再收；能再打开
+            from types import SimpleNamespace
+
+            from PySide6.QtWidgets import QMessageBox
+
+            import gui.portfolio_page as PP
+
+            x = WS.new_workspace("要关的2", 0.0)
+            x.add("sid_x", 1000.0)
+            WS.save_workspaces([x, a], a.id)
+            ev: list = []
+            p = SimpleNamespace()
+            p._ws, p._wss, p._closed = x, [x], [a]
+            p._pool = []
+            p._ws_dirty = lambda: True          # 装作有未保存改动
+            p._stop_ws = lambda ws: ev.append(("stop", ws.name))
+            p._save_ws = lambda: ev.append(("save", ""))
+            p.reload = lambda: ev.append(("reload", ""))
+            p._on_log = lambda m: ev.append(("log", m))
+
+            asked: list = []
+            orig_q = QMessageBox.question
+
+            def _fake_q(parent, title, text, *a, **k):
+                asked.append(title)
+                return QMessageBox.Save
+
+            QMessageBox.question = staticmethod(_fake_q)
+            try:
+                PP.PortfolioPage._ws_close(p)
+            finally:
+                QMessageBox.question = orig_q
+
+            if not asked:
+                raise RuntimeError("有未保存改动时没提醒保存（用户 2026-12-14 要求）")
+            kinds = [e[0] for e in ev]
+            if "save" not in kinds:
+                raise RuntimeError(f"选了「保存」却没落盘：{ev}")
+            if "stop" not in kinds:
+                raise RuntimeError("关闭之前没把这个工作区的策略停掉")
+            if kinds.index("stop") > kinds.index("reload"):
+                raise RuntimeError("还没停就去 reload 了")
+            # 已经被标成关闭（落盘）
+            hit = [w for w in WS.load_workspaces([]) if w.id == x.id]
+            if not hit or not hit[0].closed:
+                raise RuntimeError("关闭动作没把 closed 写进文件")
+
+            # ⑦ 再打开：标记清掉、active 指到它（打开之后直接停在它上面）
+            p._closed = [x]
+            p._wss = [a]
+            ev.clear()
+            PP.PortfolioPage._ws_reopen(p, x.id)
+            hit = [w for w in WS.load_workspaces([]) if w.id == x.id]
+            if not hit or hit[0].closed:
+                raise RuntimeError("重新打开之后 closed 还是 True")
+            if WS.active_id() != x.id:
+                raise RuntimeError(f"重新打开后没切过去：active={WS.active_id()}")
+            if "reload" not in [e[0] for e in ev]:
+                raise RuntimeError("重新打开之后没 reload（页签不会刷新）")
+        finally:
+            SS.set_store_dir(old_dir, seed=False)
+        return ("关闭→页签消失/配置留着；整份重写带上已关闭的不会丢；重新打开回来；"
+                "老文件当打开；空的已关闭分页不丢")
+
+    check("关闭工作区：配置留本地、可再打开", _ws_close_keeps_config)
     check("组合页不重复摆登录/行情控件，账户名只显示纯账号", _portfolio_no_dup_login_feed)
     check("组合页：说明进弹窗 + 日内额度挪到追单栏", _portfolio_help_btn)
 
@@ -18719,6 +18990,110 @@ def _run() -> tuple[bool, list[str]]:
                 " + 它自己的分数序列），双击「◆ 总体组合」画综合分数；不触发回测")
 
     check("因子分析页：双击因子行换四格图", _factor_tab_dblclick)
+
+    def _fcmp_zoom_scroll():
+        """「因子行情对照」的缩放 + 横向滚动（用户 2026-12-14 要求）。
+
+        三条都是「看着对但会错」的地方，所以按状态机钉住：
+
+        ① **缩放只改「画哪一段」，不改计算**。标准化必须在整段上算 —— 先切窗口
+           再 `standardize`，rank 的分母跟着窗口变，同一根 bar 在不同缩放下 z 值
+           不一样，用户会以为因子在变。所以断言缩放前后同一位置的 z **逐位相等**。
+        ② 滚动条和窗口状态必须双同步：`pageStep` = 可见根数、`maximum` =
+           `n - 可见根数`。写错的话滑块长度和实际看到的一段对不上。
+        ③ 最小窗口有下限（`FCMP_MIN_BARS`）：不然一路放大会停在 2 根，
+           只剩两个点，看着像坏了。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from gui import result_view as RV
+        from ttrade import factor_strategy as FS
+
+        view = RV.ResultView("single")
+        view.pages()
+        try:
+            n = 600
+            idx = pd.bdate_range("2022-01-03", periods=n)
+            rng = np.random.default_rng(11)
+            px = 100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, n)))
+            df = pd.DataFrame({"open": px, "high": px, "low": px, "close": px,
+                               "volume": np.full(n, 1e5),
+                               "open_interest": np.full(n, 1e5)}, index=idx)
+            df.attrs["symbol"] = "RB"
+            # 拿一条合成因子代替真因子：这一项验的是缩放/滚动，不是因子算法
+            view._focus_key = "mom_20"
+            view._focus_series = lambda d, k: (
+                pd.Series(rng.normal(0, 1, n), index=idx), "")
+            cfg = FS.FactorConfig(window=60, horizon=5, entry_z=1.0)
+            view._plot_factor_compare(df, cfg, None)
+
+            d0 = view.FCMP_DEFAULT_BARS
+            if view._fcmp_window() != (n - d0, n):
+                raise RuntimeError(
+                    f"初始不是默认 {d0} 根缩放：{view._fcmp_window()}")
+            sb = view.fcmp_scroll
+            if (not sb.isEnabled() or sb.maximum() != n - d0
+                    or sb.pageStep() != d0):
+                raise RuntimeError(
+                    f"默认缩放态滚动条不对：max={sb.maximum()} "
+                    f"page={sb.pageStep()}")
+            if view.lbl_fcmp_win.text() != f"{d0}/{n}":
+                raise RuntimeError(f"默认缩放标签不对：{view.lbl_fcmp_win.text()!r}")
+            z0 = view._fcmp_data["z"]
+            if z0 is None or len(z0) != n:
+                raise RuntimeError("标准化序列长度不对（该是整段 600）")
+
+            view._fcmp_reset()
+            if view._fcmp_window() != (0, n) or sb.isEnabled():
+                raise RuntimeError("「全览」没从默认缩放态复位")
+
+            for _ in range(5):
+                view._fcmp_zoom(1 / 1.6)
+            i0, i1 = view._fcmp_window()
+            win = i1 - i0
+            if not (view.FCMP_MIN_BARS <= win < n):
+                raise RuntimeError(f"放大后窗口 {win} 不合理（总 {n}）")
+            if sb.maximum() != n - win or sb.pageStep() != win:
+                raise RuntimeError(
+                    f"滚动条没跟窗口同步：max={sb.maximum()} page={sb.pageStep()}"
+                    f"（应 {n - win} / {win}）")
+            z1 = view._fcmp_data["z"]
+            if not z0.equals(z1):
+                raise RuntimeError("缩放之后标准化序列变了 —— 先切窗口再算了？")
+            x0, x1 = view.canvas_fcmp.fig.axes[-1].get_xlim()
+            if not x0 < x1:
+                raise RuntimeError("缩放后 xlim 无效（没重画？）")
+
+            # 拖到最右：终点必须落在最后一根，且根数不变
+            sb.setValue(sb.maximum())
+            j0, j1 = view._fcmp_window()
+            if j1 != n or j1 - j0 != win:
+                raise RuntimeError(f"拖到最右后窗口不对：{view._fcmp_window()}")
+            y0, y1 = view.canvas_fcmp.fig.axes[-1].get_xlim()
+            if y1 <= x1:
+                raise RuntimeError("拖动之后 xlim 没跟着右移（没重画？）")
+
+            for _ in range(40):
+                view._fcmp_zoom(1 / 1.6)
+            k0, k1 = view._fcmp_window()
+            if k1 - k0 != view.FCMP_MIN_BARS:
+                raise RuntimeError(
+                    f"最小窗口 {k1 - k0} 应等于 FCMP_MIN_BARS={view.FCMP_MIN_BARS}")
+
+            view._fcmp_reset()
+            if view._fcmp_window() != (0, n) or sb.isEnabled():
+                raise RuntimeError("「全览」没复位")
+            view.clear("暂无数据")
+            if view._fcmp_data is not None:
+                raise RuntimeError("clear() 没清缩放缓存（会拿着上一帧的根数画）")
+        finally:
+            view.deleteLater()
+        return (f"默认看最近 {view.FCMP_DEFAULT_BARS} 根→全览→放大到 {win} 根"
+                f"→拖到最右→缩到下限 {view.FCMP_MIN_BARS}→复位；"
+                "缩放前后 z 逐位相等、滚动条 page/max 与窗口同步")
+
+    check("因子行情对照：缩放 + 横向滚动", _fcmp_zoom_scroll)
 
     def _factor_tab_scope():
         """两页的因子表**范围不同**，谁也别把谁改掉（用户 2026-12-07）。
@@ -24472,9 +24847,13 @@ def _run() -> tuple[bool, list[str]]:
         src = inspect.getsource(cls._build_top)
         assert 'QPushButton("停止工作区")' in src, "顶部没有「停止工作区」按钮"
         assert "btn_stop_ws.clicked.connect(self._stop_workspace)" in src
+        # 入口薄、实现在 `_stop_ws(ws)`：关闭工作区也走同一条（`_ws_close` 里
+        # 先 `_stop_ws(w)` 再 `set_closed`），两处不能各写一份停法
         body = inspect.getsource(cls._stop_workspace)
-        assert "WS.resolve(self._ws" in body, "停的还得是当前工作区解析出的成员"
-        assert "self.ctl.stop()" not in body, "别把账户连接一起停了"
+        assert "_stop_ws(self._ws)" in body, "「停止工作区」没走公共的 _stop_ws"
+        core = inspect.getsource(cls._stop_ws)
+        assert "WS.resolve(ws" in core, "停的还得是那个工作区解析出的成员"
+        assert "self.ctl.stop()" not in core, "别把账户连接一起停了"
 
         def cfg(sid):
             c = SStore.StrategyConfig(sid=sid, name=sid, symbol="RB", period="1d",
@@ -24511,6 +24890,8 @@ def _run() -> tuple[bool, list[str]]:
         p._on_failed = lambda m: (_ for _ in ()).throw(AssertionError(m))
         p._on_log = lambda m: None
         p._refresh_conn_label = lambda: refreshed.append(1)
+        # `_stop_workspace` 是薄入口，真正干活的是 `_stop_ws(ws)`
+        p._stop_ws = lambda ws: cls._stop_ws(p, ws)
         cls._stop_workspace(p)
 
         assert ("enable", "sim", "a", False) in calls, \

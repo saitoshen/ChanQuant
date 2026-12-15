@@ -2724,7 +2724,11 @@ class PortfolioPage(QWidget):
         # 策略池：`portfolio.json` 里那一份，参数只有这一处。工作区只记
         # 「谁在里面、分到多少本金」，见 `ttrade/workspace_store.py`
         self._pool = SStore.load_portfolio()
-        self._wss = WS.load_workspaces(self._pool)
+        all_ws = WS.load_workspaces(self._pool)
+        # 已关闭的分页不进 `_wss`（页签/渲染/启动遍历都只看它），但写盘时要
+        # 带上 —— 见 `_save_ws()`
+        self._wss = [w for w in all_ws if not getattr(w, "closed", False)]
+        self._closed = [w for w in all_ws if getattr(w, "closed", False)]
         self._ws = self._active_ws()
         self._items = []
         # 实测占用：sid -> PL.Usage。「量一下占用」之后才有，切工作区不清空 ——
@@ -3088,6 +3092,12 @@ class PortfolioPage(QWidget):
         self.ws_bar.remove.connect(self._ws_remove)
         self.ws_bar.export_workspace.connect(self._ws_export)
         self.ws_bar.import_workspace.connect(self._ws_import)
+        self.ws_bar.open_workspace.connect(self._ws_open)
+        self.ws_bar.save_workspace.connect(self._ws_save)
+        # 「关闭工作区」= 从页签收起、配置留本地（用户 2026-12-14：和停止运行
+        # 不是一回事）。「打开工作区」子菜单负责把它们放回来。
+        self.ws_bar.close_workspace.connect(self._ws_close)
+        self.ws_bar.reopen_workspace.connect(self._ws_reopen)
         self.ws_bar.measure.connect(self._measure_usages)
         self.ws_bar.preview.connect(self._alloc_preview)
         self.ws_bar.total_changed.connect(self._ws_total)
@@ -3290,9 +3300,16 @@ class PortfolioPage(QWidget):
     # ---------------------------------------------------------- 数据
 
     def reload(self) -> None:
-        """从磁盘重读组合与账户。切回本页时调，能看到「策略研究」里刚加的那条。"""
+        """从磁盘重读组合与账户。切回本页时调，能看到「策略研究」里刚加的那条。
+
+        已关闭的工作区**不进 `_wss`**：页签、渲染、`启动全部` 的遍历都只看
+        `_wss`，把它们混进去就会「关掉了还在跑」。但写盘时必须带上（否则关闭
+        一次等于删掉），所以单独存在 `_closed` 里。
+        """
         self._pool = SStore.load_portfolio()
-        self._wss = WS.load_workspaces(self._pool)
+        all_ws = WS.load_workspaces(self._pool)
+        self._wss = [w for w in all_ws if not getattr(w, "closed", False)]
+        self._closed = [w for w in all_ws if getattr(w, "closed", False)]
         self._ws = self._active_ws()
         self._sync_ws()
         self._accounts = tqlive.load_accounts()
@@ -3303,8 +3320,14 @@ class PortfolioPage(QWidget):
     # ---------------------------------------------------------- 工作区
 
     def _active_ws(self):
-        """当前分页对应的那个工作区。文件里记的那个 id 找不到就退回第一个。"""
+        """当前分页对应的那个工作区。文件里记的那个 id 找不到就退回第一个。
+
+        `active` 指的如果是个已关闭的工作区（比如刚把它关掉），就退回第一个
+        还开着的 —— 不然重开程序会停在一个看不见的分页上。
+        """
         if not self._wss:
+            # 全关掉了：给一个空的新分页。它没有成员，`load_workspaces` 会把它
+            # 过滤掉，所以就算落了盘也不会变成「默认组合」幽灵页
             self._wss = [WS.new_workspace(WS.DEFAULT_NAME)]
         cur = WS.active_id()
         for w in self._wss:
@@ -3340,11 +3363,17 @@ class PortfolioPage(QWidget):
         bar = getattr(self, "ws_bar", None)
         if bar is not None:
             bar.set_workspaces([w.name or "未命名" for w in self._wss], self._ws_index())
+            bar.set_closed([(str(w.id), w.name or "未命名")
+                            for w in getattr(self, "_closed", [])])
             bar.set_state(self._ws.live_total(self._pool), self._ws.mode,
                           self._ws.basis, getattr(self._ws, "knob", "split"))
 
     def _save_ws(self) -> None:
-        WS.save_workspaces(self._wss, self._ws.id if self._ws else "")
+        # 🔴 必须把 `_closed` 一起写回去。只写 `_wss` 的话，「关闭」就等于
+        # 「删除」—— 文件里那一条被整份重写冲掉了，再点「打开工作区」什么
+        # 都找不到。这是这套「关闭」实现的唯一致命点。
+        WS.save_workspaces(list(self._wss) + list(getattr(self, "_closed", [])),
+                           self._ws.id if self._ws else "")
 
     def _rebase_usages(self) -> None:
         """把内存里的实测占用折算到**当前配置**（本金 / 占用百分比）。
@@ -3414,6 +3443,98 @@ class PortfolioPage(QWidget):
         self._save_ws()
         self._sync_ws()
 
+    def _ws_dirty(self) -> bool:
+        """内存里的工作区配置和磁盘上的不一致？
+
+        存在意义：关闭 = 把这一页从列表里收起来，**配置必须已经落盘**才安全。
+        现在每条改动（总资金 / 分配方式 / 校准 / 调整 / 增删成员）都立刻
+        `_save_ws()`，所以正常情况恒 False；留这道检查是给以后新加编辑入口兜底
+        —— 万一哪天有人加了「改完不保存」的控件，关闭时会先提醒一句，
+        而不是把那一页收起来、下次打开发现改动没了。
+        """
+        try:
+            disk = {str(d.get("id") or ""): d for d in (WS._raw().get("items") or [])
+                    if isinstance(d, dict)}
+        except Exception:                    # noqa: BLE001
+            return False
+        for w in list(self._wss) + list(getattr(self, "_closed", [])):
+            d = disk.get(str(w.id))
+            if d is None:
+                return True                  # 磁盘上根本没有这条
+            cur = w.to_dict()
+            for k in ("name", "mode", "basis", "knob", "account", "note"):
+                if str(d.get(k, "") or "") != str(cur.get(k, "") or ""):
+                    return True
+            try:
+                if abs(float(d.get("total") or 0) - float(cur.get("total") or 0)) > 1e-6:
+                    return True
+            except (TypeError, ValueError):
+                return True
+            # 成员：sid + 本金 + 开关，逐条比（顺序不敏感才可靠，先排序）
+            a = sorted((str(m.get("sid")), round(float(m.get("principal") or 0), 6),
+                        bool(m.get("enabled", True)))
+                       for m in (d.get("members") or []) if isinstance(m, dict))
+            b = sorted((str(m.get("sid")), round(float(m.get("principal") or 0), 6),
+                        bool(m.get("enabled", True)))
+                       for m in (cur.get("members") or []) if isinstance(m, dict))
+            if a != b:
+                return True
+        return False
+
+    def _ws_close(self) -> None:
+        """关闭工作区：从页签里收起来，**配置留在本地**，随时能再打开。
+
+        用户 2026-12-14 明确的三件事：
+          · 「关闭是把工作区从目前列表里头删除，但配置在本地还保留着」；
+          · 「打开工作区又可以打开了」—— 所以「打开工作区」是个子菜单，
+            里面列着已关闭的那些；
+          · 「如果关闭的工作区没有保存，要提醒下保存」。
+
+        和「停止运行」的区别：停止是**运行时**状态（策略不跑了，页签还在，
+        配置一个字不改）；关闭是**配置**状态（页签消失，落盘保存）。
+        关闭时顺手把它停掉 —— 页签都看不见了，还让它悄悄跑是最坏的情况。
+        """
+        if self._ws is None:
+            return
+        w = self._ws
+        title = w.name or "未命名"
+        if self._ws_dirty():
+            r = QMessageBox.question(
+                self, "有改动还没保存",
+                f"工作区「{title}」有改动还没写到本地。\n\n"
+                "关闭会把它从页签里收起来（配置保留，之后可从「打开工作区」再打开）。\n"
+                "要先把改动保存下来吗？",
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+                QMessageBox.Save)
+            if r == QMessageBox.Cancel:
+                return
+            if r == QMessageBox.Save:
+                self._save_ws()
+        # 页签要没了，就别让它还在后台跑
+        self._stop_ws(w)
+        WS.set_closed(w.id, True)
+        self.reload()
+        self._on_log(f"已关闭工作区「{title}」：从页签收起，配置仍在本地"
+                     "（「工作区管理 → 打开工作区」可以再打开）")
+
+    def _ws_reopen(self, wid: str) -> None:
+        """把已关闭的工作区重新打开，并切到它。"""
+        wid = str(wid or "")
+        if not wid:
+            return
+        name = ""
+        for w in getattr(self, "_closed", []):
+            if str(w.id) == wid:
+                name = w.name or "未命名"
+                break
+        WS.set_closed(wid, False)
+        try:
+            WS.set_active(wid)           # 打开之后直接停在它上面，省一次点击
+        except Exception:                # noqa: BLE001
+            pass
+        self.reload()
+        self._on_log(f"已重新打开工作区「{name or wid}」")
+
     def _ws_remove(self) -> None:
         if self._ws is None:
             return
@@ -3430,9 +3551,11 @@ class PortfolioPage(QWidget):
         dead = self._ws
         self._wss = [w for w in self._wss if w is not dead]
         self._ws = self._wss[0]
-        # 被删工作区独占的策略，从池子里一并清掉（没人用了）
+        # 被删工作区独占的策略，从池子里一并清掉（没人用了）。
+        # 🔴 这里必须把**已关闭**的分页也算进「还在用」—— 否则删掉 A 会顺手
+        # 把只有已关闭的 B 引用的策略从池子里清掉，B 一打开全是空的。
         used = set()
-        for w in self._wss:
+        for w in list(self._wss) + list(getattr(self, "_closed", [])):
             used.update(w.sids())
         for sid in dead.sids():
             if sid and sid not in used:
@@ -3450,7 +3573,7 @@ class PortfolioPage(QWidget):
         from ttrade import portable as PORT
         from ttrade.paths import user_dir
 
-        if not self._wss:
+        if not self._wss and not getattr(self, "_closed", []):
             self._on_failed("没有工作区可导出")
             return
         path, _ = QFileDialog.getSaveFileName(
@@ -3460,8 +3583,11 @@ class PortfolioPage(QWidget):
             return
         if not path.lower().endswith(".cqw"):
             path += ".cqw"
+        # 已关闭的分页也要进包：导出是**备份**，收起来的那几页同样是用户配的，
+        # 漏掉的话换台机器就找不回来了
         try:
-            n, missing = PORT.export_workspaces(self._wss, path)
+            n, missing = PORT.export_workspaces(
+                list(self._wss) + list(getattr(self, "_closed", [])), path)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "导出失败", str(exc))
             return
@@ -3472,25 +3598,96 @@ class PortfolioPage(QWidget):
         QMessageBox.information(self, "导出工作区", msg)
         self._on_log(msg)
 
-    def _ws_import(self) -> None:
-        """导入 .cqw：依赖先落地，再合工作区；sid 原样保留。"""
+    def _ws_save(self) -> None:
+        """只保存**当前**工作区（「导出全部」是另一件事）。
+
+        为什么要有这个：整机迁移用「导出全部」，但日常更常见的是「把手上这一套
+        配资方案单独存一份」—— 比如拿给同事试、或者改参数之前先备份。以前只能
+        导出全部再手动删别的分页，等于让人手工做一遍减法。
+        """
         from ttrade import portable as PORT
+        from ttrade.paths import user_dir
+
+        if self._ws is None:
+            self._on_failed("没有工作区可保存")
+            return
+        # 默认文件名取工作区名，去掉 Windows 不允许出现在路径里的字符 ——
+        # 名字里有「/」或「：」时 `getSaveFileName` 会静默跳到别的目录
+        safe = (self._ws.name or "工作区").translate(
+            {ord(c): "_" for c in '\\/:*?"<>|'})
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存当前工作区",
+            os.path.join(user_dir(), f"{safe}.cqw"), "工作区包 (*.cqw)")
+        if not path:
+            return
+        if not path.lower().endswith(".cqw"):
+            path += ".cqw"
+        try:
+            n, missing = PORT.export_workspaces([self._ws], path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "保存失败", str(exc))
+            return
+        msg = (f"已保存工作区「{self._ws.name}」（{len(self._ws.members)} 条成员，"
+               f"本金合计 {self._ws.live_total(self._pool) / 10000:,.1f} 万）到 {path}")
+        if missing:
+            msg += (f"\n\n注意：有 {len(missing)} 条成员在策略池里找不到配置，"
+                    "包里补不上，打开后需要重新绑定。")
+        QMessageBox.information(self, "保存工作区", msg)
+        self._on_log(msg)
+
+    def _ws_load(self, path: str, switch: bool) -> None:
+        """载入 .cqw 的公共部分。
+
+        `switch=True` 是「打开」：停在包里那个工作区；`switch=False` 是「导入」：
+        把 active 按回原处，页签不动。两者的**唯一**差别就是这一句，其余（落地
+        依赖、reload、报结果）完全一样 —— 所以不写两份，写两份迟早只改一处。
+        """
+        from ttrade import portable as PORT
+
+        old = WS.active_id()
+        try:
+            rep = PORT.import_workspaces(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "打开失败" if switch else "导入失败", str(exc))
+            return
+        if not switch and old:
+            # `import_workspaces` 内部会把 active 改成包里最后一个工作区
+            # （见 `portable._import_workspaces`）。点的是「导入」不是「切换」，
+            # 所以按回去；按不回去（原 id 被覆盖掉了）就留在包里那个，反正
+            # 用户马上会看到页签，不会以为数据丢了。
+            try:
+                WS.set_active(old)
+            except Exception:            # noqa: BLE001
+                pass
+        self.reload()
+        name = self._ws.name if self._ws is not None else ""
+        head = "打开工作区" if switch else "导入工作区"
+        msg = f"{head}：{rep.summary()}"
+        if switch and name:
+            msg += f"\n\n已切到「{name}」。"
+        msg += "\n\n已经启动的策略仍在跑旧配置，要让导入的参数生效请停止后重新启动。"
+        QMessageBox.information(self, head, msg)
+        self._on_log(msg)
+
+    def _ws_open(self) -> None:
+        """打开 .cqw：载入并切到包里那个工作区。"""
+        from ttrade.paths import user_dir
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开工作区", user_dir(), "工作区包 (*.cqw)")
+        if not path:
+            return
+        self._ws_load(path, switch=True)
+
+    def _ws_import(self) -> None:
+        """导入 .cqw：依赖先落地，再合工作区；sid 原样保留；**不换页签**。"""
         from ttrade.paths import user_dir
 
         path, _ = QFileDialog.getOpenFileName(
             self, "导入工作区", user_dir(), "工作区包 (*.cqw)")
         if not path:
             return
-        try:
-            rep = PORT.import_workspaces(path)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "导入失败", str(exc))
-            return
-        self.reload()
-        msg = ("导入工作区：" + rep.summary()
-               + "\n\n已经启动的策略仍在跑旧配置，要让导入的参数生效请停止后重新启动。")
-        QMessageBox.information(self, "导入工作区", msg)
-        self._on_log(msg)
+        self._ws_load(path, switch=False)
 
     def _ws_total(self, v: float) -> None:
         if self._ws is None:
@@ -5987,14 +6184,21 @@ class PortfolioPage(QWidget):
         只按策略 sid 调 `enable(False)`（引擎撤在途单、保留理论仓与账本）。用户
         2026-11-27 要的「工作区级开关」—— 多开几个分页各跑一组时，切到某一页
         只想停这一页，不能把别页的策略也一起停掉。
+
+        「关闭工作区」复用这一个（见 `_ws_close`）：关闭前要先把这一页停掉，
+        两处不能各写一份停法。
         """
-        if self._ws is None:
+        self._stop_ws(self._ws)
+
+    def _stop_ws(self, ws) -> None:
+        """停掉**指定**工作区的策略（不传就什么都不做）。"""
+        if ws is None:
             self._on_failed("还没有工作区")
             return
-        title = self._ws.name or "未命名"
-        # 当前工作区成员的 sid（含已禁用的成员 —— 「停止工作区」就该把它们
+        title = ws.name or "未命名"
+        # 该工作区成员的 sid（含已禁用的成员 —— 「停止工作区」就该把它们
         # 也停掉；`_live_plan` 只给启用的，不够用）
-        cfgs, _missing = WS.resolve(self._ws, self._pool or [])
+        cfgs, _missing = WS.resolve(ws, self._pool or [])
         owned = {str(c.sid) for c in cfgs}
         default = self.cb_acct.currentData() or ""
         stop: set[tuple[str, str]] = set()
@@ -6014,8 +6218,14 @@ class PortfolioPage(QWidget):
         for acct, sid in sorted(stop):
             if self.ctl.enable(acct, sid, False):
                 stopped += 1
-        self._on_log(f"工作区「{title}」：已停止 {stopped} 条策略"
-                     "（撤在途单、保留理论仓；其他分页与账户连接不受影响）")
+        if stopped:
+            self._on_log(f"工作区「{title}」：已停止 {stopped} 条策略"
+                         "（撤在途单、保留理论仓；其他分页与账户连接不受影响）")
+        else:
+            # 「关闭」是安全动作，但点了没反应会让人以为按钮坏了 —— 说清楚
+            # 「本来就没在跑」，而不是打一行「已停止 0 条」
+            self._on_log(f"工作区「{title}」：本来就没有在跑的策略"
+                         "（配置和成员一个都没动）")
         self._refresh_conn_label()
 
     def _ensure_macro_fresh(self) -> None:

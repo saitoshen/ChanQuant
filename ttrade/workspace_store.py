@@ -74,6 +74,10 @@ class Workspace:
     account: str = ""            # 建议的账户（空 = 不指定）
     note: str = ""
     created: str = ""
+    # 「关闭」：从页签列表里收起来，**配置照旧留在本地**，随时能再打开。
+    # 和「删除」的区别就在这里 —— 删除会把这条从文件里抹掉。
+    # 和「停止运行」也不同：停止是运行时状态（不落盘），关闭是配置状态。
+    closed: bool = False
 
     def sids(self) -> list[str]:
         return [m.sid for m in self.members if m.sid]
@@ -128,6 +132,7 @@ class Workspace:
             "manual": {k: float(v) for k, v in (self.manual or {}).items()},
             "members": [m.to_dict() for m in self.members],
             "account": self.account, "note": self.note, "created": self.created,
+            "closed": bool(self.closed),
         }
 
     @classmethod
@@ -144,6 +149,8 @@ class Workspace:
             account=str(d.get("account") or ""),
             note=str(d.get("note") or ""),
             created=str(d.get("created") or ""),
+            # 老文件里没有这个键 ⇒ False（打开状态），升级不会把已有分页藏起来
+            closed=bool(d.get("closed", False)),
         )
         w.members = [Member.from_dict(x) for x in (d.get("members") or [])]
         if not w.id:
@@ -161,10 +168,16 @@ def _raw() -> dict:
 
 
 def load_workspaces(pool: list | None = None) -> list[Workspace]:
-    """读工作区；文件不存在就从 `portfolio.json` 迁移一份。"""
+    """读工作区；文件不存在就从 `portfolio.json` 迁移一份。
+
+    **已关闭的也一起返回**（`w.closed=True`），由调用方拆成「打开的页签」和
+    「已关闭」两摞。在这里过滤掉的话，「打开工作区」就再也找不到它们了。
+    """
     raw = _raw()
     items = [Workspace.from_dict(d) for d in (raw.get("items") or [])]
-    items = [w for w in items if w.members]
+    # 空成员的工作区照旧不留 —— 但**已关闭的要留**：用户把一个空分页关掉之后，
+    # 它必须还能从「打开工作区」里回来（否则关一下等于删掉）
+    items = [w for w in items if w.members or w.closed]
     if items:
         return items
     return [_migrate(pool)]
@@ -208,6 +221,27 @@ def set_active(wid: str) -> None:
         return
     raw = _raw()
     raw["active"] = str(wid or "")
+    SStore._save(FILE, raw)             # noqa: SLF001
+
+
+def set_closed(wid: str, closed: bool = True) -> None:
+    """把工作区标成「已关闭 / 已打开」。
+
+    和 `set_active` 一样只改文件里那一条：关闭 / 打开动作不该重写整份配置
+    （二十几条本金，写一半崩了就是全丢）。
+    """
+    if not _writable():
+        return
+    raw = _raw()
+    items = raw.get("items") or []
+    hit = False
+    for d in items:
+        if isinstance(d, dict) and str(d.get("id") or "") == str(wid):
+            d["closed"] = bool(closed)
+            hit = True
+    if not hit:
+        return
+    raw["items"] = items
     SStore._save(FILE, raw)             # noqa: SLF001
 
 

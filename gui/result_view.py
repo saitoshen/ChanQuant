@@ -138,6 +138,11 @@ def _aux_missing_tip(key: str, category: str, market: str = "") -> str:
         return ("这个因子要 EDB 基本面数据（仓单 / 库存 / 现货价 / 交割量 / 利润），\n"
                 "当前品种这一类没有覆盖 —— 不是数据没下，是源头就没有这条序列。\n"
                 "看覆盖情况：「数据管理 → EDB」。")
+    if c == "库存钢联":
+        return ("这个因子要钢联（我的钢铁网）的库存序列，目前只导入了有色六品种\n"
+                "（铜 / 铝 / 铅 / 锌 / 锡 / 镍），别的品种没有这条序列。\n"
+                "导入方式：python tools/import_mysteel_inventory.py 你的文件.xlsx\n"
+                "或「数据管理 → 宏观因子 → 手工录入」。")
     if c == "宏观":
         return ("这个宏观指标本地没有数据源（例如 LPR 的上游接口已下线）。\n"
                 "不是没下载，是拿不到。")
@@ -1076,10 +1081,93 @@ class ResultView(QObject):
         self.canvas_f = MplCanvas(figsize=(8, 7), dpi=100)
         self.canvas_f.installEventFilter(self)
         splitter.addWidget(self.canvas_f)
+
+        # 🆕 「因子行情对照」（2026-12-14 用户）：和四格图**并列**的第三块，
+        # 从上到下三格、共用一条时间轴 ——
+        #   ① 品种行情（收盘价）② 因子 raw ③ 因子标准化后
+        # 为什么单独一块而不是塞进四格图：四格图回答「这个因子有没有用」
+        # （IC / 衰减 / 分位 / 重要度），这三格回答「它到底长什么样、跟价格
+        # 对不对得上」。塞一起会把 2×2 挤成 2×3，每格都看不清。
+        right2 = QWidget()
+        r2 = QVBoxLayout(right2)
+        r2.setContentsMargins(8, 0, 0, 0)
+        r2.setSpacing(4)
+        cap2 = QLabel("因子行情对照")
+        cap2.setStyleSheet("font-size: 13px; font-weight: 600; color: #0f172a;")
+        cap2.setToolTip(
+            "从上到下：品种行情（收盘）→ 因子 raw → 因子标准化后。\n"
+            "三格共用时间轴，可以直接看「因子在价格拐点前后怎么走」。\n"
+            "双击左边任意因子行，这一块和四格图一起换成那个因子。\n\n"
+            "缩放：滚轮对着哪里滚就以哪里为中心放大/缩小；也可以用下面\n"
+            "的「−」「+」。横向滚动条拖到哪看哪，「全览」回到整段。")
+        r2.addWidget(cap2)
+        self.canvas_fcmp = MplCanvas(figsize=(4.6, 7), dpi=100)
+        self.canvas_fcmp.installEventFilter(self)
+        r2.addWidget(self.canvas_fcmp, 1)
+
+        # ---- 缩放 + 横向滚动（2026-12-14 用户要求） ----
+        # 为什么不做成 matplotlib 自带的导航条：那一套按钮是英文图标、
+        # 一按就改成「拖拽平移」模式，用户在 K 线页用惯了滚轮缩放，这里
+        # 再学一套只会打架。而且导航条会再吃掉一块高度 —— 这一块本来就只有
+        # 一张 4.6×7 英寸的画布。
+        self._fcmp_win = 0          # 0 = 全览；>0 = 可见根数
+        self._fcmp_pos = 0          # 可见段起点（根号）
+        self._fcmp_n = -1           # 上一帧的总根数，用来判断「是不是换了品种」
+        self._fcmp_data = None
+        bar = QWidget()
+        hb = QHBoxLayout(bar)
+        hb.setContentsMargins(0, 0, 0, 0)
+        hb.setSpacing(4)
+        # 「−」比「-」好认：全局按钮字号下连字符会被挤成一小横。
+        # 🔴 但**必须**把内边距改小：全局 `QPushButton` 是 `padding:7px 14px`
+        # （左右各 14px），固定 26px 宽的话内容区是负的 —— 实测渲染成**两个
+        # 空白框**，一个符号都看不见。同理高度也钉死，不然这两个（padding 0）
+        # 会比「全览」矮一截，一行里歪着。
+        _zcss = ("QPushButton{padding:0; font-size:14px; min-width:0;}"
+                 "QPushButton:disabled{background:#f8fafc; color:#cbd5e1;"
+                 " border:1px solid #e2e8f0;}")
+        self.btn_fcmp_out = QPushButton("−")
+        self.btn_fcmp_out.setObjectName("Ghost")
+        self.btn_fcmp_out.setStyleSheet(_zcss)
+        self.btn_fcmp_out.setFixedSize(26, 24)
+        self.btn_fcmp_out.setToolTip("缩小（看更长的一段）")
+        self.btn_fcmp_out.clicked.connect(lambda: self._fcmp_zoom(1.6))
+        self.btn_fcmp_in = QPushButton("+")
+        self.btn_fcmp_in.setObjectName("Ghost")
+        self.btn_fcmp_in.setStyleSheet(_zcss)
+        self.btn_fcmp_in.setFixedSize(26, 24)
+        self.btn_fcmp_in.setToolTip("放大（看更短的一段，最小 40 根）")
+        self.btn_fcmp_in.clicked.connect(lambda: self._fcmp_zoom(1 / 1.6))
+        self.btn_fcmp_reset = QPushButton("全览")
+        self.btn_fcmp_reset.setObjectName("Ghost")
+        self.btn_fcmp_reset.setStyleSheet(
+            "QPushButton{padding:0 6px; font-size:12px;}"
+            "QPushButton:disabled{background:#f8fafc; color:#cbd5e1;"
+            " border:1px solid #e2e8f0;}")
+        self.btn_fcmp_reset.setFixedHeight(24)
+        self.btn_fcmp_reset.setMinimumWidth(42)
+        self.btn_fcmp_reset.setToolTip("回到整段区间")
+        self.btn_fcmp_reset.clicked.connect(self._fcmp_reset)
+        for b in (self.btn_fcmp_out, self.btn_fcmp_in, self.btn_fcmp_reset):
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            hb.addWidget(b)
+        self.fcmp_scroll = QScrollBar(Qt.Horizontal)
+        self.fcmp_scroll.setToolTip("横向移动：拖到哪一段就看哪一段")
+        self.fcmp_scroll.valueChanged.connect(self._fcmp_scroll)
+        hb.addWidget(self.fcmp_scroll, 1)
+        self.lbl_fcmp_win = QLabel("全览")
+        self.lbl_fcmp_win.setObjectName("Hint")
+        self.lbl_fcmp_win.setStyleSheet("font-size: 11px;")
+        self.lbl_fcmp_win.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        hb.addWidget(self.lbl_fcmp_win)
+        r2.addWidget(bar)
+        splitter.addWidget(right2)
+
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        # 左边放表格（因子名要能读完），右边四格图。左右都可以拖
-        splitter.setSizes([620, 700])
+        splitter.setStretchFactor(2, 0)
+        # 左边表格（因子名要能读完）+ 四格图 + 行情对照。三块都能拖
+        splitter.setSizes([520, 620, 460])
 
         lay.addWidget(splitter)
 
@@ -1460,6 +1548,12 @@ class ResultView(QObject):
         self._k_total = 0
         self._k_spacing = ""
         self._k_score = None      # 上一个策略的分数不能留着，信息框会读到它
+        # 缩放窗口也要清：留着旧的 `_fcmp_data`，滚动条会按上一帧的根数画画，
+        # 而画布上已经是那句「暂无数据」了
+        self._fcmp_data = None
+        self._fcmp_n = -1
+        self._fcmp_win = 0
+        self._fcmp_pos = 0
         self._pending_draw.clear()
         self.pages()
         self.status.emit(msg)
@@ -1471,7 +1565,8 @@ class ResultView(QObject):
             w = getattr(self, name, None)
             if w is not None:
                 w.setRowCount(0)
-        canvases = [getattr(self, n, None) for n in ("canvas_k", "canvas_p", "canvas_f", "canvas_s")]
+        canvases = [getattr(self, n, None) for n in ("canvas_k", "canvas_p", "canvas_f",
+                                                    "canvas_fcmp", "canvas_s")]
         for cv in canvases:
             if cv is None:
                 continue
@@ -1673,7 +1768,14 @@ class ResultView(QObject):
         画布可能是被外层换页藏起来的，也可能是研究页里切到了「绩效」页签 ——
         两种情况都会收到 `QEvent.Show`，所以挂在这里，而不是绑某个具体的切页
         回调（那种地方以后加一个入口就会漏一个）。
+
+        另外接管「因子行情对照」画布上的滚轮：对着哪一段滚、就以哪一段为中心
+        缩放（2026-12-14 用户要求加缩放）。**必须 return True**，否则滚轮会
+        继续冒泡给外层滚动区，整页跟着上下跑。
         """
+        if obj is getattr(self, "canvas_fcmp", None) and ev.type() == QEvent.Wheel:
+            self._fcmp_wheel(ev)
+            return True
         if ev.type() == QEvent.Show:
             pend = self._pending_draw.pop(obj, None)
             if pend is not None:
@@ -3417,6 +3519,9 @@ class ResultView(QObject):
             # 绕过 defer：用户刚双击，就是要现在看
             with self.canvas_f.frozen():
                 self._plot_factor_charts_impl(df, cfg, rep, self.outcome)
+            # 「因子行情对照」跟着换（2026-12-14）：用户点的是这个因子，
+            # 三格里的 raw / 标准化就得是这个因子的
+            self._plot_factor_compare(df, cfg, self.outcome)
         except Exception:                        # noqa: BLE001
             pass
 
@@ -3594,6 +3699,330 @@ class ResultView(QObject):
             return
         with self.canvas_f.frozen():
             self._plot_factor_charts_impl(df, cfg, rep, out)
+        # 右边那块「因子行情对照」跟四格图同一份数据、同一个聚焦因子（2026-12-14）
+        self._plot_factor_compare(df, cfg, out)
+
+    #: 「因子行情对照」缩放的最小窗口（根）。再少就只剩噪声，看不出形态。
+    #: 40 根：1h 周期约一周、日线约两个月，都还是「能看出形态」的粒度。
+    FCMP_MIN_BARS = 40
+    #: 默认缩放窗口（根）。全览把几千根压进 4.6 英寸的画布里，价格和因子
+    #: 都只剩一条细线，看不清具体形态；默认看最近这一段，需要整体时点「全览」。
+    FCMP_DEFAULT_BARS = 235
+
+    def _fcmp_default_window(self, n: int) -> tuple[int, int]:
+        """默认缩放状态 `(窗口根数, 起点)`：看最近 235 根，不够一屏则全览。"""
+        if n > self.FCMP_DEFAULT_BARS:
+            return self.FCMP_DEFAULT_BARS, n - self.FCMP_DEFAULT_BARS
+        return 0, 0
+
+    def _plot_factor_compare(self, df, cfg, out=None) -> None:
+        """「因子行情对照」：先把数据算一遍，再按当前缩放窗口画。
+
+        用户 2026-12-14：「这个区域增加一块新的显示功能『因子行情对照』，和原先
+        的显示块并列，从上到下显示品种行情、因子 raw、因子标准化」。
+
+        **计算和绘制拆开**是加缩放的前提（同日用户要求「增加一个缩放和横向滚动
+        轴」）：滚轮每滚一格都重算 `factors.raw` 的话，几千上万根 bar 上单次要
+        几十毫秒，拖着滚轮就是一顿一顿的；而缩放改变的只是「看哪一段」，数据
+        一个字都不用重算。所以 `_fcmp_collect()` 只跑一次，
+        `_fcmp_draw()` 只做切片 + 画。
+
+        风格和四格图完全一致（同一套配色 / 去上右边框 / 弱网格），但在**另一张
+        画布**上：这一块是「辅助对照」，画失败不能把四格图和整页带下去，所以
+        自己吞异常。
+        """
+        canv = getattr(self, "canvas_fcmp", None)
+        if canv is None or df is None or getattr(df, "empty", True):
+            return
+        try:
+            data = self._fcmp_collect(df, cfg)
+        except Exception:                        # noqa: BLE001
+            return
+        n = len(data["close"])
+        if getattr(self, "_fcmp_n", -1) != n:
+            # 换了品种 / 周期：根数变了，旧的缩放窗口对应的已经是另一段时间，
+            # 不重置就会出现「滚到 2024 年，切到另一个品种却还停在那儿」的错位。
+            # 首次 / 换品种默认落在最近 235 根的缩放态（不是全览，见常量说明）。
+            self._fcmp_win, self._fcmp_pos = self._fcmp_default_window(n)
+            self._fcmp_n = n
+        self._fcmp_data = data
+        self._fcmp_draw()
+
+    def _fcmp_collect(self, df, cfg) -> dict:
+        """把三格要画的东西一次算齐：收盘价 / 因子 raw / 标准化后的因子。
+
+        只算不画 —— 返回值里全是**整段**序列，切片留给 `_fcmp_draw_impl`。
+        特别注意标准化必须在**整段**上算：先切窗口再 `standardize`，rank 的
+        分母会跟着窗口变，同一根 bar 在不同缩放下 z 值不一样，看着像因子在变。
+        """
+        out = self.outcome
+        close = None
+        for col in ("close", "Close", "last", "price"):
+            if col in getattr(df, "columns", []):
+                close = pd.to_numeric(df[col], errors="coerce")
+                break
+        if close is None:
+            close = pd.Series(np.nan, index=df.index, dtype=float)
+
+        # 窗口在这里折成根数，理由同四格图（252 交易日 ≠ 252 根 1 小时 bar）
+        try:
+            cfg = fstrat.bind_window(cfg, df.index)
+        except Exception:                        # noqa: BLE001
+            pass
+
+        name = ""
+        try:
+            name = str(getattr(self.ctx, "name", "") or
+                       getattr(self.ctx, "symbol", "") or "")
+        except Exception:                        # noqa: BLE001
+            name = ""
+
+        # 因子：和四格图取同一个「聚焦因子」
+        keys = list(out.pack.fmat.columns) if out is not None else list(self.selected_keys or [])
+        primary = keys[0] if keys else None
+        if getattr(self, "_focus_key", ""):
+            primary = self._focus_key
+        ser, tag = (None, "")
+        if primary:
+            try:
+                ser, tag = self._focus_series(df, primary)
+            except Exception:                    # noqa: BLE001
+                ser, tag = None, ""
+
+        raw = z = None
+        if ser is not None:
+            try:
+                raw = pd.to_numeric(ser, errors="coerce")
+            except Exception:                    # noqa: BLE001
+                raw = None
+        if raw is not None and len(raw.dropna()):
+            try:
+                z = factors.standardize(raw, window=cfg.window, method=cfg.method)
+            except Exception:                    # noqa: BLE001
+                z = None
+        else:
+            raw = None
+
+        try:
+            label = factors.spec_label(primary) if primary else ""
+        except Exception:                        # noqa: BLE001
+            label = str(primary or "")
+        if primary == COMBO_KEY:
+            label = "总体组合"
+
+        return {"df": df, "cfg": cfg, "close": close, "name": name,
+                "raw": raw, "z": z, "label": label, "tag": tag, "primary": primary}
+
+    def _fcmp_window(self) -> tuple[int, int]:
+        """当前可见的 `[起, 止)` 根号；`_fcmp_win <= 0` 表示全览。"""
+        d = getattr(self, "_fcmp_data", None)
+        if not d:
+            return 0, 0
+        n = len(d["close"])
+        win = int(getattr(self, "_fcmp_win", 0) or 0)
+        if win <= 0 or win > n:
+            win = n
+        pos = int(getattr(self, "_fcmp_pos", 0) or 0)
+        pos = max(0, min(pos, max(0, n - win)))
+        return pos, pos + win
+
+    def _fcmp_wheel(self, ev) -> None:
+        """滚轮缩放，锚点是鼠标的横向位置。
+
+        只看 `angleDelta()` 的**正负**、不按格数累加：不同鼠标一格是 120 还是
+        15 不等，按格算会出现「有的鼠标滚一格就到 40 根」。一格一次缩放
+        （1/1.25）足够，滚快了自然会连发几个事件。
+        """
+        d = getattr(self, "_fcmp_data", None)
+        if not d:
+            return
+        dy = ev.angleDelta().y()
+        if not dy:
+            return
+        try:
+            x = float(ev.position().x())
+            w = float(self.canvas_fcmp.width()) or 1.0
+        except Exception:                        # noqa: BLE001
+            x, w = 0.0, 1.0
+        # 画布左边有 13.5% 是 y 轴刻度、右边 2.5% 留白，锚点要落回「数据区」
+        frac = (x / w - 0.135) / 0.84
+        self._fcmp_zoom(1 / 1.25 if dy > 0 else 1.25, min(1.0, max(0.0, frac)))
+
+    def _fcmp_zoom(self, factor: float, anchor: float = 0.5) -> None:
+        """缩放。`factor < 1` = 放大（窗口变短）。
+
+        `anchor` 是「窗口里的哪个比例点保持不动」（0=左边缘，1=右边缘，
+        0.5=中心）。滚轮缩放时传鼠标的横向位置，这样对着哪里滚、哪里就不跑；
+        按钮缩放传 0.5，按中心缩放。
+        """
+        d = getattr(self, "_fcmp_data", None)
+        if not d:
+            return
+        n = len(d["close"])
+        if n <= 1:
+            return
+        i0, i1 = self._fcmp_window()
+        cur = i1 - i0
+        new = int(round(cur * float(factor)))
+        new = max(self.FCMP_MIN_BARS, min(n, new))
+        if new == cur:
+            return
+        anchor = min(1.0, max(0.0, float(anchor)))
+        keep = i0 + cur * anchor
+        pos = int(round(keep - new * anchor))
+        pos = max(0, min(pos, n - new))
+        self._fcmp_win = 0 if new >= n else new
+        self._fcmp_pos = 0 if new >= n else pos
+        self._fcmp_draw()
+
+    def _fcmp_scroll(self, pos: int) -> None:
+        """横向滚动条的滑块动了。"""
+        d = getattr(self, "_fcmp_data", None)
+        if not d:
+            return
+        n = len(d["close"])
+        i0, i1 = self._fcmp_window()
+        win = i1 - i0
+        self._fcmp_pos = max(0, min(int(pos), max(0, n - win)))
+        self._fcmp_draw()
+
+    def _fcmp_reset(self) -> None:
+        """回到全览。"""
+        self._fcmp_win = 0
+        self._fcmp_pos = 0
+        self._fcmp_draw()
+
+    def _fcmp_sync_bar(self) -> None:
+        """把窗口状态写回滚动条和右上角那个「320/4910」。
+
+        `blockSignals` 不能省：`setValue()` 会触发 `valueChanged`，那里又回头
+        调 `_fcmp_scroll` → `_fcmp_draw`，画一次图能递归重画好几次。
+        """
+        sb = getattr(self, "fcmp_scroll", None)
+        lab = getattr(self, "lbl_fcmp_win", None)
+        d = getattr(self, "_fcmp_data", None)
+        if sb is None or not d:
+            return
+        n = len(d["close"])
+        i0, i1 = self._fcmp_window()
+        win = i1 - i0
+        sb.blockSignals(True)
+        try:
+            sb.setRange(0, max(0, n - win))
+            sb.setPageStep(max(1, win))
+            sb.setSingleStep(max(1, win // 20))
+            sb.setValue(i0)
+            sb.setEnabled(n > win)
+        finally:
+            sb.blockSignals(False)
+        btn = getattr(self, "btn_fcmp_reset", None)
+        if btn is not None:
+            btn.setEnabled(bool(n) and win < n)
+        if lab is not None:
+            lab.setText(f"{win}/{n}" if win < n else "全览")
+            lab.setToolTip(
+                f"当前显示 {win} / {n} 根，第 {i0 + 1}~{i1} 根"
+                if n else "")
+
+    def _fcmp_draw(self) -> None:
+        canv = getattr(self, "canvas_fcmp", None)
+        d = getattr(self, "_fcmp_data", None)
+        if canv is None or not d:
+            return
+        try:
+            i0, i1 = self._fcmp_window()
+            with canv.frozen():
+                self._fcmp_draw_impl(canv, d, i0, i1)
+        except Exception:                        # noqa: BLE001
+            pass
+        # 画完之后才同步滚动条：`_fcmp_window()` 里做了夹取，先同步会把
+        # 「越界的旧位置」写成合法位置，再画又越界一次
+        self._fcmp_sync_bar()
+
+    def _fcmp_draw_impl(self, canv, d, i0: int, i1: int) -> None:
+        fig = canv.fresh()
+        axes = fig.subplots(3, 1, sharex=True)
+        # 左边界要给足：价格是两万多的四位数，`20,000` 这种刻度在 4.6 英寸宽的
+        # 画布上会把「2」切掉（第一次出图就是这样，刻度只剩 000.00）
+        fig.subplots_adjust(left=0.135, right=0.975, top=0.945, bottom=0.075,
+                            hspace=0.13)
+        a_px, a_raw, a_z = axes
+        for a in axes:
+            a.set_facecolor(C_BG)
+            a.grid(True, color=C_GRID, lw=0.5, alpha=0.75)
+            a.set_axisbelow(True)
+            for spine in ("top", "right"):
+                a.spines[spine].set_visible(False)
+            for spine in ("left", "bottom"):
+                a.spines[spine].set_color("#cbd5e1")
+            a.tick_params(colors=C_MUTED, labelsize=8.5, length=3)
+
+        close = d["close"]
+        raw = d["raw"]
+        z = d["z"]
+        cfg = d["cfg"]
+        name = d["name"]
+
+        # 切片只切**画**，不切计算（见 `_fcmp_collect` 的说明）
+        def _sl(s):
+            return None if s is None else s.iloc[i0:i1]
+
+        c = _sl(close)
+        # ---- ① 品种行情（收盘价；没有收盘列就明确写出来，别留白板）
+        if c is not None and int(pd.Series(c).notna().sum()) > 1:
+            a_px.plot(c.index, pd.to_numeric(c, errors="coerce").to_numpy(dtype=float),
+                      color="#334155", lw=0.85)
+            a_px.set_title(f"品种行情 · {name} 收盘" if name else "品种行情 · 收盘",
+                           fontsize=9.5, color=C_TEXT, loc="left")
+        else:
+            a_px.set_title("品种行情（这一帧没有收盘价列）", fontsize=9.5,
+                           color=C_MUTED, loc="left")
+        a_px.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+
+        # ---- ② 因子 raw ③ 因子标准化
+        if raw is None or z is None:
+            a_raw.set_title("因子 raw（未选因子）", fontsize=9.5, color=C_MUTED, loc="left")
+            a_z.set_title("因子标准化（未选因子）", fontsize=9.5, color=C_MUTED, loc="left")
+        else:
+            r = _sl(raw)
+            a_raw.plot(r.index, r.to_numpy(dtype=float), color=C_FACTOR, lw=0.85)
+            a_raw.axhline(0, color="#94a3b8", lw=0.8)
+            a_raw.set_title(f"因子 raw · {d['label']}{d['tag']}",
+                            fontsize=9.5, color=C_TEXT, loc="left")
+            a_raw.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.3f}"))
+
+            zz = _sl(z)
+            a_z.plot(zz.index, zz.to_numpy(dtype=float), color=C_IC, lw=0.85)
+            a_z.axhline(0, color="#94a3b8", lw=0.8)
+            # 开平仓阈值：和四格图第 4 格、策略实际下单用的是同一组数。
+            # 缩放之后 y 轴按可见段自动缩放，这两条线可能落到视野外 ——
+            # 那是对的：看的就是「这一段有没有顶到 ±1」
+            for lv, col in ((cfg.entry_z, C_LONG_SIG), (-cfg.entry_z, C_SHORT_SIG)):
+                a_z.axhline(lv, color=col, lw=0.8, ls="--", alpha=0.75)
+            a_z.set_title(
+                f"因子标准化 · {str(getattr(cfg, 'method', '') or '')}，窗口 "
+                f"{int(getattr(cfg, 'window', 0) or 0)} 根，"
+                f"±{float(getattr(cfg, 'entry_z', 0) or 0):.2f} 开仓",
+                fontsize=9.5, color=C_TEXT, loc="left")
+            a_z.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.1f}"))
+
+        # 只有最下面一格带日期刻度：三格共用时间轴，每格都标会糊成一片。
+        # 缩到一个月以内时 `%Y-%m` 会连出同一个月，改成日期
+        span_days = 0
+        if i1 > i0:
+            try:
+                span_days = (close.index[i1 - 1] - close.index[i0]).days
+            except Exception:                    # noqa: BLE001
+                span_days = 0
+        if 0 < span_days <= 120:
+            a_z.xaxis.set_major_locator(AutoDateLocator(maxticks=4))
+            a_z.xaxis.set_major_formatter(DateFormatter("%m-%d"))
+        else:
+            a_z.xaxis.set_major_locator(AutoDateLocator(maxticks=6))
+            a_z.xaxis.set_major_formatter(DateFormatter("%Y-%m"))
+        a_z.tick_params(axis="x", labelsize=8)
+        for a in (a_px, a_raw):
+            a.tick_params(axis="x", labelbottom=False)
 
     def _focus_series(self, df, key: str):
         """双击某个因子行时要画的那个序列 + 标题后缀。

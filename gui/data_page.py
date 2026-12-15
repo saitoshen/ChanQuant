@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from datetime import date, datetime, timedelta
 
@@ -33,8 +34,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from PySide6.QtCore import QObject, Qt, QThread, QTime, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTime, QTimer, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -42,6 +46,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -51,6 +56,8 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QSizePolicy,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
@@ -809,6 +816,498 @@ class _CredDialog(QDialog):
         return {k: e.text().strip() for k, e in self._edits.items()}
 
 
+class ManualSeriesDialog(QDialog):
+    """手工 / 剪贴板录入一条 EDB 序列。
+
+    给「**没有数据接口**、只能靠文件或手工维护」的指标用：LPR 1 年/5 年（中国
+    货币网那个接口已下线）、没买接口的第三方库存、公司内部口径的产量/开工率。
+    这类数据没有合法来源自动抓，硬造一条「猜的曲线」比空着更坏，所以只在用户
+    亲手给数的时候写。
+
+    写进 `category="manual"` —— **不塞进 inv_ml / inventory 这些类别**。理由和
+    钢联那条一样：`_fund()` 按类别挑序列（观测数最多的那条），手工序列混进去
+    会跟真接口数据抢位置，而且哪天接口恢复了两套数字会互相覆盖。
+
+    录入方式给三种，因为实际用法就是这三种：
+      · 一行一行填（临时补一个数）；
+      · 从 Excel 复制两列「日期 / 值」直接 Ctrl+V（**最常用**，几十行一次贴完）；
+      · 先点「已有序列」把名字带出来，再往后追加（月度数据每月加一行）。
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("手工录入序列")
+        self.setMinimumWidth(560)
+        self.setMinimumHeight(520)
+        #: 保存成功后填：`{"edb_id": int, "name": str, "rows": int, "merged": bool}`
+        self.info: dict = {}
+
+        from ttrade import edb as EDB
+
+        self._edb = EDB
+        # 一次性把**全部类别**的清单读进来：后面每次改名都在内存里比，不再开库。
+        # 弹窗期间别人不会写库（同一个进程），所以不用考虑失效。
+        #
+        # 🔴 原来只读 `manual` 一类，结果「已有序列」里除了「（新建）」什么都
+        # 选不到 —— 用户 2026-12-14 报的就是这个：钢联那 9 条在 `inv_ml` /
+        # `inv_ml_sub` 里，自然看不见。而手工补数最常见的场景**恰恰是**「钢联
+        # 接口没买全，先手工补几天」，选不到就只能重打一遍名字，一不小心还
+        # 录成一条平行的新序列。
+        try:
+            self._existing = EDB.list_series()
+        except Exception:                    # noqa: BLE001 - 读不到就当空的
+            self._existing = None
+        #: 从下拉里点中的那条（dict）。`None` = 新建。
+        #: 保存时按它决定**写回哪个类别**：钢联的序列要留在钢联类别里，
+        #: 写进 manual 等于凭空多一条同名的平行序列。
+        self._sel: dict | None = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(10)
+
+        hint = QLabel(
+            "给没有数据接口的指标用（LPR、第三方库存、内部产量…）。"
+            "新序列写进 <b>手工录入</b> 类别；从「已有序列」里挑一条则是<b>原地补数</b>，"
+            "留在它原来的类别（钢联归钢联，天勤归天勤）。\n"
+            "可以从 Excel 复制「日期 + 值」两列，在本表里直接 Ctrl+V。"
+        )
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        # ---- 已有序列：选一条就把它整份带出来（名字/品种/单位/频率/类别） ----
+        row_exist = QHBoxLayout()
+        row_exist.setSpacing(8)
+        row_exist.addWidget(QLabel("已有序列"))
+        self.cmb_exist = QComboBox()
+        self.cmb_exist.setMinimumWidth(300)
+        # 252 条全列出来：下拉一拉就铺满整屏，限制最多显示 18 行（可滚）
+        self.cmb_exist.setMaxVisibleItems(18)
+        self.cmb_exist.addItem("（新建序列）", None)
+        if self._existing is not None and len(self._existing):
+            # 排序：手工录入 → 钢联主口径 → 钢联分项 → 其余按类别。
+            # 按类别字母序的话，列表头 95 行全是「交割量」（那是最没人手工补的
+            # 一类），要补的那条得往下翻半天。
+            prio = {"manual": 0, "inv_ml": 1, "inv_ml_sub": 2}
+            ordered = self._existing.assign(
+                _p=self._existing["category"].astype(str).map(
+                    lambda c: prio.get(c, 9))
+            ).sort_values(["_p", "category", "edb_id"], kind="stable")
+            for _, r in ordered.iterrows():
+                eid = int(r["edb_id"])
+                cat = str(r["category"] or "")
+                cat_cn = self._edb.CATEGORY_LABEL.get(cat, cat)
+                tag = f"[{cat_cn}] {r['name']}"
+                if str(r["variety"] or ""):
+                    tag += f" · {r['variety']}"
+                n_rows = int(r["rows"] or 0)
+                tag += f" · {n_rows} 行" if n_rows else " · 无数据"
+                self.cmb_exist.addItem(tag, eid)
+        self.cmb_exist.setToolTip(
+            "所有类别的序列都在这里（手工录入 / 钢联库存 / 天勤 EDB 的现货价·仓单·"
+            "库存·利润…）。\n"
+            "选中一条 = 往它里面补数：类别、单位、频率都沿用原来的，同一天的旧值"
+            "会被覆盖。\n"
+            "想另起一条，选「（新建序列）」自己填名字。")
+        self.cmb_exist.currentIndexChanged.connect(self._on_pick_existing)
+        row_exist.addWidget(self.cmb_exist, 1)
+        lay.addLayout(row_exist)
+
+        # ---- 元信息 ----
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.ed_name = QLineEdit()
+        self.ed_name.setPlaceholderText("例：LPR 1 年（中国货币网已下线，手工维护）")
+        self.ed_name.textChanged.connect(self._sync_existing_tip)
+        form.addRow("数据名称", self.ed_name)
+
+        self.cmb_variety = QComboBox()
+        self.cmb_variety.setEditable(True)      # 品种可以自己写（宏观类没品种）
+        self.cmb_variety.addItem("")
+        try:
+            for v in EDB.varieties():
+                self.cmb_variety.addItem(v)
+        except Exception:                    # noqa: BLE001
+            pass
+        self.cmb_variety.setToolTip(
+            "留空 = 宏观/跨品种序列。填品种代码（cu、rb、IF…）后，"
+            "该品种的因子面板才会把它当成这个品种的基本面。")
+        self.cmb_variety.currentTextChanged.connect(self._sync_existing_tip)
+        form.addRow("品种", self.cmb_variety)
+
+        row_unit = QHBoxLayout()
+        row_unit.setSpacing(8)
+        self.ed_unit = QLineEdit()
+        self.ed_unit.setPlaceholderText("例：万吨 / 元 / %")
+        row_unit.addWidget(self.ed_unit, 1)
+        row_unit.addWidget(QLabel("频率"))
+        self.cmb_freq = QComboBox()
+        self.cmb_freq.setEditable(True)
+        for x in ("日", "周", "月", "季", "年", "不定期"):
+            self.cmb_freq.addItem(x)
+        self.cmb_freq.setCurrentText("月")
+        row_unit.addWidget(self.cmb_freq)
+        form.addRow("单位", row_unit)
+        lay.addLayout(form)
+
+        self.lbl_merge = QLabel("")
+        self.lbl_merge.setObjectName("Hint")
+        self.lbl_merge.setWordWrap(True)
+        lay.addWidget(self.lbl_merge)
+
+        # ---- 数据表：日期 / 值 ----
+        self.tbl = QTableWidget(0, 2)
+        self.tbl.setHorizontalHeaderLabels(["日期", "值"])
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        # 🔴 `EditTrigger` 里**没有** `Paste` 这一项（Qt 的枚举只有
+        # NoEditTriggers / CurrentChanged / DoubleClicked / SelectedClicked /
+        # EditKeyPressed / AnyKeyPressed / AllEditTriggers）。写错会在**构造时**
+        # 抛 AttributeError，弹窗直接打不开 —— 粘贴是下面那个按钮自己实现的，
+        # QTableWidget 不会替我们处理 Ctrl+V。
+        self.tbl.setEditTriggers(
+            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
+            | QAbstractItemView.AnyKeyPressed)
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        # Ctrl+V 批量粘贴走事件过滤器（见 `eventFilter` 的说明）
+        self.tbl.installEventFilter(self)
+        lay.addWidget(self.tbl, 1)
+
+        row_btn = QHBoxLayout()
+        row_btn.setSpacing(8)
+        btn_add = QPushButton("加一行")
+        btn_add.setToolTip("在末尾加一行，日期默认今天")
+        btn_add.clicked.connect(lambda: self._add_row("", ""))
+        btn_del = QPushButton("删掉选中")
+        btn_del.clicked.connect(self._del_selected)
+        btn_paste = QPushButton("从剪贴板粘贴")
+        btn_paste.setToolTip(
+            "把剪贴板里的两列文本贴进来：第一列日期（2026-12-01 / 2026/12/01 / "
+            "20261201 都行），第二列数值。以 Tab / 逗号 / 空格分隔。\n"
+            "直接从 Excel 选两列复制就行，表头行会自动跳过。\n\n"
+            "表格有焦点时按 Ctrl+V 也是这个动作；正在编辑某个单元格时\n"
+            "Ctrl+V 只往那个格子里贴 —— 两个不冲突。")
+        btn_paste.clicked.connect(self._paste)
+        for b in (btn_add, btn_del, btn_paste):
+            # 三个都是次要动作：不挂 Ghost 的话全局 QSS 会给它们上**主操作蓝**，
+            # 和右下角真正的主按钮「保存」抢眼（实测截图里一排四个蓝按钮，
+            # 分不出哪个是提交）
+            b.setObjectName("Ghost")
+            row_btn.addWidget(b)
+        row_btn.addStretch(1)
+        lay.addLayout(row_btn)
+
+        # ---- 底部 ----
+        row_ok = QHBoxLayout()
+        row_ok.addStretch(1)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_ok = QPushButton("保存")
+        self.btn_ok.setObjectName("Primary")
+        self.btn_ok.setDefault(True)
+        self.btn_ok.clicked.connect(self._save)
+        row_ok.addWidget(btn_cancel)
+        row_ok.addWidget(self.btn_ok)
+        lay.addLayout(row_ok)
+
+        self._add_row(date.today().isoformat(), "")
+        self._sync_existing_tip()
+
+    # ---- 表操作 ----
+
+    def eventFilter(self, obj, ev) -> bool:    # noqa: N802 - Qt 命名
+        """表格上的 Ctrl+V = 批量粘贴行。
+
+        QTableWidget 自己**不会**多格粘贴：在单元格上按 Ctrl+V 只往那一个格子
+        里塞一整段文本（日期和值挤在一个格里，存的时候全成坏行）。
+
+        为什么用 `eventFilter` 而不是重写 `keyPressEvent`：子控件处理完键盘事件
+        **不会**往上冒泡，表格有焦点时对话框的 `keyPressEvent` 根本收不到 ——
+        写了也永远不触发。事件过滤器在表格自己处理**之前**跑，才抢得下来。
+
+        正在编辑某个格（编辑器开着）时焦点在编辑器的 QLineEdit 上，这里不会被
+        调用，那边照常是「把这串文本贴进当前格」。两个不冲突。
+        """
+        if (obj is self.tbl and ev.type() == QEvent.KeyPress
+                and ev.matches(QKeySequence.Paste)):
+            self._paste()
+            return True
+        return super().eventFilter(obj, ev)
+
+    def _add_row(self, d: str, v: str) -> None:
+        r = self.tbl.rowCount()
+        self.tbl.insertRow(r)
+        self.tbl.setItem(r, 0, QTableWidgetItem(str(d)))
+        self.tbl.setItem(r, 1, QTableWidgetItem(str(v)))
+
+    def _del_selected(self) -> None:
+        rows = sorted({i.row() for i in self.tbl.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.tbl.removeRow(r)
+
+    @staticmethod
+    def _parse_date(txt: str):
+        """`2026-12-01` / `2026/12/01` / `20261201` / `2026.12.01` / `2026年12月1日`。
+
+        用「四个数字 + 两个 1~2 位数字」的正则，而不是「把分隔符统一替换成 -，
+        再 `fromisoformat`」：后者对**一位数的月/日**会失败（`2026-12-1` 不是
+        合法的 ISO 串，`fromisoformat` 直接抛），而 Excel 里拖出来的日期经常是
+        `2026/12/1`。认不出来返回 None，由调用方报「第几行」—— 静默丢掉会让
+        用户以为写进去了。
+        """
+        s = str(txt or "").strip()
+        if not s:
+            return None
+        m = re.match(r"^(\d{4})\D?(\d{1,2})\D?(\d{1,2})", s)
+        if not m:
+            return None
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:                   # 2026-13-45 这种
+            return None
+
+    @staticmethod
+    def _split_pair(line: str):
+        """把一行切成 `(日期文本, 值文本)`，切不开返回 None。
+
+        **不能无脑按「逗号 / 分号 / Tab」全切**：`1,234.5` 是数字里的千分位，
+        按逗号切会把 1234.5 切成 `1` 和 `234.5`，然后拿 `1` 当值写进库 —— 静默
+        错值，比报错更坏（2026-12-14 实测就是这么被 `1,234.5` 咬到的）。
+
+        所以按优先级：
+          1. 有 Tab → Tab 才是分隔符，右边整段是值（Excel 复制粘贴就是这种）；
+          2. 行首是日期 → 日期后面剩下的整段是值（允许逗号出现在值里）；
+          3. 只有逗号/分号 → 第一个逗号当分隔符，后面的逗号留在值里；
+          4. 只剩空格 → 前两段。
+        """
+        if "\t" in line:
+            a, b = line.split("\t", 1)
+            return a.strip(), b.strip()
+        m = re.match(r"^\s*(\d{4}\D?\d{1,2}\D?\d{1,2}\s*日?|\d{8})\s*[,;:]?\s+(.*)$",
+                     line)
+        if m:
+            return m.group(1).strip(), m.group(2).strip()
+        if re.match(r"^\s*\d{4}\D?\d{1,2}\D?\d{1,2}", line):
+            # 日期打头、后面紧跟逗号（`2026-12-01,1234.5`）
+            head = re.match(r"^\s*(\d{4}\D?\d{1,2}\D?\d{1,2}\s*日?)", line).group(1)
+            rest = line[len(head):].lstrip(" ,;:\t")
+            if rest:
+                return head.strip(), rest.strip()
+        parts = [p for p in re.split(r"[,;]", line) if p.strip()]
+        if len(parts) >= 2:
+            return parts[0].strip(), ",".join(parts[1:]).strip()
+        parts = line.split()
+        if len(parts) >= 2:
+            return parts[0], parts[1]
+        return None
+
+    def _paste(self) -> None:
+        txt = QApplication.clipboard().text() or ""
+        if not txt.strip():
+            QMessageBox.information(self, "剪贴板是空的", "先复制两列「日期 / 值」再点这里。")
+            return
+
+        n0 = self.tbl.rowCount()
+        bad: list[str] = []
+        added = 0
+        for raw in txt.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            line = raw.strip()
+            if not line:
+                continue
+            pair = self._split_pair(line)
+            if pair is None:
+                bad.append(line)
+                continue
+            d = self._parse_date(pair[0])
+            if d is None:
+                # 表头行（"日期 值"）不报错，直接跳过
+                if not any(ch.isdigit() for ch in pair[0]):
+                    continue
+                bad.append(line)
+                continue
+            try:
+                v = float(pair[1].replace(",", "").replace(" ", ""))
+            except ValueError:
+                bad.append(line)
+                continue
+            self._add_row(d.isoformat(), f"{v:g}")
+            added += 1
+        if not added:
+            self.tbl.setRowCount(n0)
+            QMessageBox.warning(self, "没认出数据",
+                                "两列格式应为「日期 / 值」，比如 2026-12-01<Tab>3.45。\n"
+                                "第一行认不出的原样如下：\n" + "\n".join(bad[:5]))
+            return
+        if bad:
+            QMessageBox.information(
+                self, "部分行跳过",
+                f"贴进来 {added} 行，另有 {len(bad)} 行认不出日期或数值：\n"
+                + "\n".join(bad[:5]))
+        self.tbl.scrollToBottom()
+
+    # ---- 已有序列联动 ----
+
+    def _on_pick_existing(self) -> None:
+        """从下拉里点中一条：把它的元信息带出来，并记下「要写回哪个类别」。"""
+        eid = self.cmb_exist.currentData()
+        if eid is None or self._existing is None:
+            self._sel = None
+            self.lbl_merge.setText("🆕 新序列，写进「手工录入」类别。")
+            return
+        rows = self._existing[self._existing["edb_id"].astype(int) == int(eid)]
+        if rows.empty:
+            self._sel = None
+            return
+        r = rows.iloc[0]
+        # 先记快照再 setText：`setText` 会触发 `textChanged → _sync_existing_tip`，
+        # 那里面按 `_sel` 判断要不要沿用原类别，顺序反了就会被当成「新建」
+        self._sel = {
+            "edb_id": int(r["edb_id"]),
+            "name": str(r["name"]),
+            "variety": str(r["variety"] or ""),
+            "category": str(r["category"] or "manual"),
+        }
+        self.ed_name.setText(str(r["name"]))
+        self.cmb_variety.setCurrentText(str(r["variety"] or ""))
+        self.ed_unit.setText(str(r["unit"] or ""))
+        if str(r["freq"] or ""):
+            self.cmb_freq.setCurrentText(str(r["freq"]))
+        cat_cn = self._edb.CATEGORY_LABEL.get(self._sel["category"],
+                                              self._sel["category"])
+        tail = "该序列还没有数据行。"
+        last = str(r["last"] or "")
+        if last and not last.startswith("NaT"):
+            tail = (f"现有 {int(r['rows'] or 0)} 行，{str(r['first'])[:10]} → "
+                    f"{last[:10]}。保存时并入它，同一天的旧值会被覆盖。")
+        self.lbl_merge.setText(
+            f"↩ 写入「{cat_cn}」类别的 edb_id={self._sel['edb_id']}，{tail}")
+
+    def _sync_existing_tip(self) -> None:
+        """名字（+品种）对上一条序列时提前说明「会并进去」，别等保存才发现。
+
+        两条判据分开：
+          · 名字/品种和下拉里选的那条一致 → 沿用它的**类别**（钢联归钢联）；
+          · 名字被改过 → 就是新建，回 `manual`。这时候如果别的类别里恰好有同名
+            序列，只提示「它在 X 类别里」，**不**自动跳过去 —— 同名不同类别很
+            正常（比如两条都叫「库存」），猜错就是覆盖别人的数据。
+        """
+        name = self.ed_name.text().strip()
+        var = self.cmb_variety.currentText().strip()
+        if not name:
+            self.lbl_merge.setText("")
+            return
+        if self._existing is None or not len(self._existing):
+            self.lbl_merge.setText("")
+            return
+        df = self._existing
+        # ① 还挂在选中的那条上（名字、品种都没改）
+        if (self._sel is not None and name == self._sel["name"]
+                and var.lower() == self._sel["variety"].lower()):
+            cat_cn = self._edb.CATEGORY_LABEL.get(self._sel["category"],
+                                                  self._sel["category"])
+            self.lbl_merge.setText(
+                f"↩ 并入「{cat_cn}」类别的 edb_id={self._sel['edb_id']}，"
+                "同一天的旧值会被覆盖。改名字就会变成新建。")
+            return
+
+        # ② 名字变了 → 新建。先看 manual 里有没有同名的（那才是「续写」）
+        m = (df["name"].astype(str) == name) & (df["category"].astype(str) == "manual")
+        if var:
+            m &= df["variety"].astype(str).str.lower() == var.lower()
+        hit = df[m]
+        if len(hit):
+            r = hit.iloc[0]
+            self.lbl_merge.setText(
+                f"↩ 「手工录入」里已有同名序列 edb_id={int(r['edb_id'])}"
+                f"（{int(r['rows'] or 0)} 行），保存时并入它。")
+            return
+
+        # ③ 别的类别里有同名 → 只提示，不自动切（避免猜错类别覆盖数据）
+        m2 = (df["name"].astype(str) == name) & (df["category"].astype(str) != "manual")
+        if var:
+            m2 &= df["variety"].astype(str).str.lower() == var.lower()
+        other = df[m2]
+        if len(other):
+            cats = "、".join(
+                self._edb.CATEGORY_LABEL.get(str(c), str(c))
+                for c in other["category"].astype(str).unique()[:3])
+            self.lbl_merge.setText(
+                f"🆕 会新建一条「手工录入」序列。注意：{cats} 类别里已有同名序列，"
+                "要补的是那一条就请从上面的下拉里选它。")
+            return
+        self.lbl_merge.setText("🆕 新序列，写进「手工录入」类别。")
+
+    # ---- 保存 ----
+
+    def _collect(self) -> tuple[dict, list[int]]:
+        out: dict = {}
+        bad: list[int] = []
+        for r in range(self.tbl.rowCount()):
+            it_d = self.tbl.item(r, 0)
+            it_v = self.tbl.item(r, 1)
+            ds = it_d.text().strip() if it_d else ""
+            vs = it_v.text().strip() if it_v else ""
+            if not ds and not vs:
+                continue                     # 空行直接忽略
+            d = self._parse_date(ds)
+            if d is None:
+                bad.append(r + 1)
+                continue
+            try:
+                v = float(vs.replace(",", ""))
+            except ValueError:
+                bad.append(r + 1)
+                continue
+            out[d] = v                       # 同一天给两次取后一个（和 add_series 一致）
+        return out, bad
+
+    def _save(self) -> None:
+        name = self.ed_name.text().strip()
+        if not name:
+            QMessageBox.warning(self, "缺数据名称", "数据名称不能空 —— 因子里就是按它认序列的。")
+            self.ed_name.setFocus()
+            return
+        vals, bad = self._collect()
+        if bad:
+            QMessageBox.warning(
+                self, "有行填错了",
+                "第 " + "、".join(str(x) for x in bad)
+                + " 行的日期或值认不出来。日期写成 2026-12-01，值只填数字。")
+            return
+        if not vals:
+            QMessageBox.warning(self, "没有数据", "表里还没有任何日期 + 值。")
+            return
+
+        var = self.cmb_variety.currentText().strip().lower()
+        # 从「已有序列」里选中、且名字/品种没改过 → **原地补数**：写回它原来的
+        # 类别和 edb_id。钢联那 9 条在 `inv_ml`，要留在这个类别里；写进 manual
+        # 就等于凭空多一条同名的平行序列（`_fund()` 只会挑中其中一条）。
+        # 改过名字 = 新序列，落 manual。
+        sel = self._sel
+        reuse = bool(sel and name == sel["name"]
+                     and var == str(sel["variety"]).lower())
+        cat = sel["category"] if reuse else "manual"
+        try:
+            eid = int(self._edb.add_series(
+                name, vals, variety=var, category=cat,
+                unit=self.ed_unit.text().strip(),
+                freq=self.cmb_freq.currentText().strip(),
+                edb_id=(sel["edb_id"] if reuse else None),
+            ))
+        except Exception as exc:             # noqa: BLE001
+            QMessageBox.critical(self, "写入失败", f"{type(exc).__name__}: {exc}")
+            return
+
+        merged = False
+        if self._existing is not None and len(self._existing):
+            merged = bool((self._existing["edb_id"].astype(int) == eid).any())
+        self.info = {"edb_id": eid, "name": name, "rows": len(vals), "merged": merged}
+        self.accept()
+
+
 class DataPage(QWidget):
     """数据管理。与「策略研究」等四个页面平级。"""
 
@@ -1292,6 +1791,20 @@ class DataPage(QWidget):
         # 显式包一层：`clicked` 会带一个 `checked` 布尔，直接连会被当成 `auto`
         self.btn_macro.clicked.connect(lambda: self._start_macro(with_edb=True))
         lay.addWidget(self.btn_macro)
+
+        # 手工录入：走**同一张** edb_meta / edb_series，只是类别记成 manual。
+        # 放在这里而不是另开一张「数据管理」卡，是因为它维护的正是这一栏下面
+        # 那一堆序列（宏观 + 基本面），用户看到「上次更新」的同一眼就能补数。
+        self.btn_manual = QPushButton("手工录入…")
+        # 次要动作：主按钮是「更新宏观 + 基本面」，这里挂 Ghost 免得两个蓝按钮
+        # 并排抢眼（和弹窗里「加一行 / 删掉选中 / 粘贴」同一处理）
+        self.btn_manual.setObjectName("Ghost")
+        self.btn_manual.setToolTip(
+            "录入没有数据接口、只能靠文件或手工维护的指标（LPR、第三方库存、内部产量）。\n\n"
+            "写入 data_tq/edb.duckdb，类别 =「手工录入」，与天勤 EDB、钢联库存分开，\n"
+            "不会被自动更新覆盖。支持从 Excel 复制两列「日期 / 值」直接粘贴。")
+        self.btn_manual.clicked.connect(self._manual_entry)
+        lay.addWidget(self.btn_manual)
         outer.addLayout(lay)
 
         # 第二行：定时开关。宏观序列和基本面（EDB）**共用一条日程**（用户 11-17
@@ -1361,13 +1874,51 @@ class DataPage(QWidget):
                     "本地还没有宏观数据 —— 点右边「更新宏观 + 基本面」补一遍（十几秒）")
                 return
             last_up = MAC.last_update_text() if hasattr(MAC, "last_update_text") else ""
-            self.lbl_macro_stats.setText(
-                f"{st['codes']} 条序列 · {st['rows']:,} 行 · "
-                f"{st['first']} → {st['last']}"
-                + (f" · 上次更新 {last_up}" if last_up else "")
-            )
+            txt = (f"{st['codes']} 条序列 · {st['rows']:,} 行 · "
+                   f"{st['first']} → {st['last']}"
+                   + (f" · 上次更新 {last_up}" if last_up else ""))
+            # 顺手报一下 EDB 那一半（含手工序列条数）。手工录入保存后要有个回执，
+            # 否则用户点完「保存」看不到任何变化，会以为没写进去。
+            edb_txt = self._edb_brief()
+            if edb_txt:
+                txt += " ｜ " + edb_txt
+            self.lbl_macro_stats.setText(txt)
         except Exception as exc:  # noqa: BLE001
             self.lbl_macro_stats.setText(f"读取失败：{type(exc).__name__}: {exc}")
+
+    def _edb_brief(self) -> str:
+        """EDB 一行概要：指标数 / 区间 / 其中手工序列几条。读不到就返回空串。"""
+        try:
+            from ttrade import edb as EDB
+
+            st = EDB.stats()
+            if not st.get("exists") or not st.get("ids"):
+                return "基本面 EDB 还是空的"
+            n_manual = 0
+            try:
+                df = EDB.list_series(["manual"])
+                n_manual = 0 if df is None else len(df)
+            except Exception:            # noqa: BLE001
+                pass
+            tail = f"，手工 {n_manual} 条" if n_manual else ""
+            return (f"基本面 EDB {st['ids']} 条 / {st['rows']:,} 行"
+                    f" · {st['first']} → {st['last']}{tail}")
+        except Exception:                # noqa: BLE001
+            return ""
+
+    def _manual_entry(self) -> None:
+        """手工录入序列（无接口的那类指标）。"""
+        dlg = ManualSeriesDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        info = dlg.info or {}
+        verb = "并入" if info.get("merged") else "新建"
+        self._log(f"手工录入：{verb}序列「{info.get('name', '')}」"
+                  f"（edb_id={info.get('edb_id')}，{info.get('rows', 0)} 个数据点）")
+        self._refresh_macro_stats()
+        # 因子面板 / 研究页手里的 EDB 缓存已经在 `add_series` 里清过了，
+        # 但界面还画着旧曲线 —— 发一次 data_changed 让外层重读。
+        self.data_changed.emit("cn")
 
     def _start_macro(self, auto: bool = False, with_edb: bool = False) -> None:
         """起宏观增量更新。

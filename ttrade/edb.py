@@ -63,6 +63,13 @@ CATEGORY_LABEL = {
     "inventory": "期货库存",
     "delivery": "交割量",
     "profit": "加工利润",
+    # 2026-12-14 用户：钢联（我的钢铁网）的有色库存单独成一类，**不和原来的
+    # 「期货库存」混在一起** —— 后者是交易所口径（含未注册仓单），钢联是
+    # 社会/厂内库存口径，两套放一个类别里，`_fund()` 挑序列时会串台。
+    "inv_ml": "库存（钢联）",
+    "inv_ml_sub": "库存（钢联·分项）",
+    # 没有数据接口、只能靠文件/手工维护的序列（LPR 这种），给一个专门的类别
+    "manual": "手工录入",
 }
 
 DDL = [
@@ -230,6 +237,103 @@ def upsert_meta(con, indicators: dict[int, dict]) -> int:
     )
     _insert_df(con, "edb_meta", df)
     return len(df)
+
+
+# ------------------------------------------------------------------ 手工 / 文件导入
+
+
+def _next_id(con) -> int:
+    # 🔴 必须用完就把 cursor 关掉：DuckDB 的连接上只要还有没读完的结果集，
+    # 后面 `register()` 就会抛 `ResourceInUseException: unfinished result`。
+    # 2026-12-14 导入钢联库存时就是这么炸的（第一次跑）。
+    cur = con.cursor()
+    try:
+        rows = cur.execute(
+            "SELECT coalesce(max(edb_id), 0) FROM edb_meta").fetchall()
+    finally:
+        cur.close()
+    return int((rows[0][0] if rows else 0) or 0) + 1
+
+
+def find_series(name: str, category: str = "", variety: str = "") -> int | None:
+    """按「名字（+ 类别/品种）」找已有的 edb_id；没有返回 None。
+
+    手工录入靠它做「同名就续写」：同一个名字录第二次是**追加/覆盖某一天**，
+    不是再建一条新序列 —— 否则录十次就有十条同名序列，因子里挑哪条全看运气。
+    """
+    if not exists():
+        return None
+    sql = "SELECT edb_id FROM edb_meta WHERE name = ?"
+    args: list = [str(name)]
+    if category:
+        sql += " AND category = ?"
+        args.append(str(category))
+    if variety:
+        sql += " AND lower(variety) = ?"
+        args.append(str(variety).lower())
+    sql += " ORDER BY edb_id LIMIT 1"
+    try:
+        with connect(read_only=True) as con:
+            row = con.execute(sql, args).fetchone()
+    except Exception:                        # noqa: BLE001
+        return None
+    return int(row[0]) if row else None
+
+
+def add_series(name: str, values, *, variety: str = "", category: str = "manual",
+               unit: str = "", freq: str = "", edb_id: int | None = None) -> int:
+    """写入一条序列：**手工录入和文件导入共用**这一条路。
+
+    `values` 可以是 `Series`（index 是日期）或 `{日期: 值}` 的 dict；同一天给了
+    两次就取后一个。返回 `edb_id`。
+
+    为什么单独一个函数而不是让调用方直接 `_insert_df`：
+      · 新建序列要分配 `edb_id`、同时写 `edb_meta` 和 `edb_series`，两步必须在
+        同一个连接里，否则中途失败会留下一条「有 meta 没数据」的空序列；
+      · 写完要把 `factors_ext` 的缓存清掉，不然界面上因子还是补数据之前那一段
+        （`_edb_cache` 是进程级的，见它的注释）。
+    """
+    s = pd.Series(values, dtype="float64") if not isinstance(values, pd.Series) \
+        else values.copy()
+    if not isinstance(s.index, pd.DatetimeIndex):
+        s.index = pd.to_datetime(s.index)
+    s = pd.to_numeric(s, errors="coerce").dropna()
+    if s.empty:
+        raise ValueError("没有可写入的数值")
+    # 同一天多条：后面那条覆盖前面（手工录入是「改今天这个数」，不是追加两行）
+    s = s[~s.index.duplicated(keep="last")].sort_index()
+
+    cat = str(category or "manual")
+    if edb_id is None:
+        edb_id = find_series(name, cat, variety)
+    with connect() as con:
+        if edb_id is None:
+            edb_id = _next_id(con)
+        upsert_meta(con, {int(edb_id): {
+            "name": str(name) or f"手工序列 {edb_id}",
+            "variety": str(variety or ""),
+            "variety_raw": str(variety or ""),
+            "category": cat,
+            "unit": str(unit or ""),
+            "freq": str(freq or ""),
+        }})
+        df = pd.DataFrame({
+            "edb_id": int(edb_id),
+            "dt": [x.date() if hasattr(x, "date") else x for x in s.index],
+            "value": s.to_numpy(dtype=float),
+        })
+        _insert_df(con, "edb_series", df)
+        con.execute(
+            "INSERT OR REPLACE INTO edb_meta_kv VALUES ('last_update', ?)",
+            [pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")],
+        )
+    try:
+        from ttrade import factors_ext
+
+        factors_ext.clear_cache()
+    except Exception:                        # noqa: BLE001 - 缓存清不掉不影响入库
+        pass
+    return int(edb_id)
 
 
 # ------------------------------------------------------------------ 取数
@@ -570,6 +674,32 @@ def stats() -> dict:
     size = os.path.getsize(db_path()) / 1024 / 1024
     return {"exists": True, "ids": int(ids or 0), "rows": int(rows or 0),
             "first": first, "last": last, "size_mb": round(size, 1)}
+
+
+def list_series(categories: list[str] | None = None) -> pd.DataFrame:
+    """列出序列清单：`[edb_id, name, category, variety, unit, freq, rows, first, last]`。
+
+    给「手工录入」弹窗用：用户要先看见**已经录过哪些名字**，才不会同一个指标
+    录成两条（录成两条之后 `_fund()` 按类别挑「观测数最多」的那条，另一条就
+    静默失效）。也用于文件导入后核对条数。
+    """
+    empty = pd.DataFrame(columns=["edb_id", "name", "category", "variety",
+                                  "unit", "freq", "rows", "first", "last"])
+    if not exists():
+        return empty
+    sql = ("SELECT m.edb_id, m.name, m.category, m.variety, m.unit, m.freq, "
+           "(SELECT count(*) FROM edb_series s WHERE s.edb_id = m.edb_id) AS rows, "
+           "(SELECT min(dt) FROM edb_series s WHERE s.edb_id = m.edb_id) AS first, "
+           "(SELECT max(dt) FROM edb_series s WHERE s.edb_id = m.edb_id) AS last "
+           "FROM edb_meta m")
+    args: list = []
+    if categories:
+        sql += " WHERE m.category IN (" + ",".join("?" * len(categories)) + ")"
+        args += [str(c) for c in categories]
+    sql += " ORDER BY m.category, m.edb_id"
+    with connect(read_only=True) as con:
+        df = con.execute(sql, args).df()
+    return empty if df is None else df
 
 
 def varieties() -> list[str]:

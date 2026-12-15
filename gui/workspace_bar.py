@@ -9,17 +9,42 @@
 **两行**（2026-11-18 改：原来挤一行）：
 
 ```
- 默认组合 │ 短线策略 │ [新建] [改名] [删除工作区]        27 条 · 本金合计 143.4 万
+ 默认组合 │ 短线策略 │ [新建] [工作区管理 ▾]        27 条 · 本金合计 143.4 万
  总资金 [100.0 万]  分配方式 [资金等权 ▾]  校准 [按分配额 ▾]
  调整 [本金归位… ▾]  [量一下占用] [分配预览]
 ```
+
+`工作区管理` 是 2026-12-14 用户要求的**下拉菜单**，原来平铺的
+「改名 / 删除工作区 / 导入 / 导出」四个按钮全收进去，另外补上「打开 / 保存」：
+
+```
+ 打开工作区…      ← 载入 .cqw 并切到包里那个工作区
+ 保存当前工作区…  ← 只存这一个（导出存全部）
+ ─────────────
+ 导入工作区…      ← 合并进本地，仍停在当前分页
+ 导出全部工作区…
+ ─────────────
+ 关闭工作区       ← 停这一页的运行，配置不动（2026-12-14 用户要求）
+ ─────────────
+ 改名…
+ 删除工作区…
+```
+
+「关闭」和「删除」必须分开摆：关闭只停运行（撤在途单、保留理论仓与账本，
+配置一个字不改），删除才是把这一页从文件里抹掉。两者都叫「关闭/删除工作区」，
+不隔开的话点错的代价差一个数量级。
+
+收进菜单不只是"少几个按钮"：这四个按钮原先占了第一行近 200px，页签一多
+就冒滚动箭头（见下面「分两行」那段）。现在是**一个**按钮的宽度，页签多出
+三倍空间。「打开 / 保存」是这次新加的 —— 以前只有「导入 / 导出全部」，
+想单独备份一个工作区得先导出全部再手动删别的分页。
 
 分两行不是审美问题：一行放这么多控件，总宽会超出卡片可用宽度，Qt 就把**每个
 控件都按比例压窄** —— 实测页签从 237px 压到 123px（直接冒出左右滚动箭头，
 第二个工作区看不见），「＋」从 42px 压到 30px（文字被内边距吃光，渲染成一个
 **空框**）。分两行之后每行都有富余，页签和按钮都按自己的尺寸显示。
 
-第一行是「哪个工作区」（分页 + 新建 / 改名 / 删除），第二行是「这个工作区的
+第一行是「哪个工作区」（分页 + 新建 + 工作区管理），第二行是「这个工作区的
 钱怎么分」。两件事本来就不该混在一起看。
 
 分页只是**视图**：切分页不改变任何正在跑的东西，运行按账户合并（见
@@ -29,7 +54,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QAction, QColor, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -39,6 +64,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -128,8 +154,12 @@ class WorkspaceBar(QWidget):
     create = Signal()
     rename = Signal()
     remove = Signal()
+    open_workspace = Signal()         # 打开 .cqw（载入 + 切过去）
+    save_workspace = Signal()         # 只保存当前工作区
     export_workspace = Signal()       # 导出全部工作区（.cqw）
-    import_workspace = Signal()       # 从 .cqw 导入
+    import_workspace = Signal()       # 从 .cqw 导入（合并，不换页签）
+    close_workspace = Signal()        # 收进「已关闭」列表（配置保留）
+    reopen_workspace = Signal(str)    # 把已关闭的重新打开（参数是工作区 id）
     measure = Signal()              # 「量一下占用」
     preview = Signal()              # 「分配预览」
     total_changed = Signal(float)
@@ -168,35 +198,25 @@ class WorkspaceBar(QWidget):
         btn_add.clicked.connect(self.create.emit)
         lay.addWidget(btn_add)
 
-        btn_ren = QPushButton("改名")
-        btn_ren.setObjectName("Ghost")
-        btn_ren.clicked.connect(self.rename.emit)
-        lay.addWidget(btn_ren)
-
-        btn_del = QPushButton("删除工作区")
-        btn_del.setObjectName("Ghost")
-        btn_del.setToolTip("只删这个工作区，策略本身还在策略池里，别的分页不受影响")
-        btn_del.clicked.connect(self.remove.emit)
-        lay.addWidget(btn_del)
-
-        # 导入 / 导出是**工作区**的操作（.cqw 装的就是整个工作区），挨着
-        # 「删除工作区」放第一行（2026-11-30 用户要求）。以前放在第二行资金
-        # 分配末尾，和「总资金/分配方式」那些混在一起，语义不对。
-        # 第一行加这两个会不会把页签挤出滚动箭头？这里两个按钮压到最小宽度
-        # （46px），并把右侧提示标签的 sizeHint 收窄 —— 实测 1280 窗口下放得下。
-        btn_imp = QPushButton("导入")
-        btn_imp.setObjectName("Ghost")
-        btn_imp.setToolTip("从 .cqw 导入工作区，连同它引用的策略 / 自定义因子一起带进来")
-        btn_imp.setMinimumWidth(40)
-        btn_imp.clicked.connect(self.import_workspace.emit)
-        lay.addWidget(btn_imp)
-
-        btn_exp = QPushButton("导出")
-        btn_exp.setObjectName("Ghost")
-        btn_exp.setToolTip("把全部工作区存成 .cqw（含策略配置与自定义因子依赖）")
-        btn_exp.setMinimumWidth(40)
-        btn_exp.clicked.connect(self.export_workspace.emit)
-        lay.addWidget(btn_exp)
+        # ---- 工作区管理：一个下拉菜单装六个动作 ----
+        # 2026-12-14 用户要求：原来平铺的「改名 / 删除工作区 / 导入 / 导出」
+        # 收进菜单，另补「打开 / 保存」。
+        #
+        # 用 QPushButton + `setMenu` 而不是 QToolButton(InstantPopup)：这一排
+        # 别的按钮都是 `objectName="Ghost"`，QToolButton 吃不到那份样式，
+        # 摆在一起会明显不一样（边框、hover 都不同）。QPushButton 挂了菜单
+        # 会自己在右侧画一个小箭头，点击即弹出，正好是「工作区管理 ▾」。
+        self.btn_manage = QPushButton("工作区管理")
+        self.btn_manage.setObjectName("Ghost")
+        self.btn_manage.setMinimumWidth(52)
+        self.btn_manage.setToolTip(
+            "打开 / 保存 / 导入 / 导出 / 改名 / 删除 —— 工作区的整套文件操作都在这里。\n\n"
+            "「打开」= 载入 .cqw 并切到包里的那个工作区；\n"
+            "「保存」= 只存当前这一个；「导出」= 把全部分页存成一份。")
+        self.menu_manage = QMenu(self.btn_manage)
+        self._build_manage_menu(self.menu_manage)
+        self.btn_manage.setMenu(self.menu_manage)
+        lay.addWidget(self.btn_manage)
 
         # 第一行剩下的空间全给提示标签（stretch=1），不再额外 addStretch：
         # 提示**不主张**自己的宽度（sizeHint 只有最小宽），否则长文案会把
@@ -307,11 +327,99 @@ class WorkspaceBar(QWidget):
         self.btn_preview.clicked.connect(self.preview.emit)
         lay2.addWidget(self.btn_preview)
 
-        # 导入 / 导出已挪到第一行「删除工作区」旁边（2026-11-30 用户要求）。
-        # 第二行只留资金分配，腾出的宽度让「分配预览」不再贴边被裁。
+        # 导入 / 导出 / 打开 / 保存现在都在第一行那个「工作区管理」菜单里
+        # （2026-12-14 收进去的，原来是四个平铺按钮）。第二行只留资金分配。
         lay2.addStretch(1)
 
     # ---- 读写 ----
+    def _build_manage_menu(self, menu: QMenu) -> None:
+        """「工作区管理」里的六项。
+
+        顺序按**使用频率 + 危险程度**排：常点的打开/保存在上，改结构（改名、
+        删除）压在最下面，中间用分隔线切开 —— 菜单里点错「删除」比点错
+        「打开」贵得多，不隔开迟早出事。
+
+        `QAction` 的浅色文字由全局 QSS 管，这里只管动作名和说明
+        （`setToolTipsVisible` 打开之后，悬停能看到每个动作「和旁边那个
+        有什么不一样」，这正是当初四个按钮平铺时最大的困惑）。
+        """
+        menu.setToolTipsVisible(True)
+
+        def _add(text: str, tip: str, sig) -> None:
+            act = QAction(text, menu)
+            act.setToolTip(tip)
+            act.triggered.connect(sig.emit)
+            menu.addAction(act)
+
+        # 「打开工作区」是**子菜单**：上面列已关闭的那些（点一个就回到页签里），
+        # 下面一条「从文件打开…」（原来的 .cqw 导入并切过去）。
+        # 为什么不做成两个平级菜单项：「打开工作区」这个词本身就同时指这两件事，
+        # 拆成「打开已关闭的」和「打开文件」反而没人知道该点哪个。
+        self.menu_open = menu.addMenu("打开工作区")
+        self.menu_open.setToolTipsVisible(True)
+        self.menu_open.setToolTip(
+            "重新打开已关闭的工作区（配置在本地，成员与本金都在），\n"
+            "或者从 .cqw 文件打开一个工作区。")
+        self.menu_open.aboutToShow.connect(self._fill_open_menu)
+        self._fill_open_menu()          # 先填一次，自检/截图时不用等 aboutToShow
+
+        _add("保存当前工作区…",
+             "只把**当前分页**存成 .cqw（连同它引用的策略与自定义因子）。\n"
+             "用来单独备份一套配资方案；要整机迁移请用「导出全部工作区」。",
+             self.save_workspace)
+        menu.addSeparator()
+        _add("导入工作区…",
+             "把 .cqw 里的工作区**合并**进本地，页签停在原处不动。\n"
+             "同 id 的会被包里的版本覆盖。",
+             self.import_workspace)
+        _add("导出全部工作区…",
+             "把所有分页（含已关闭的）存成一份 .cqw。换机器 / 重装系统前用这个 ——\n"
+             "只导当前分页的话，另一台机器上就不是原来那个组合了\n"
+             "（运行是跨工作区按账户合并的）。",
+             self.export_workspace)
+        menu.addSeparator()
+        _add("关闭工作区",
+             "把这个分页从**页签列表**里收起来：页签消失、策略顺带停掉，\n"
+             "但配置留在本地 —— 「打开工作区」里还能把它放回来。\n"
+             "要连配置一起删，用下面的「删除工作区」。",
+             self.close_workspace)
+        menu.addSeparator()
+        _add("改名…", "只改这个分页的名字，成员和资金分配都不动。", self.rename)
+        _add("删除工作区…",
+             "删掉当前分页。策略本身还在策略池里，别的分页不受影响；\n"
+             "被别的分页也不再引用的策略会退回策略库。", self.remove)
+
+    def _fill_open_menu(self) -> None:
+        """「打开工作区」子菜单的内容：已关闭的分页 + 从文件打开。"""
+        m = getattr(self, "menu_open", None)
+        if m is None:
+            return
+        m.clear()
+        closed = list(getattr(self, "_closed", []))
+        if closed:
+            for wid, name in closed:
+                act = QAction(str(name or "未命名"), m)
+                act.setToolTip("重新打开这个工作区（成员、本金、分配方式都在）")
+                # 默认参数把 wid 绑死在这一次循环上：直接闭包的话，
+                # 所有菜单项都会指向最后一个 id（Qt 里这个坑很经典）
+                act.triggered.connect(
+                    lambda _checked=False, w=str(wid): self.reopen_workspace.emit(w))
+                m.addAction(act)
+        else:
+            act = QAction("（没有已关闭的工作区）", m)
+            act.setEnabled(False)
+            m.addAction(act)
+        m.addSeparator()
+        f = QAction("从文件打开…", m)
+        f.setToolTip("选一个 .cqw：载入并把页签切到包里那个工作区")
+        f.triggered.connect(self.open_workspace.emit)
+        m.addAction(f)
+
+    def set_closed(self, items: list) -> None:
+        """`[(工作区 id, 名字)]`：已关闭的那些，供「打开工作区」子菜单列出来。"""
+        self._closed = [(str(a), str(b)) for a, b in (items or [])]
+        self._fill_open_menu()
+
     def set_workspaces(self, names: list[str], index: int) -> None:
         """重建页签。**用 blockSignals 挡住 currentChanged**，否则重建一次
         就会把「当前工作区」改掉，用户切页回来发现停在别处。"""
