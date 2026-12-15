@@ -3209,16 +3209,21 @@ def _run() -> tuple[bool, list[str]]:
         if any(k in _st for k in ("pos", "sig", "pnl")):
             raise RuntimeError("旧状态字段没迁走")
 
-        # 每账户专用表（2026-12-15）：快期模拟 ← tqwatch；Simnow091438 ← tbwatch
-        # 「期货量化波段」；融航zxqhmn01 ← tbwatch「期货量化波段持仓(基本面选品种)」。
-        # 链接 / 字段 ID 串表就会把别的账户的持仓写花，按已知尾巴钉住。
+        # 每账户专用表（2026-12-15）：共 4 个账户 —— Simnow091435 ← 原先的
+        # 「期货量化截面对冲（HL-cross）」三张表；快期模拟 ← tqwatch；
+        # Simnow091438 ← tbwatch「期货量化波段」；融航zxqhmn01 ← tbwatch
+        # 「期货量化波段持仓(基本面选品种)」。链接 / 字段 ID 串表就会把别的
+        # 账户的持仓写花，按已知尾巴钉住。
         import json as _json
         _am = S.DEFAULT_CONFIG["account_sheets"]
         _tails = {
+            "Simnow091435": ("Ujb7Uzd0cv3o", "fPlXXv", "fWw96R", "prefix"),
             "快期模拟": ("3DI9nHaark22V1sDqY", "fPlXXv", "fWw96R", "prefix"),
             "Simnow091438": ("UuMNQtaliNx3bhk83x", "fPlXXv", "fWw96R", "suffix"),
             "融航zxqhmn01": ("iIIqQQXtdUPTtk9iAG", "fnC7XN", "fahkV3", "suffix"),
         }
+        if set(_am) != set(_tails):
+            raise RuntimeError(f"账户专用表应正好 4 个账号，实际：{sorted(_am)}")
         for _nm, (_tail, _hp, _dp, _sty) in _tails.items():
             _ent = _am.get(_nm) or {}
             if not str((_ent.get("positions") or {}).get("url") or "").endswith(_tail):
@@ -3228,15 +3233,27 @@ def _run() -> tuple[bool, list[str]]:
                 raise RuntimeError(f"{_nm} 的持仓盈亏字段 ID 串表了：{_pf}")
             if _ent.get("symbol_style") != _sty:
                 raise RuntimeError(f"{_nm} 的 symbol_style 应为 {_sty}")
+        # Simnow091435 的三张表必须和顶层默认（HL-cross 截面对冲）逐字一致
+        for _key in ("positions", "signal", "pnl"):
+            _u1 = ((_am.get("Simnow091435") or {}).get(_key) or {}).get("url")
+            _u2 = ((S.DEFAULT_CONFIG.get(_key)) or {}).get("url")
+            if not _u1 or _u1 != _u2:
+                raise RuntimeError(
+                    f"Simnow091435 的 {_key} 表链接和顶层 HL-cross 默认不一致")
         _full = S._normalize(_json.loads(_json.dumps(S.DEFAULT_CONFIG)))
-        _full["accounts"] = ["融航zxqhmn01", "Simnow091435"]
+        _full["accounts"] = ["融航zxqhmn01", "Simnow091435", "天勤18051802657"]
         _e1 = S.effective_config(_full, "融航zxqhmn01")
         _e2 = S.effective_config(_full, "Simnow091435")
+        _e3 = S.effective_config(_full, "天勤18051802657")
         if (_e1["positions"]["fields"].get("hold_pnl") != "fnC7XN"
                 or _e1["symbol_style"] != "suffix"):
             raise RuntimeError("effective_config 没换上账户专用表")
         if (_e2["positions"]["fields"].get("hold_pnl") != "fPlXXv"
-                or _e2["symbol_style"] != "prefix"):
+                or _e2["symbol_style"] != "prefix"
+                or _e2.get("strategy_label") != "HL-cross"):
+            raise RuntimeError("Simnow091435 没走回截面对冲（HL-cross）三张表")
+        if (_e3["positions"]["fields"].get("hold_pnl") != "fPlXXv"
+                or _e3["symbol_style"] != "prefix"):
             raise RuntimeError("没配账户表的账户该走顶层默认（HL-cross）")
 
         # tbwatch 表里的合约写法是 `rb2701.SHFE`（不是 ChanQuant 默认的

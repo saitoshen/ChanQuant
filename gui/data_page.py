@@ -905,7 +905,14 @@ class _SmartSheetDialog(QDialog):
             for name in names:
                 cb = QCheckBox(name)
                 cb.setChecked(name in chosen)
-                cb.setToolTip(f"勾上后每轮把「{name}」的持仓 / 成交 / 盈亏推到智能表格")
+                tip = f"勾上后每轮把「{name}」的持仓 / 成交 / 盈亏推到智能表格"
+                # 这个账户实际推到哪三张表（4 个账户各有自己一段配置；
+                # Simnow091435 恢复为原先的截面对冲 HL-cross 三张表）
+                _ent = smartsheet.account_entry(cfg, name) or {}
+                _what = str(_ent.get("_comment") or "").strip()
+                tip += ("\n表格：" + _what) if _what else (
+                    "\n表格：顶层默认（HL-cross 截面对冲）")
+                cb.setToolTip(tip)
                 cb.toggled.connect(
                     lambda on, n=name: page._set_sheet_account(n, on))
                 bl.addWidget(cb)

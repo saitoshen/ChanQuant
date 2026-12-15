@@ -733,10 +733,11 @@ def _chapter_data() -> str:
         _p("推的是实盘持仓、逐笔成交、当日盈亏三张表。数据来自<b>交易页已经连着的那条会话</b>，"
            "不会另开一条 CTP 登录（同一投资者只让先来的会话查持仓与资金）。"),
         _p("<b>每个账户推自己的三张表</b>（链接与字段在 smartsheet.json 的 "
-           "<code>account_sheets</code> 里，从 tqwatch / tbwatch 拷来）：快期模拟 → "
-           "快期模拟那三张；Simnow091438 → tbwatch「期货量化波段」系列；"
-           "融航zxqhmn01 → tbwatch「期货量化波段持仓(基本面选品种)」系列；"
-           "其他账户（如 Simnow091435）走顶层默认的 HL-cross 三张表。"
+           "<code>account_sheets</code> 里，共 4 个账户：Simnow091435 → 原来的 "
+           "HL-cross「截面对冲」三张表；快期模拟 → 快期模拟那三张；"
+           "Simnow091438 → tbwatch「期货量化波段」系列；"
+           "融航zxqhmn01 → tbwatch「期货量化波段持仓(基本面选品种)」系列）；"
+           "没列出的账户（如天勤 / 中信测评）走顶层默认的 HL-cross 三张表。"
            "tbwatch 表的合约写法是 <code>rb2701.SHFE</code>，程序会按账户自动对齐；"
            "「策略」列优先写 ChanQuant 下单时记的策略名，查不到才用配置的标签。"),
         _p("<b>汇总表的当日盈亏</b>用的是交易页账户表的「当日盈亏（按结算）」："

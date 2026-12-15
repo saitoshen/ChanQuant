@@ -57,17 +57,53 @@ SIGNAL_LABEL = {
 
 #: 账户专用的三张表（2026-12-15 用户要求）：链接与字段 ID 直接取自对应 watch
 #: 程序，但按 ChanQuant 自己的 `smartsheet.json` 形状存（每张表 `url` + `fields`）。
+#:   · Simnow091435  ← 原先单账户时的「期货量化截面对冲（HL-cross）」三张表
+#:                     （与顶层 positions/signal/pnl 同一份，显式列出来保证设置里
+#:                     4 个账号各有自己的一段）
 #:   · 快期模拟      ← tqwatch `config/tq_position_webhook.json`
 #:   · Simnow091438  ← tbwatch「期货量化波段」系列（`tb_position_webhook.json`
 #:                     账户 66114616 那三张表）
 #:   · 融航zxqhmn01  ← tbwatch「期货量化波段持仓(基本面选品种)」系列（同文件
 #:                     账户 moni11806123 那三张表）
-#: 没列在这里的账户（如 Simnow091435）走顶层 `positions` / `signal` / `pnl`
-#: （默认是「期货量化截面对冲（HL-cross）」那三张表）。
+#: 没列在这里的账户（如天勤 / 中信测评）走顶层 `positions` / `signal` / `pnl`
+#: （默认也是「期货量化截面对冲（HL-cross）」那三张表）。
 #:
 #: `symbol_style`：表格里的合约写法。`prefix` = `SHFE.rb2701`（天勤 / ChanQuant
 #: 默认）；`suffix` = `rb2701.SHFE`（tbwatch 的写法，原样保留代码大小写）。
 DEFAULT_ACCOUNT_SHEETS = {
+    "Simnow091435": {
+        "_comment": "原先单账户时的『期货量化截面对冲（HL-cross）』三张表（恢复，2026-12-15）",
+        "strategy_label": "HL-cross",
+        "symbol_style": "prefix",
+        "positions": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "5Jfvax0tFuISGfIZUeBXEgUHtEHxJvTUkZWpv7zts7gIMI"
+                "TQoYSrODmDJJO3azHtpG2bCifpeTexVTeye6CmuXTPcbQQ"
+                "5UAbUjb7Uzd0cv3o"),
+            "fields": {"symbol": "fkPHMx", "side": "foWm2j",
+                       "volume": "fVhX1A", "hold_pnl": "fPlXXv",
+                       "day_pnl": "fWw96R"},
+        },
+        "signal": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "7PzHFmpR2cM71w8PRYQpBbjp7AClKj3cRLiZ0HSwbkvQQ"
+                "dMri39lTj5oXSz5YN1amj0yLG5KeMafV5wvU6Nr14pDhTr"
+                "3YeWKtytKvct6GDf9"),
+            "fields": {"symbol": "fbMaei", "time": "fnjDxd", "side": "fSd5DV",
+                       "volume": "fjupic", "price": "fZWRiS",
+                       "strategy": "f71aTw"},
+        },
+        "pnl": {
+            "url": (
+                "https://qyapi.weixin.qq.com/cgi-bin/wedoc/smartsheet/webhook?key="
+                "JdCinKPMzsxDdlW7UUgSySdCM7mUbQxP46l59gDC8U1YQA"
+                "uPv4T12H3TNy1V6d4bwS7gMB76r0CLio4ZgnJDK8MOq25Y"
+                "7qVN6CnsVaik8Gp"),
+            "fields": {"date": "fKP88S", "total": "f4STVh"},
+        },
+    },
     "快期模拟": {
         "_comment": "tqwatch（config/tq_position_webhook.json）的快期模拟三张表",
         "strategy_label": "快期模拟",
@@ -174,8 +210,9 @@ DEFAULT_ACCOUNT_SHEETS = {
 DEFAULT_CONFIG = {
     "_comment": "企业微信智能表格。字段 ID 必须是 fkPHMx 这种，不能写中文标题；"
                 "三张表都可以留空（跳过）。由「数据管理 → 企业微信智能表格」维护。"
-                "account_sheets 里是各账户专用的三张表（快期模拟 / Simnow091438 / "
-                "融航zxqhmn01），没列的账户走顶层 positions/signal/pnl。",
+                "account_sheets 里是各账户专用的三张表（Simnow091435 截面对冲 / "
+                "快期模拟 / Simnow091438 / 融航zxqhmn01），没列的账户走顶层 "
+                "positions/signal/pnl。",
     "enabled": False,
     "account": "",              # 旧版单账户字段（兼容读取；新逻辑看 accounts）
     "accounts": [],             # 勾选推送的账户名列表（2026-12-15 多账户）
