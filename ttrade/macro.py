@@ -572,7 +572,14 @@ def fetch(code: str, api=None) -> pd.Series:
                 from . import macro_nyfed as _NF
 
                 if code == "us_fed_target":
-                    s = _NF.fetch_recent(2)
+                    # 2026-12-15：先走 FRED 长历史（2000 起，DFEDTAR + 区间中值），
+                    # FRED 不通再退回纽约联储（只有 2020 起 / 近期 2 年）
+                    try:
+                        s = _NF.fetch_target_history()
+                    except Exception:        # noqa: BLE001
+                        s = pd.Series(dtype=float)
+                    if s is None or not len(s):
+                        s = _NF.fetch_recent(2)
                 else:
                     d = _NF.fetch(start=None)
                     s = (d["effr"].astype(float) if not d.empty
@@ -762,6 +769,101 @@ def update(api=None, codes: list[str] | None = None,
     return stats
 
 
+#: 日常增量只拉近两年、历史需要单独补齐的三条（2026-12-15 用户截图反馈）
+BACKFILL_CODES = ("us_fed_target", "us_real5", "us_real30")
+
+
+def backfill_history(codes: tuple[str, ...] | None = None, progress=None) -> dict:
+    """一次性把几条宏观序列的历史补全（整条替换入库）。
+
+    🔴 为什么需要单独补（2026-12-15 用户：「美联储目标利率，美债实际5年利率和
+    30年利率……数据太短，需要从网站上面获取更长时间数据，比如从 2010 年或者
+    2000 年到现在」）：
+
+      · `us_fed_target`：日常 `fetch()` 原先只拉纽约联储 `fetch_recent(2)`
+        ⇒ 库里只有 2024-12 起。现在走 FRED 官方序列（`DFEDTAR` + 2008-12-16 后
+        `DFEDTARU/DFEDTARL` 中值），从 2000-01-01 起，和纽约联储重叠段逐日一致；
+      · `us_real5` / `us_real30`：日常只拉财政部最近 2 年（库里只有 2025 起）。
+        按年拉全史：5Y 自 2003-01-02（财政部实际收益率曲线数据集起点），
+        30Y 自 2010-02-22（30Y TIPS 复发行）；
+      · 顺带重算派生 `us_real10_5` / `us_real30_10`（原来只有 2025-11 起），
+        与库里早已全史的 `us_real10` 对齐。
+
+    只替换这几条 code，其它宏观序列不动。
+    """
+    want = tuple(codes or BACKFILL_CODES)
+    out: dict[str, pd.Series] = {}
+
+    if "us_fed_target" in want:
+        if progress is not None:
+            progress(0, 1, "宏观补历史：美联储目标利率（FRED 2000 起）…")
+        from . import macro_nyfed as _NF
+
+        out["us_fed_target"] = _NF.fetch_target_history()
+
+    if "us_real5" in want or "us_real30" in want:
+        from . import macro_treasury as _MT
+
+        if "us_real5" in want:
+            if progress is not None:
+                progress(0, 1, "宏观补历史：美债实际 5 年（财政部 2003 起）…")
+            out["us_real5"] = _MT.fetch_real("5Y", start_year=_MT.START_YEAR)
+        if "us_real30" in want:
+            if progress is not None:
+                progress(0, 1, "宏观补历史：美债实际 30 年（财政部 2010 起）…")
+            out["us_real30"] = _MT.fetch_real("30Y", start_year=2010)
+
+    # 派生序列：和库里 us_real10（自 2003 起全史）按自然日对齐后相减
+    r10 = series("us_real10")
+    for code in ("us_real5", "us_real30"):
+        if code not in want:
+            continue
+        s = out.get(code)
+        if s is None or not len(s):
+            s = series(code)
+        out[code] = s
+    if len(r10):
+        r5, r30 = out.get("us_real5"), out.get("us_real30")
+        if r5 is not None and len(r5):
+            j = pd.concat([r5.rename("a"), r10.rename("b")], axis=1).dropna()
+            if len(j):
+                out["us_real10_5"] = (j["b"] - j["a"]).sort_index()
+        if r30 is not None and len(r30):
+            j = pd.concat([r10.rename("a"), r30.rename("b")], axis=1).dropna()
+            if len(j):
+                out["us_real30_10"] = (j["b"] - j["a"]).sort_index()
+
+    info: dict[str, dict] = {}
+    with _connect() as con:
+        upsert_meta(con)
+        for code, s in out.items():
+            if s is None:
+                s = pd.Series(dtype=float)
+            s = s.dropna().sort_index()
+            s = s[~s.index.duplicated(keep="last")]
+            if not len(s):
+                info[code] = {"rows": 0, "first": None, "last": None}
+                continue
+            con.execute("DELETE FROM macro_series WHERE code = ?", [code])
+            df = pd.DataFrame({
+                "code": code,
+                "dt": [d.date() if hasattr(d, "date") else d
+                       for d in pd.DatetimeIndex(s.index)],
+                "value": s.to_numpy(dtype=float),
+            })
+            _insert(con, "macro_series", df)
+            info[code] = {"rows": int(len(df)),
+                          "first": str(df["dt"].iloc[0]),
+                          "last": str(df["dt"].iloc[-1])}
+        con.execute(
+            "INSERT OR REPLACE INTO edb_meta_kv VALUES ('macro_last_update', ?)",
+            [pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")],
+        )
+    if progress is not None:
+        progress(1, 1, "宏观补历史完成")
+    return info
+
+
 # ------------------------------------------------------------------ 读取
 def load(codes: list[str] | None = None, wide: bool = True,
          start=None, end=None) -> pd.DataFrame:
@@ -887,3 +989,15 @@ def coverage() -> pd.DataFrame:
         rows.append({"code": code, "name": name, "freq": freq,
                      "n": n, "first": a, "last": b})
     return pd.DataFrame(rows)
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    if "--backfill" in sys.argv:
+        print(json.dumps(backfill_history(), ensure_ascii=False, indent=2))
+    else:
+        print("用法：python -m ttrade.macro --backfill"
+              "   （补齐美联储目标利率 / 美债实际 5Y、30Y 历史）")
+

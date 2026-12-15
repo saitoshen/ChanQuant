@@ -69,6 +69,69 @@ def _fetch_range(start: date, end: date) -> list[dict]:
     return list(d.get("refRates") or [])
 
 
+def _fred_series(series_id: str) -> pd.Series:
+    """拉 FRED 的 `fredgraph.csv`（免 key，返回 `observation_date,值` 两列）。"""
+    import io
+
+    from .macro_treasury import _get
+
+    # ⚠️ 2026-12-15 实测：带 Chrome UA 走 FRED 会 ReadTimeout（90 秒都回不来），
+    # 换简单的 curl UA 9 秒就拿到 —— 别用 `macro_treasury.UA` 那个浏览器 UA。
+    txt = _get("https://fred.stlouisfed.org/graph/fredgraph.csv?id=" + series_id,
+               timeout=60, headers={"User-Agent": "curl/8.5.0", "Accept": "*/*"})
+    if not txt:
+        return pd.Series(dtype=float)
+    df = pd.read_csv(io.StringIO(txt))
+    if len(df.columns) < 2:
+        return pd.Series(dtype=float)
+    df = df.iloc[:, :2]
+    df.columns = ["dt", "v"]
+    dt = pd.to_datetime(df["dt"], errors="coerce")
+    v = pd.to_numeric(df["v"], errors="coerce")
+    keep = dt.notna() & v.notna()
+    s = pd.Series(v[keep].to_numpy(dtype=float),
+                  index=pd.DatetimeIndex(dt[keep])).sort_index()
+    return s[~s.index.duplicated(keep="last")]
+
+
+#: 目标利率长历史的起点（用户 2026-12-15：「比如从2010年或者2000年到现在」）。
+TARGET_HISTORY_START = date(2000, 1, 1)
+
+
+def fetch_target_history(start: date | None = None,
+                         end: date | None = None) -> pd.Series:
+    """美联储目标利率（区间中值）长历史：2000 起，来自 FRED 官方序列。
+
+    为什么拼两段（两者在 2008-12-16 无缝衔接）：
+      · 2008-12-15 及以前：`DFEDTAR`（单一目标利率，FRED 从 1982-09 就有）；
+      · 2008-12-16 起：目标改为区间，取 `DFEDTARU`（上限）与 `DFEDTARL`（下限）
+        的中值 —— 口径与纽约联储 `targetRateFrom/To` 的中值完全一致
+        （2024-12-06 ~ 2026-12-11 与库里纽约联储那 505 天逐日比对，最大差 0.0000）。
+
+    纽约联储这个接口本身最早只到 2020-01；更早的历史只能从 FRED 取。
+    2026-12-15 实测 `fredgraph.csv` 直连可用（之前文档里记的「连不上」已不成立）；
+    失败时抛 `RuntimeError`，由调用方回退到纽约联储近期数据。
+    """
+    old = _fred_series("DFEDTAR")
+    up = _fred_series("DFEDTARU")
+    lo = _fred_series("DFEDTARL")
+    parts = []
+    if len(old):
+        parts.append(old)
+    if len(up) and len(lo):
+        j = pd.concat([up.rename("u"), lo.rename("l")], axis=1).dropna()
+        if len(j):
+            parts.append(((j["u"] + j["l"]) / 2.0).rename("mid"))
+    if not parts:
+        raise RuntimeError("FRED 目标利率序列为空（DFEDTAR/DFEDTARU/DFEDTARL）")
+    s = pd.concat(parts).sort_index()
+    s = s[~s.index.duplicated(keep="last")]
+    s = s[s.index >= pd.Timestamp(start or TARGET_HISTORY_START)]
+    if end is not None:
+        s = s[s.index <= pd.Timestamp(end)]
+    return s.astype(float)
+
+
 def fetch(start: date | None = None, end: date | None = None) -> pd.DataFrame:
     """取 EFFR 与目标区间，返回按日期升序的 DataFrame。
 

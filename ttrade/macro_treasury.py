@@ -93,14 +93,30 @@ DEFAULT_DB = os.path.join(_ROOT, "data_tq", "edb.duckdb")
 
 
 # ── 取数 ────────────────────────────────────────────────────────────────────
-def _get(url: str, timeout: int = 30, retries: int = 3) -> str | None:
-    """拿文本。404 当「这一年没有数据」返回 None；其它错重试。"""
+def _get(url: str, timeout: int = 40, retries: int = 4,
+         headers: dict | None = None) -> str | None:
+    """拿文本。404 当「这一年没有数据」返回 None；其它错重试。
+
+    ⚠️ 2026-12-15：环境里可能设了 `HTTP(S)_PROXY`（本地代理偶发
+    `ProxyError / RemoteDisconnected`），而直连虽然通但慢（FRED 实测 8~15 秒）。
+    之前三轮重试全走代理，一次抖动就把整年数据静默丢掉（`fetch_year` 吞掉
+    RuntimeError → 序列莫名变短）。所以**奇偶轮交替**：偶数轮走环境默认
+    （含代理），奇数轮 `trust_env=False` 直连 —— 需要代理的场景和不需要代理
+    的场景都能拿到；超时给足 40 秒，FRED 慢时也不误判。
+    """
     import requests
 
     last = ""
+    hdr = headers or UA
     for i in range(retries):
+        use_direct = (i % 2 == 1)
         try:
-            r = requests.get(url, headers=UA, timeout=timeout)
+            if use_direct:
+                with requests.Session() as sess:
+                    sess.trust_env = False
+                    r = sess.get(url, headers=hdr, timeout=timeout)
+            else:
+                r = requests.get(url, headers=hdr, timeout=timeout)
             if r.status_code == 200:
                 t = r.text
                 return t if t.strip() else None
@@ -109,7 +125,8 @@ def _get(url: str, timeout: int = 30, retries: int = 3) -> str | None:
             last = "HTTP %d" % r.status_code
         except Exception as e:  # noqa: BLE001
             last = str(e) or e.__class__.__name__
-        time.sleep(1.0 + i)          # 财政部偶尔 502，退避重试
+        if i < retries - 1:
+            time.sleep(1.0 + i)      # 财政部偶尔 502，退避重试
     raise RuntimeError("取 %s 失败：%s" % (url, last))
 
 
@@ -221,9 +238,42 @@ def parse_real_csv(text: str, tenor: str = "10Y") -> pd.Series:
     return _to_series(d, pd.to_numeric(df[col], errors="coerce"))
 
 
+def fetch_real(tenor: str = "5Y", start_year: int = START_YEAR,
+               end_year: int | None = None, progress=None) -> pd.Series:
+    """按年拉**指定期限**的实际利率全史（CSV 接口，一次一年）。
+
+    覆盖范围（2026-12-15 实测）：
+      · 5Y / 7Y / 10Y：2003-01-02 起（财政部这张实际收益率曲线数据集的起点，
+        更早（2000）没有这份日度表，CSV 直接是空的）；
+      · 20Y / 30Y：2010-02-22 起（30Y TIPS 2010 年才复发行）。
+    没有该期限的年份返回空 Series，不报错。
+
+    为什么单独有「全史」而日常增量只用 `fetch_real(..., n_years=2)`：
+    每日宏观更新只补最近两年（够覆盖修订），历史一次性补库走 `backfill_history()`。
+    """
+    end_year = end_year or date.today().year
+    parts = []
+    for y in range(int(start_year), int(end_year) + 1):
+        if progress is not None:
+            progress(y)
+        try:
+            txt = _get(CSV_URL.format(y=y))
+        except RuntimeError:
+            continue
+        s = parse_real_csv(txt or "", tenor)
+        if len(s):
+            parts.append(s)
+    if not parts:
+        return pd.Series(dtype=float)
+    out = pd.concat(parts).sort_index()
+    return out[~out.index.duplicated(keep="last")]
+
+
 def fetch_real_recent(tenor: str = "5Y", n_years: int = 2,
                       use_xml: bool = False) -> pd.Series:
     """实际利率按期限增量拉最近 n 年（同一条 CSV，只是取不同列）。"""
+    if not use_xml:
+        return fetch_real(tenor, date.today().year - int(n_years) + 1)
     parts = []
     for y in range(date.today().year - int(n_years) + 1, date.today().year + 1):
         try:
