@@ -17712,6 +17712,78 @@ def _run() -> tuple[bool, list[str]]:
 
     check("账户定时登录 / 登出（夜盘 20:55→02:35、日盘 08:55→15:20）", _account_timer)
 
+    def _night_start_switch_prefetch():
+        """夜盘定时「启动全部」之前先刷一次主力切换表（2026-12-16 用户）。
+
+        15:30 那条盘后日程刷的是日盘口径，21:00 才生效的换月（天勤主力映射
+        傍晚才更新）进不了表 ⇒ 20:55 自动启动的策略拿旧合约复权因子算信号
+        和盈亏。夜盘场次要先借已有天勤会话 `update_switch(force=True)`，
+        新增换月再 `refresh_all()` 重刷库内 adj_factor，然后才启动全部；
+        拿不到会话 / 超时也必须启动，不能让整晚策略停在网络请求上。
+        """
+        import inspect as _insp
+
+        import gui.app as GA
+        import gui.trade_page as TP
+        from ttrade import tqfetch as TQ
+
+        upd, refr, calls = TQ.update_switch, TQ.refresh_all, {}
+
+        def fake_update(api, pairs, **kw):
+            calls["api"], calls["pairs"], calls["kw"] = api, list(pairs), dict(kw)
+            return {"added": 2, "touched": 1, "skipped": 0, "empty": [],
+                    "failed": []}
+
+        def fake_refresh(pairs, on_msg=None):
+            calls["refresh"] = list(pairs)
+            return (1, 3)
+
+        try:
+            TQ.update_switch, TQ.refresh_all = fake_update, fake_refresh
+            got, err = [], []
+            w = GA.SwitchFetchWorker(object(), [("JM", "DCE")])
+            w.done.connect(got.append)
+            w.failed.connect(err.append)
+            w.run()
+            if err or len(got) != 1:
+                raise RuntimeError(f"worker 没正常完成：{err} / {got}")
+            if calls.get("kw", {}).get("force") is not True:
+                raise RuntimeError(f"切换表没强制真刷：{calls.get('kw')}")
+            if calls.get("pairs") != [("JM", "DCE")] or calls.get("refresh") != [
+                    ("JM", "DCE")]:
+                raise RuntimeError("新增换月后没按同一组品种重刷复权因子")
+            if int(got[0].get("refreshed") or 0) != 3:
+                raise RuntimeError(f"重刷数没写进结果：{got[0]}")
+            # 无新换月时不能白白重刷整库
+            calls.clear()
+            TQ.update_switch = lambda api, pairs, **kw: {"added": 0, "skipped": 1}
+            got.clear()
+            w2 = GA.SwitchFetchWorker(object(), [("JM", "DCE")])
+            w2.done.connect(got.append)
+            w2.run()
+            if "refresh" in calls or not got:
+                raise RuntimeError("切换表没有新增换月时不该重刷复权因子")
+        finally:
+            TQ.update_switch, TQ.refresh_all = upd, refr
+
+        # 接线：定时信号必须走带预刷的槽；夜盘标记只能由夜盘登录写
+        src = _insp.getsource(GA.MainWindow._build_ui)
+        if "start_all_requested.connect(self._on_scheduled_start_all)" not in src:
+            raise RuntimeError("定时启动全部没接到夜盘预刷入口")
+        slot = _insp.getsource(GA.MainWindow._on_scheduled_start_all)
+        for token in ("夜盘", "SwitchFetchWorker", "singleShot", "live_api"):
+            if token not in slot:
+                raise RuntimeError(f"预刷槽少了 {token}")
+        tick = _insp.getsource(TP.TradePage._acc_tick)
+        if "_acc_start_session" not in tick or 'label == "夜盘"' not in tick:
+            raise RuntimeError("定时登录没给夜盘场次打预刷标记")
+        if "_start_all()" not in _insp.getsource(GA.MainWindow._start_all_now):
+            raise RuntimeError("预刷完成后没进组合页的启动全部")
+        return ("夜盘定时启动前强制刷切换表（force=True）/ 有新换月才重刷因子 / "
+                "无会话超时也照常启动 / 日盘场次不受影响")
+
+    check("夜盘定时启动全部前先刷主力切换表", _night_start_switch_prefetch)
+
     check("逐账户登录 / 登出（一条会话一个账户）", _per_account_sessions)
 
     def _tl0_naming():

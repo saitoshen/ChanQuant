@@ -868,6 +868,10 @@ class TradePage(QWidget):
         # 定时登录是异步的：发出 connect_requested 时账户还没连上。等 `started`
         # 真的到了再启策略，这个标志就是「这一场登录之后要补一次启动全部」。
         self._acc_start_all_pending = False
+        #: 这一批定时登录属于哪个场次（"夜盘" / "日盘" / ""）。夜盘启动时
+        #: 主窗口会先刷一次主力切换表再「启动全部」（夜盘 21:00 才生效的换月
+        #: 进不了 15:30 那份盘后表，见 `MainWindow._on_scheduled_start_all`）。
+        self._acc_start_session = ""
         #: 这一批的「启动全部」是否已经由 `feed_ready`（天勤就绪）触发过
         self._started_by_feed_ready = False
         self._build()
@@ -2230,6 +2234,7 @@ class TradePage(QWidget):
             # 还停在启动那一刻，新加的账户这一场也会跟着漏登
             self._scan_accounts()
             specs = self._checked_specs()
+            self._acc_start_session = ""       # 上一场遗留的标记先清掉
             if not specs:
                 self.on_log(f"账户定时：{label} {hhmm} 到点，但没有勾选账户，跳过")
                 return
@@ -2243,10 +2248,13 @@ class TradePage(QWidget):
             self.connect_requested.emit((todo, self.cb_feed.currentData() or ""))
             start_all = bool(self._acc_cfg.get("start_all_on_login"))
             self._acc_start_all_pending = start_all
+            # 只有夜盘这一场才需要先刷切换表；日盘（08:55）走原来的直接启动
+            self._acc_start_session = (label if (start_all and label == "夜盘") else "")
             self._started_by_feed_ready = False     # 新一批，重新计
             self.on_log(f"账户定时：{label} {hhmm} 自动登录（{len(todo)} 个账户）"
                         + ("，连接成功后启动全部策略" if start_all else ""))
         else:
+            self._acc_start_session = ""        # 这一场结束了，别留给下一场
             if not self.live.running:
                 return
             # 先停策略、再断账户：反过来那几秒策略仍会对着死会话发单。

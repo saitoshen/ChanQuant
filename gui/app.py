@@ -1651,6 +1651,54 @@ class MultiWorker(QObject):
         self.done.emit((results, named, failed))
 
 
+class SwitchFetchWorker(QObject):
+    """夜盘启动全部之前，借**已有的天勤会话**刷一次主力切换表。
+
+    账户定时 20:55 登录后马上 `启动全部`，而盘后 15:30 那条切换表日程只覆盖到
+    当天日盘 —— 夜盘 21:00 才生效的换月（主力映射当天下午/傍晚才有）进不了表，
+    策略一启动就拿旧合约的复权因子算信号和盈亏（2026-12-16 用户要求提前取一次）。
+
+    只做两件事，不补行情、不新建登录（78 个品种每条单独登录要十几分钟）：
+
+    1. `tqfetch.update_switch(api, pairs, force=True)`：每次都真取，不用「今天算过
+       就跳过」的缓存；`update_switch` 只对表里没有的换月取价，日常几秒。
+    2. 真新增了换月就 `refresh_all()`：库里的 `adj_factor` 是上次写库时的快照，
+       不重刷等于表更新了、历史复权还停在旧口径。
+
+    放在线程里：主线程等一次批量 `query_his_cont_quotes` 会卡住界面。
+    """
+
+    done = Signal(object)              # update_switch 统计 dict（可能带 refreshed）
+    failed = Signal(str)
+
+    def __init__(self, api, pairs: list) -> None:
+        super().__init__()
+        self.api = api
+        self.pairs = list(pairs or [])
+
+    def run(self) -> None:
+        try:
+            from ttrade import tqfetch as TQ
+
+            st = TQ.update_switch(self.api, self.pairs, force=True)
+            if int(st.get("added") or 0):
+                try:
+                    _moved, touched = TQ.refresh_all(self.pairs)
+                    st["refreshed"] = int(touched or 0)
+                except Exception:       # noqa: BLE001 - 表已更新，重刷失败要留话
+                    st["refreshed"] = -1
+            # UI 侧的因子序列有 15 秒短缓存；刷新完立刻作废，别让新表过 15 秒才生效
+            try:
+                from ttrade import tqlive
+
+                tqlive._ROLL_SER.clear()
+            except Exception:           # noqa: BLE001
+                pass
+            self.done.emit(dict(st))
+        except Exception as exc:        # noqa: BLE001
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
 # ------------------------------------------------------------------ 主窗口
 class MainWindow(QMainWindow):
     # 回测算完了：把结论摊成纯文本推给 Agent 页右下角的「运行输出」。
@@ -1665,6 +1713,10 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self._risk_boxes: list = []
+        # 夜盘定时「启动全部」前的切换表预刷（worker / 线程只在那一轮存在）
+        self._switch_worker = None
+        self._switch_thread = None
+        self._switch_prefetch_done = False
         self.setWindowTitle("ChanQuant 禅量 · 静定有界，以智助量化")
         # 自适应屏幕：小屏（如 1536x864）下不超出可视区域
         screen = QApplication.primaryScreen()
@@ -1897,9 +1949,11 @@ class MainWindow(QMainWindow):
         self.trade_page.source_changed.connect(self._on_feed_source_changed)
         # 账户表每行的「登出」：只断开这一个账户，别的会话照跑
         self.trade_page.disconnect_one.connect(self._on_live_stop_one)
-        # 账户定时 → 整批启停策略（2026-11-24）。从交易页直接发信号给组合页，
+        # 账户定时 → 整批启停策略（2026-11-24）。从交易页发信号给主窗口，
         # 不经过账户线程：启停必须在 GUI 主线程里做，否则会撞 Qt 控件。
-        self.trade_page.start_all_requested.connect(self.portfolio_page._start_all)
+        # 夜盘那一场先借天勤会话刷一次主力切换表，再进 `_start_all`（见槽）；
+        # 其余场次和手动点击仍直接启动，不被网络请求拖住。
+        self.trade_page.start_all_requested.connect(self._on_scheduled_start_all)
         self.trade_page.stop_all_requested.connect(self.portfolio_page._stop_all)
         self._wire_live()
         self._wire_study_live()
@@ -8026,6 +8080,103 @@ class MainWindow(QMainWindow):
         if not ex and self.market != "us":
             return None
         return sym, ex
+
+    # ---- 夜盘定时启动：先刷一次主力切换表 ----
+
+    def _on_scheduled_start_all(self) -> None:
+        """账户定时的「启动全部」入口：夜盘先把切换表刷到最新再启策略。
+
+        夜盘 20:55 登录 → 21:00 开盘之间只有几分钟，而盘后 15:30 那条天勤
+        日程刷的是日盘口径；21:00 才换月的品种（主力映射傍晚才更新）在表里
+        还是老合约，策略一启动就用旧复权因子算信号 / 盈亏。这里在启动前
+        **同步等一次**轻量刷新（后台线程，界面不卡），最多等 45 秒 ——
+        拿不到会话 / 超时也要启动，不能让一晚的策略全停在网络请求上。
+        """
+        session = str(getattr(self.trade_page, "_acc_start_session", "") or "")
+        if session != "夜盘":
+            self._start_all_now()
+            return
+        th = getattr(self, "_switch_thread", None)
+        if th is not None and th.isRunning():
+            return                          # 这一批已经发起过（feed_ready + all_ready）
+        api = None
+        try:
+            api = (self.trade_page.live.live_api()
+                   or self.study_live.live_api())
+        except Exception:                   # noqa: BLE001
+            api = None
+        if api is None:
+            self.trade_page.on_log(
+                "夜盘启动前：拿不到天勤会话，跳过切换表预刷，直接启动全部")
+            self._start_all_now()
+            return
+        try:
+            from ttrade import tqstore
+
+            pairs = list(tqstore.switch_symbols() or [])
+        except Exception:                   # noqa: BLE001
+            pairs = []
+        if not pairs:
+            self.trade_page.on_log(
+                "夜盘启动前：切换表品种为空，跳过预刷，直接启动全部")
+            self._start_all_now()
+            return
+        self._switch_prefetch_done = False
+        worker = SwitchFetchWorker(api, pairs)
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.done.connect(self._on_switch_fetched)
+        worker.failed.connect(self._on_switch_fetch_failed)
+        worker.done.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(thread.deleteLater)
+        self._switch_worker, self._switch_thread = worker, thread
+        # 看门狗：网络慢 / 天勤不回也不能拖到开盘之后
+        QTimer.singleShot(45_000, self._on_switch_fetch_timeout)
+        self.trade_page.on_log(
+            f"夜盘启动前：先从已有天勤会话刷一次主力切换表（{len(pairs)} 个品种）")
+        thread.start()
+
+    def _on_switch_fetched(self, st: dict) -> None:
+        st = dict(st or {})
+        added = int(st.get("added") or 0)
+        touched = int(st.get("touched") or 0)
+        note = f"夜盘启动前：切换表已刷新（新增 {added} 次换月 / {touched} 个品种"
+        refreshed = int(st.get("refreshed") or 0)
+        if refreshed > 0:
+            note += f"，已重刷 {refreshed} 个品种周期的复权因子"
+        elif refreshed < 0:
+            note += "，历史复权重刷失败（表已更新，请留意因子口径）"
+        if st.get("failed"):
+            note += f"，{len(st['failed'])} 个品种取价失败"
+        note += "），现在启动全部策略"
+        self._finish_switch_prefetch(note)
+
+    def _on_switch_fetch_failed(self, msg: str) -> None:
+        self._finish_switch_prefetch(
+            f"夜盘启动前：切换表刷新失败（{msg}），按旧表启动全部策略")
+
+    def _on_switch_fetch_timeout(self) -> None:
+        th = getattr(self, "_switch_thread", None)
+        if th is not None and th.isRunning() and not self._switch_prefetch_done:
+            self._finish_switch_prefetch(
+                "夜盘启动前：切换表刷新超时（45 秒），按旧表启动全部策略")
+
+    def _finish_switch_prefetch(self, note: str) -> None:
+        if getattr(self, "_switch_prefetch_done", False):
+            return                          # worker 成功和看门狗可能同时到
+        self._switch_prefetch_done = True
+        self.trade_page.on_log(note)
+        self._start_all_now()
+
+    def _start_all_now(self) -> None:
+        """真正进入组合页「启动全部」（夜盘预刷完成后走这里）。"""
+        try:
+            self.trade_page._acc_start_session = ""
+        except Exception:                   # noqa: BLE001
+            pass
+        self.portfolio_page._start_all()
 
     def _on_trade_connect(self, payload) -> None:
         """从「账户透视和交易」页点「连接」：这是**唯一**会去连柜台的入口。
