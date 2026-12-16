@@ -492,6 +492,12 @@ class TqWorker(QObject):
                         self.progress.emit(0, 0,
                                            f"期权更新失败：{str(exc)[:60]}，继续补行情")
 
+                # 🔴 期权那一步传的是 `sess`，它内部可能 `sess.reset()` 重建会话
+                # （长任务断连保护）。上面的局部 `api` 仍指向已经 close 掉的旧
+                # 对象，后面继续用就会抛 `RuntimeError: Event loop is closed`。
+                # 每个可能重建会话的阶段之后都重新取一次，取不到就自然报错。
+                api = sess.get()
+
                 self.progress.emit(0, 0, "从天勤更新主力切换表…")
                 # **每次都真的去天勤取一遍**（`update_switch`），不是「表空的才补」
                 # —— JD 2026-11-17 从 jd2612 换到 jd2701 就是这么漏掉的：表里停在
@@ -548,6 +554,8 @@ class TqWorker(QObject):
                     def on_note(text: str, lab: str = lab) -> None:
                         self.progress.emit(0, 0, f"{lab}：{text}")
 
+                    # 上一轮 / 期权可能重建过会话，重新取活着的 api
+                    api = sess.get()
                     g = TQ.write_main_many(
                         api, pairs, per, 0,
                         on_row=lambda k, r, f, lab=lab: on_row(k, r, f, lab),
@@ -580,6 +588,8 @@ class TqWorker(QObject):
                                 i, len(pairs),
                                 f"真实合约 {lab} {i}/{len(pairs)}　{sym}_{ex}…")
                             try:
+                                # 上一个周期可能触发过断线重建，重新取活着的 api
+                                api = sess.get()
                                 r = TQ.write_contracts(api, sym, ex, per, 0,
                                                        days=self.contract_days or self.days,
                                                        cancel=lambda: self._cancel)

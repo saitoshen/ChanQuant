@@ -393,6 +393,36 @@ def _run() -> tuple[bool, list[str]]:
 
     check("天勤会话关闭不残留 pending 任务", _session_close_drains_loop)
 
+    def _tq_worker_reacquire_api():
+        """期权可能重建 Session，后续下载必须重新取活着的 api。
+
+        用户现场：定时任务日志打到「切换表 ZN_SHFE」后整轮失败
+        `RuntimeError: Event loop is closed`。根因是 `OPT.update(sess)` 内部
+        会 `sess.reset()`，而 worker 局部的 `api` 还是旧对象。这里钉住源码里
+        期权之后、主连 / 真实合约之前都重新 `sess.get()`。
+        """
+        import inspect
+
+        from gui import data_page as DP
+
+        src = inspect.getsource(DP.TqWorker.run)
+        pos = src.find("OPT.update(")
+        if pos < 0:
+            return "未启用期权分支（可选）"
+        if src.find("api = sess.get()", pos) < 0:
+            raise RuntimeError("期权重建会话后没有重新取 api")
+        for marker in ("TQ.write_main_many(", "TQ.write_contracts("):
+            at = src.find(marker)
+            if at < 0:
+                continue
+            # 允许紧挨着重取，也允许在更外层重取；只要求 marker 之前不远处有
+            head = src[max(0, at - 300):at]
+            if "sess.get()" not in head:
+                raise RuntimeError(f"{marker} 之前没有重新取 api")
+        return "期权重建会话后、主连/合约下载前都会重新取活着的 api"
+
+    check("下载 worker 不复用已关闭的 api", _tq_worker_reacquire_api)
+
     def _tq_source():
         """轻量库 / 完整库的判定与容错。
 
