@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from datetime import date, datetime, timedelta
 
@@ -81,6 +82,11 @@ def wait_maintenance() -> None:
     time.sleep(secs)
 
 
+#: 多个下载 worker 可能同时收尾；`sys.unraisablehook` 是全局的，串行化关闭
+#: 免得两条线程互相把对方的临时钩子恢复掉。
+_CLOSE_LOCK = threading.RLock()
+
+
 class Session:
     """持有 TqApi，断线能重建。
 
@@ -99,72 +105,84 @@ class Session:
         return self.api
 
     def reset(self) -> None:
-        """关掉 `TqApi`，并**把事件循环收尾跑完**再走。
+        """关掉 `TqApi`，并把事件循环上的残留任务排空后再走。
 
-        🔴 为什么要多这几步（2026-12-10 用户报「老弹窗 RuntimeError: Event loop
-        is closed」）：
+        🔴 用户报「数据下载久了会弹 RuntimeError: Event loop is closed」（2026-12-16
+        再次复现）。原因是天勤 SDK 的关闭竞态：
 
-        `TqApi.close()` 只把它的 loop 关掉，但内部还有若干 async 任务排在队里
-        （kq 行情订阅、心跳、websocket 读协程）。我们的 worker 跑在 QThread 里，
-        `close()` 之后线程马上结束 ⇒ 那些协程对象被 GC，析构时 `asyncio` 去
-        touch 已经 closed 的 loop，就把 `RuntimeError: Event loop is closed`
-        抛给**未处理的异常钩子**。它不是我们代码里的异常，`try/except` 兜不住
-        （异常发生在 GC 里，不在调用栈上），所以界面上就是一个不知道哪来的弹窗 ——
-        而任务其实已经正常跑完了（日志里全是「新增 0 次月线」）。
+        * `TqApi.close()` 只 cancel `api._tasks`；实测 loop 上还有 websocket 读、
+          心跳、重连、HTTP keepalive 等**约 10 个任务不在那张表里**；
+        * `close()` 一关 loop，这些对象在 QThread 结束时被 GC，析构时再去摸
+          已关闭的 loop ⇒ `RuntimeError: Event loop is closed`；
+        * 异常发生在 GC / `sys.unraisablehook` 里，不在调用栈上，普通
+          `try/except` 接不到，于是界面弹一个「未知错误」；任务本身其实已经跑完。
 
-        做法：
-          1. 先 `close()`；
-          2. 给它一个 loop 把剩下的协程跑掉（`TqApi` 的 loop 由 Sdk 自建，
-             `close()` 后可能已不可用，所以自己拿一个临时 loop 兜底）；
-          3. `gc.collect()` **在 try 里主动触发**，把那个必然发生的
-             `RuntimeError` 就地吃掉 —— 等它自己在解释器退出时才崩，
-             就没有任何地方能接住了；
-          4. 全程 `except Exception` 吞掉：关连接失败不该影响调用方。
-
-        这也解释了「数据更新时间长了才老弹这个框」：跑得越久，积攒的 pending
-        任务越多，GC 时撞上的概率越大。
+        所以这里按四步收尾：① loop 还活着时先 cancel + drain 全部 pending
+        task；② 再 `api.close()`；③ 临时挂一个 unraisable hook，只吞这一类
+        收尾异常，其余照旧交给原钩子；④ 在钩子里 `gc.collect()`，把析构提前
+        到受控窗口。多个 worker 同时收尾时用 `_CLOSE_LOCK` 串行化，避免互相
+        恢复掉全局钩子。
         """
         api, self.api = self.api, None
         if api is None:
             return
         import asyncio
         import gc
+        import sys
 
-        try:
-            api.close()
-        except Exception:                    # noqa: BLE001 - 关不掉就算了
-            pass
-        # 给 Sdk 的收尾任务一点执行机会。`TqApi` 的 loop 在 close 后通常已
-        # `is_closed()`，那就新建一个临时的，只为把「待完成协程」清掉。
-        try:
-            loop = None
-            for attr in ("_loop", "loop"):
-                cand = getattr(api, attr, None)
-                if cand is not None and not getattr(cand, "is_closed", lambda: True)():
-                    loop = cand
-                    break
-            if loop is not None:
-                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
-                if pending:
-                    loop.run_until_complete(
-                        asyncio.gather(*pending, return_exceptions=True))
-                loop.close()
-            else:
-                # Sdk 已关掉 loop：起一个临时的，跑一轮空 tick 让挂起的协程
-                # 有机会自己结束（它们多半会立刻抛 CancelledError，被 gather 吃掉）
-                tmp = asyncio.new_event_loop()
+        with _CLOSE_LOCK:
+            old_hook = sys.unraisablehook
+
+            def _quiet_unraisable(info):
+                exc = getattr(info, "exc_value", None)
+                if isinstance(exc, RuntimeError) and \
+                        "event loop is closed" in str(exc).lower():
+                    return
+                old_hook(info)
+
+            sys.unraisablehook = _quiet_unraisable
+            try:
+                loop = getattr(api, "_loop", None)
+                # 只有 loop 没在跑才能从当前线程排空它；SDK 在 wait_update
+                # 返回后就是这种状态。运行中硬抢会抛 "loop already running"。
+                if loop is not None and not loop.is_closed() and not loop.is_running():
+                    try:
+                        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                        for t in pending:
+                            t.cancel()
+                        if pending:
+                            gather = asyncio.gather(*pending, return_exceptions=True)
+                            loop.run_until_complete(
+                                asyncio.wait_for(gather, timeout=3))
+                    except Exception:          # noqa: BLE001 - 排空失败继续关
+                        pass
                 try:
-                    tmp.run_until_complete(asyncio.sleep(0))
-                finally:
-                    tmp.close()
-        except Exception:                    # noqa: BLE001
-            pass
-        # 主动 GC：把上面那批协程对象的析构提前到这里，异常就地吞掉
-        try:
-            del api
-            gc.collect()
-        except Exception:                    # noqa: BLE001
-            pass
+                    api.close()
+                except Exception:              # noqa: BLE001 - 关不掉就算了
+                    pass
+                # asyncgen / aiohttp session 的收尾协程在 close 之后才落队，
+                # 趁 loop 还开着再跑一轮；超时/报错都不该挡住 worker 退出。
+                try:
+                    if loop is not None and not loop.is_closed() and not loop.is_running():
+                        loop.run_until_complete(loop.shutdown_asyncgens())
+                except Exception:              # noqa: BLE001
+                    pass
+                try:
+                    if loop is not None and loop.is_closed():
+                        try:
+                            if asyncio.get_event_loop() is loop:
+                                asyncio.set_event_loop(None)
+                        except Exception:      # noqa: BLE001
+                            pass
+                except Exception:              # noqa: BLE001
+                    pass
+                try:
+                    del api
+                    gc.collect()
+                except Exception:              # noqa: BLE001
+                    pass
+            finally:
+                sys.unraisablehook = old_hook
 
     def close(self) -> None:
         self.reset()

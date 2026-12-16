@@ -339,6 +339,60 @@ def _run() -> tuple[bool, list[str]]:
 
     check("天勤分钟级行情", _tq_data)
 
+    def _session_close_drains_loop():
+        """会话关闭要把未列在 `api._tasks` 里的残留任务也排空。
+
+        用户现场：数据管理下载久了会弹 `RuntimeError: Event loop is closed`。
+        天勤 SDK 的 `close()` 只 cancel 自己那 9 个 `_tasks`，loop 上还有
+        websocket / 心跳 / 重连等十来个 pending 任务；线程结束 GC 时它们摸到
+        已关闭的 loop，异常走 `sys.unraisablehook`，普通 try/except 接不到。
+        """
+        import asyncio
+        import sys
+
+        from ttrade import tqfetch as TQ
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def _never_end():
+            try:
+                while True:
+                    await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                return
+
+        task = loop.create_task(_never_end())
+        loop.run_until_complete(asyncio.sleep(0))
+        closed = {"v": False}
+
+        class _FakeApi:
+            _loop = loop
+
+            def close(self):
+                closed["v"] = True
+                loop.close()
+
+        sess = TQ.Session()
+        sess.api = _FakeApi()
+        old_hook = sys.unraisablehook
+        try:
+            sess.close()
+            if not closed["v"]:
+                raise RuntimeError("假 API 的 close() 没被调用")
+            if not task.done():
+                raise RuntimeError("loop 上的 pending task 没被排空")
+            if sys.unraisablehook is not old_hook:
+                raise RuntimeError("unraisable hook 没有恢复")
+        finally:
+            try:
+                asyncio.set_event_loop(None)
+            except Exception:                  # noqa: BLE001
+                pass
+        return "关闭前排空 pending task，临时 unraisable hook 正确恢复"
+
+    check("天勤会话关闭不残留 pending 任务", _session_close_drains_loop)
+
     def _tq_source():
         """轻量库 / 完整库的判定与容错。
 
