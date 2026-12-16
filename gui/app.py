@@ -1170,7 +1170,7 @@ class DataStore:
             if str(period or "") in ("1d", "2d", "1w"):
                 out = tqlive.merge_live(df, tail)
             else:
-                out = tqlive.merge_live_rolled(df, tail, sym, ex)
+                out = tqlive.merge_live_rolled(df, tail, sym, ex, period)
             return out if out is not None and len(out) else df
         except Exception:                        # noqa: BLE001
             return df
@@ -8667,7 +8667,7 @@ class MainWindow(QMainWindow):
         else:
             _sym_now, _, _ex_now = str(self._live_key).rpartition("_")
             merged = tqlive.merge_live_rolled(
-                self._live_base, live_df, _sym_now, _ex_now)
+                self._live_base, live_df, _sym_now, _ex_now, _period_now)
         if merged.empty:
             return
         # 登记一份给「查看回测」用（零请求复用这条会话已经推下来的行情）
@@ -8719,7 +8719,7 @@ class MainWindow(QMainWindow):
         def _merge_now(a, b):
             if str(_period_now or "") in ("1d", "2d", "1w") or not (_sym_now and _ex_now):
                 return tqlive.merge_live(a, b)
-            return tqlive.merge_live_rolled(a, b, _sym_now, _ex_now)
+            return tqlive.merge_live_rolled(a, b, _sym_now, _ex_now, _period_now)
 
         show = _merge_now(base, merged)
         if show is None or show.empty:

@@ -11346,6 +11346,91 @@ def _run() -> tuple[bool, list[str]]:
 
     check("已复权合并帧二次拼接不缩放", _merge_live_rolled_idempotent)
 
+    def _switch_align_per_period():
+        """同一换月，日线和小时线的主连跳空日可以差一天（JM 2026-12）。
+
+        切换表按小时序列记 12-16；日线主连 12-15 已经是新合约价。按表给日线
+        算 qfq 会把 12-15 再折一次（1357.5 → 1232.3），研究页 / 查看回测
+        尾段各出现一根悬空 K。校正必须按**本周期**做，且不能改切换表。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import tqfetch
+
+        rec = pd.DataFrame({
+            "switch_date": pd.to_datetime(["2026-08-19", "2026-12-16"]),
+            "ratio": [1.124778, 0.907785],
+        })
+        days = pd.to_datetime(["2026-12-14", "2026-12-15", "2026-12-16"])
+        # 日线：12-15 已经是新合约（ratio 指纹落在这天）
+        daily = pd.Series([1480.5, 1357.5, 1387.0], index=days)
+        got_d = tqfetch.aligned_switch_records(rec, daily)
+        if pd.Timestamp(got_d["switch_date"].iloc[-1]) != pd.Timestamp("2026-12-15"):
+            raise RuntimeError(f"日线换月日没校正：{got_d['switch_date'].tolist()}")
+        # 小时线：12-16 才跳，原地不动
+        hourly = pd.Series([1480.5, 1493.0, 1358.5], index=days)
+        got_h = tqfetch.aligned_switch_records(rec, hourly)
+        if pd.Timestamp(got_h["switch_date"].iloc[-1]) != pd.Timestamp("2026-12-16"):
+            raise RuntimeError(f"小时线换月日被误挪：{got_h['switch_date'].tolist()}")
+        # 原表不能被就地改写
+        if pd.Timestamp(rec["switch_date"].iloc[-1]) != pd.Timestamp("2026-12-16"):
+            raise RuntimeError("aligned_switch_records 改写了原切换表")
+        fd = tqfetch.adj_factor_series(got_d)
+        fh = tqfetch.adj_factor_series(got_h)
+        f_daily = float(tqfetch.factor_at(
+            fd, pd.DatetimeIndex(["2026-12-15"]))[0])
+        f_hourly = float(tqfetch.factor_at(
+            fh, pd.DatetimeIndex(["2026-12-15"]))[0])
+        if abs(f_daily - 1.0) > 1e-9 or abs(f_hourly - 0.907785) > 1e-9:
+            raise RuntimeError(
+                f"两周期 12-15 因子不对：日线 {f_daily}，小时 {f_hourly}")
+        return "日线 12-15 / 小时 12-16 各按自己跳空日，原切换表不变"
+
+    check("换月日按周期对齐（日线早一天）", _switch_align_per_period)
+
+    def _daily_live_no_double_adjust():
+        """日线 qfq 帧 + 原始实时段：重叠那根不能再次乘 ratio。"""
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import tqlive
+
+        ser = pd.Series([0.907785, 1.0], index=pd.to_datetime(
+            ["1990-01-01", "2026-12-15"]))
+        orig = tqlive._switch_factor_series
+        tqlive._switch_factor_series = lambda *a, **k: ser
+        try:
+            idx = pd.to_datetime(["2026-12-14", "2026-12-15"])
+            base = pd.DataFrame({
+                "open": [1347.6, 1357.5], "high": [1347.6, 1357.5],
+                "low": [1347.6, 1357.5], "close": [1343.9, 1357.5],
+                "volume": [10.0, 10.0],
+                "adj_factor": [0.907785, 1.0],
+                "price_scale": [0.907785, 1.0],
+                "trading_day": [pd.Timestamp("2026-12-14"),
+                                pd.Timestamp("2026-12-15")]}, index=idx)
+            live = pd.DataFrame({
+                "open": [1319.0, 1362.5], "high": [1358.5, 1395.5],
+                "low": [1315.0, 1352.0], "close": [1357.5, 1387.0],
+                "volume": [10.0, 10.0]},
+                index=pd.to_datetime(["2026-12-15", "2026-12-16"]))
+            plain = tqlive.merge_live(base, live)
+            rolled = tqlive.merge_live_rolled(base, live, "JM", "DCE", "1d_tq")
+            for name, got in (("merge_live", plain), ("merge_live_rolled", rolled)):
+                px = float(got.loc[pd.Timestamp("2026-12-15"), "close"])
+                if abs(px - 1357.5) > 1e-6:
+                    raise RuntimeError(
+                        f"{name} 把 12-15 又折了一次：{px}")
+                px16 = float(got.loc[pd.Timestamp("2026-12-16"), "close"])
+                if abs(px16 - 1387.0) > 1e-6:
+                    raise RuntimeError(f"{name} 新 bar 价格不对：{px16}")
+        finally:
+            tqlive._switch_factor_series = orig
+        return "日线 12-15=1357.5 / 12-16=1387，两条拼接路径都不二次缩放"
+
+    check("日线实时拼接不再二次缩放", _daily_live_no_double_adjust)
+
     def _ts_precision_ns_us():
         """时间戳精度：实盘帧是 ns、库内帧是 us —— `merge_asof` 会直接抛。
 

@@ -4281,7 +4281,7 @@ class PortfolioPage(QWidget):
         sym, _, ex = str(key).rpartition("_")
         if not (sym and ex):
             return merge_live(base, live)
-        return merge_live_rolled(base, live, sym, ex)
+        return merge_live_rolled(base, live, sym, ex, period)
 
     def _merge_seg(self, base, live, title: str = "", key: str = "",
                    period: str = ""):

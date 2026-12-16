@@ -395,11 +395,68 @@ def factor_at(series: pd.Series, ts) -> "np.ndarray":
     return out
 
 
-def switch_series_via(con, symbol: str, exchange: str) -> pd.Series:
+def aligned_switch_records(rec: pd.DataFrame, closes: pd.Series) -> pd.DataFrame:
+    """按**本周期主连真正跳过去的那天**对齐切换日（非破坏性）。
+
+    切换表记的是「合约映射变更日」，但天勤各周期的主连切换并非同一天。实测
+    JM 2026-12 这次：日线 `1d` 在 12-15 就从 jm2701 跳到 jm2705，而 `1h`/`5m`
+    主连到 12-16 才跳；切换表按小时序列记成 12-16。日线 qfq 再用这个日期，
+    就会把 12-15 已经属于新合约的价格又乘一次 ratio（`1357.5 → 1232.3`），
+    研究页和查看回测的尾段都出现一根悬空 K。
+
+    判据与 `realign_switch()` 一样拿 ratio 当指纹：`err(t) =
+    |log(close[t] / close[t-1] / ratio)|`。真换月那天 err 接近 0，普通波动则
+    远大于 0。这里同时看前一日 / 当日 / 后一日（老 `realign_switch()` 只往后
+    挪，换月在最后一根时没法往前校正），只有「最佳 err < 2% 且不到当前 err
+    的三分之一」才挪，挪完 err 已经很小，再跑不会漂移。
+
+    不改库里的 `switch` 表 —— 它仍然是合约映射的权威记录；这里只给**因子
+    重算**用一份按周期对齐的副本。
+    """
+    if rec is None or getattr(rec, "empty", True) or closes is None or len(closes) < 3:
+        return rec
+    out = rec.copy()
+    if "switch_date" not in out.columns or "ratio" not in out.columns:
+        return out
+    out["switch_date"] = pd.to_datetime(out["switch_date"])
+    days = pd.DatetimeIndex(pd.to_datetime(closes.index))
+    vals = np.asarray(pd.to_numeric(closes, errors="coerce"), dtype=float)
+    used = set(out["switch_date"])
+    for i, r in out.iterrows():
+        ratio = r["ratio"]
+        if not isinstance(ratio, (int, float, np.floating)) or not np.isfinite(ratio) or ratio <= 0:
+            continue
+        d = pd.Timestamp(r["switch_date"])
+        if d not in days:
+            continue                      # 未来 / 没数据的切换点不动
+        k = int(days.get_loc(d))
+        if k <= 0:
+            continue
+        cur = abs(float(np.log(vals[k] / vals[k - 1] / ratio)))
+        best_k, best_err = k, cur
+        for j in (k - 1, k + 1):
+            if j <= 0 or j >= len(days) or days[j] in used:
+                continue
+            err = abs(float(np.log(vals[j] / vals[j - 1] / ratio)))
+            if err < best_err:
+                best_k, best_err = j, err
+        if best_k != k and best_err < 0.02 and best_err < cur / 3:
+            out.at[i, "switch_date"] = days[best_k]
+            used.discard(d)
+            used.add(days[best_k])
+    # 两个换月若对齐到同一天，只保留后一个（时间上更近的合约映射）
+    out = out.drop_duplicates("switch_date", keep="last").sort_values("switch_date")
+    return out
+
+
+def switch_series_via(con, symbol: str, exchange: str, period: str = "") -> pd.Series:
     """在**已有的连接**上读切换表并算出因子序列。
 
     不调 `S.load_switch()`：它会另开一个只读连接，而调用方这时通常正持着写连接，
     DuckDB 的排他锁会让它直接报 `Cannot open file`。
+
+    `period` 非空时按该周期自己的主连序列校正换月日（见
+    `aligned_switch_records`）；不传则沿用切换表原日期，兼容旧调用方。
     """
     df = con.execute(
         "SELECT switch_date, ratio FROM switch WHERE symbol=? AND exchange=?"
@@ -408,8 +465,42 @@ def switch_series_via(con, symbol: str, exchange: str) -> pd.Series:
     ).df()
     if df.empty:
         return pd.Series(dtype=float)
+    if period:
+        df = aligned_switch_records(df, daily_close_via(con, symbol, exchange,
+                                                        source_period(period)))
     df["switch_date"] = pd.to_datetime(df["switch_date"])
     return adj_factor_series(df)
+
+
+def aligned_switch_table(symbol: str, exchange: str,
+                         period: str = "") -> pd.DataFrame:
+    """读切换表并按**本周期**主连跳空日对齐（只读，不改库）。
+
+    GUI 的实时拼接、实盘引擎的 `_roll_merge()` 都走这里，保证「库内 qfq 因子」
+    和「内存里折实时段的因子」是同一份。读不到该周期序列时退回原表。
+    """
+    try:
+        rec = S.load_switch(symbol, exchange)
+    except Exception:                              # noqa: BLE001
+        return pd.DataFrame()
+    if rec is None or getattr(rec, "empty", True) or not period:
+        return rec
+    try:
+        with S.connect(read_only=True) as con:
+            closes = daily_close_via(con, symbol, exchange,
+                                     source_period(period))
+        return aligned_switch_records(rec, closes)
+    except Exception:                              # noqa: BLE001 - 读不到用原表
+        return rec
+
+
+def aligned_switch_series(symbol: str, exchange: str,
+                          period: str = "") -> pd.Series:
+    """独立读切换表并按周期对齐；供 GUI 的只读路径用（带短缓存在 tqlive）。"""
+    rec = aligned_switch_table(symbol, exchange, period)
+    if rec is None or getattr(rec, "empty", True):
+        return pd.Series(dtype=float)
+    return adj_factor_series(rec)
 
 
 def refresh_factors(con, symbol: str, exchange: str, period: str,
@@ -426,7 +517,9 @@ def refresh_factors(con, symbol: str, exchange: str, period: str,
     交易日要 join。
     """
     if series is None:
-        series = switch_series_via(con, symbol, exchange)
+        # 🔴 必须按**本周期**对齐换月日：JM 2026-12 日线 12-15 就切了，而
+        # 1h/5m 到 12-16 才切。用全局切换表刷日线因子会把 12-15 再折一次。
+        series = switch_series_via(con, symbol, exchange, period)
     rows = con.execute(
         "SELECT DISTINCT trading_day FROM bars"
         " WHERE symbol=? AND exchange=? AND period=? AND trading_day IS NOT NULL",
@@ -1071,9 +1164,20 @@ def write_main_many(api, pairs: list[tuple[str, str]], period: str, years: int,
     tail: list[tuple[str, date, date, str, str]] = []
     head: list[tuple[str, date, date, str, str]] = []
     factors: dict[tuple[str, str], pd.Series] = {}
+    # 🔴 写库就按**本周期**对齐换月日：JM 日线 12-15 已切 jm2705，而小时线
+    # 12-16 才切。若这里按全局表落因子，日线新下的那几根又会带 0.907785，
+    # 下次补库把刚修好的 qfq 尾段重新写坏。
+    try:
+        with S.connect(read_only=True) as _fcon:
+            for sym, ex in pairs:
+                factors[(sym, ex)] = switch_series_via(_fcon, sym, ex, period)
+    except Exception:                          # noqa: BLE001 - 读表失败退回原口径
+        factors = {}
+        for sym, ex in pairs:
+            rec = S.load_switch(sym, ex)
+            factors[(sym, ex)] = (adj_factor_series(rec) if len(rec)
+                                  else pd.Series(dtype=float))
     for sym, ex in pairs:
-        rec = S.load_switch(sym, ex)
-        factors[(sym, ex)] = adj_factor_series(rec) if len(rec) else pd.Series(dtype=float)
         tq = main_symbol(sym, ex)
         last = S.last_dt(sym, ex, period)
         first = S.first_dt(sym, ex, period)

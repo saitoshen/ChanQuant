@@ -417,31 +417,30 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
 _ROLL_SER: dict = {}
 
 
-def _switch_factor_series(symbol: str, exchange: str, ttl: float = 15.0):
+def _switch_factor_series(symbol: str, exchange: str, ttl: float = 15.0,
+                          period: str = ""):
     """该品种的复权因子序列（`tqfetch.adj_factor_series`），带短缓存。
 
     GUI 的组合页 / 研究页每几秒刷新一次 K 线，每次都开 DuckDB 读切换表太浪费；
     缓存 ttl 秒，切换表更新后最多这么久生效。
+
+    🔴 `period` 必须传：JM 2026-12 日线 12-15 就换了主力，1h/5m 到 12-16 才换。
+    按全局切换表（1h 口径）给日线算因子，会把 12-15 已属于新合约的价格再折一次。
+    缓存键带周期，避免日线和分钟线互相污染。
     """
     if not symbol or not exchange:
         return None
-    key = (str(symbol), str(exchange))
+    key = (str(symbol), str(exchange), str(period or ""))
     now = time.time()
     hit = _ROLL_SER.get(key)
     if hit is not None and now - hit[0] < ttl:
         return hit[1]
-    ser = None
     try:
-        from . import tqstore
-        from .tqfetch import adj_factor_series
+        from .tqfetch import aligned_switch_series
 
-        rec = tqstore.load_switch(key[0], key[1])
-        if rec is not None and len(rec) and "ratio" in rec.columns:
-            if "switch_date" in rec.columns:
-                rec = rec.sort_values("switch_date")
-            s = adj_factor_series(rec)
-            if s is not None and len(s):
-                ser = s
+        ser = aligned_switch_series(key[0], key[1], key[2])
+        if ser is not None and not len(ser):
+            ser = None
     except Exception:                        # noqa: BLE001 - 读不到切换表按老口径
         ser = None
     if len(_ROLL_SER) > 64:
@@ -451,7 +450,8 @@ def _switch_factor_series(symbol: str, exchange: str, ttl: float = 15.0):
 
 
 def merge_live_rolled(local: pd.DataFrame, live: pd.DataFrame,
-                      symbol: str = "", exchange: str = "") -> pd.DataFrame:
+                      symbol: str = "", exchange: str = "",
+                      period: str = "") -> pd.DataFrame:
     """`merge_live` + **跨换月时按切换表复权因子对齐**（界面 K 线用）。
 
     策略侧的 `_roll_merge()` 做的是同一件事。这里给研究页 / 组合页补上：
@@ -468,7 +468,7 @@ def merge_live_rolled(local: pd.DataFrame, live: pd.DataFrame,
         return merge_live(local, live)
     if getattr(live, "attrs", {}).get("live_is_adjusted"):
         return merge_live(local, live)
-    ser = _switch_factor_series(symbol, exchange)
+    ser = _switch_factor_series(symbol, exchange, period=period)
     if ser is None:
         return merge_live(local, live)
     try:

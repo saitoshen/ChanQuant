@@ -4693,6 +4693,18 @@ class PortfolioRunner:
             if getattr(live, "attrs", {}).get("live_is_adjusted"):
                 return None
             rec = self._roll_table(st)
+            # 🔴 用**本周期**对齐过的切换日：JM 日线 12-15 就切了主力，而
+            # 1h/5m 到 12-16 才切。`load_main(qfq)` 的库内因子已按日线对齐，
+            # 这里若再按全局表（12-16）折实时段，12-15 会被乘两次 ratio。
+            try:
+                from ttrade import tqfetch as _tq
+
+                rec_align = _tq.aligned_switch_table(
+                    st.cfg.symbol, st.cfg.exchange, st.cfg.period)
+                if rec_align is not None and not rec_align.empty:
+                    rec = rec_align
+            except Exception:                    # noqa: BLE001 - 读不到退回原表
+                pass
             ser = _adj_series_of(rec)
             if ser is None:
                 return None
