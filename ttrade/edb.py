@@ -122,17 +122,26 @@ def exists() -> bool:
 def connect(read_only: bool = False):
     """打开 EDB 库。
 
-    和 `tqstore.connect` 一样：DuckDB 的文件锁是排他的，写的时候读不了。
-    只读打开重试两次，让「下载刚结束、连接还没释放」这种瞬态自己过去。
+    🔴 DuckDB 同一进程**不允许同一文件的 read_only / read_write 混开**：一边
+    持有写连接（EDB 更新整批下载），另一边因子线程开只读连接（`edb.meta()` /
+    `edb.load()`），其中一边就会抛
+    `ConnectionException: can't open a connection to same database file with
+    a different configuration than existing connections`。
+
+    实测 rw + rw 可以并存，rw + ro 必炸。所以这里统一以 read_write 打开；
+    `read_only=True` 只保留「库不存在就报错、不建库」的语义，不再真的换配置。
+    短暂撞上别的进程占用时也重试，和原来一样。
     """
     import duckdb
 
     p = db_path()
+    if read_only and not os.path.isfile(p):
+        raise FileNotFoundError(p)
     os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
     last = None
-    for attempt in range(3 if read_only else 1):
+    for attempt in range(3):
         try:
-            con = duckdb.connect(p, read_only=read_only)
+            con = duckdb.connect(p, read_only=False)
             break
         except Exception as exc:  # noqa: BLE001
             last = exc

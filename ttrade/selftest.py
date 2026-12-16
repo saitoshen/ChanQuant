@@ -624,6 +624,37 @@ def _run() -> tuple[bool, list[str]]:
 
     check("库存（钢联）因子 + 手工录入序列", _manual_edb)
 
+    def _edb_mixed_conn():
+        """EDB 更新持写连接时，因子线程读同库不能报连接配置冲突。
+
+        用户现场：数据更新跑到「日线 62/234」整轮失败
+        `ConnectionException: can't open a connection to same database file with
+        a different configuration than existing connections`。DuckDB 同一进程
+        不许 read_only / read_write 混开；EDB 更新写、因子读，两边各开一种就炸。
+        """
+        import os
+        import shutil
+        import tempfile
+
+        from ttrade import edb as E
+
+        tmp = tempfile.mkdtemp(prefix="edb_conn_")
+        path = os.path.join(tmp, "edb.duckdb")
+        old = E.db_path
+        E.db_path = lambda: path
+        try:
+            with E.connect() as w:
+                with E.connect(read_only=True) as r:
+                    n = int(r.execute("SELECT count(*) FROM edb_meta").fetchone()[0])
+            if n < 0:                         # pragma: no cover - 防守
+                raise RuntimeError("EDB meta 表读不到")
+        finally:
+            E.db_path = old
+            shutil.rmtree(tmp, ignore_errors=True)
+        return "写连接未关时只读语义的连接也能开，连接配置统一"
+
+    check("EDB 读写连接不冲突", _edb_mixed_conn)
+
 
     def _qfq_tail():
         """前复权之后，最后一根必须等于真实盘面价。

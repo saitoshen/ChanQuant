@@ -425,8 +425,9 @@ def aligned_switch_records(rec: pd.DataFrame, closes: pd.Series) -> pd.DataFrame
     判据与 `realign_switch()` 一样拿 ratio 当指纹：`err(t) =
     |log(close[t] / close[t-1] / ratio)|`。真换月那天 err 接近 0，普通波动则
     远大于 0。这里同时看前一日 / 当日 / 后一日（老 `realign_switch()` 只往后
-    挪，换月在最后一根时没法往前校正），只有「最佳 err < 2% 且不到当前 err
-    的三分之一」才挪，挪完 err 已经很小，再跑不会漂移。
+    挪，换月在最后一根时没法往前校正），只有「当前 err > 2%、最佳 err < 2%
+    且不到当前 err 的三分之一」才挪 —— 表日期本来贴住 ratio 时（A_DCE 0.6%）
+    绝不能挪，否则正常波动会被当成换月。挪完 err 已经很小，再跑不会漂移。
 
     不改库里的 `switch` 表 —— 它仍然是合约映射的权威记录；这里只给**因子
     重算**用一份按周期对齐的副本。
@@ -458,7 +459,10 @@ def aligned_switch_records(rec: pd.DataFrame, closes: pd.Series) -> pd.DataFrame
             err = abs(float(np.log(vals[j] / vals[j - 1] / ratio)))
             if err < best_err:
                 best_k, best_err = j, err
-        if best_k != k and best_err < 0.02 and best_err < cur / 3:
+        # 当前日期本来就把 ratio 对上了（err ≤ 2%）就别动。A_DCE 2026-08-10
+        # 实测表日期 err 只有 0.6%，邻日 0.16% 更像，若只比「谁更小」会误挪。
+        # 只有表日期明显不对（JM 日线 11.8%）才允许校正。
+        if cur > 0.02 and best_k != k and best_err < 0.02 and best_err < cur / 3:
             out.at[i, "switch_date"] = days[best_k]
             used.discard(d)
             used.add(days[best_k])
