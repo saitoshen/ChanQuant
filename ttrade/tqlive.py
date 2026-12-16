@@ -304,11 +304,24 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     实时价是**原始价**、本地是「原始价 × 复权因子」，所以覆盖时必须乘回本地的
     因子，否则接缝处会跳一下。
     """
+    # 🔴 `roll_merged`：live 本身已经是 `merge_live_rolled()` 的输出（复权过的
+    # 合并帧），价格和 `adj_factor`/`price_scale` 都已经落在当前锚空间里。
+    # 再把它当「原始价实时段」拼一次，重叠段会被乘上本地旧因子、新增段会被
+    # 再乘一次 `ft` ⇒ 二次缩放，图上就是历史段整段矮了一截、最后一根悬空
+    # （2026-12-16 JM 查看回测：12-15 从 1355 掉到 1230）。标记跟着帧走，
+    # `DataStore._with_live_tail()` / `_live_refresh()` / 组合页 `_merge_seg()`
+    # 拿到的都是这一份，必须在入口就认出它。
+    marked = (bool(getattr(live, "attrs", {}).get("roll_merged"))
+              and ("adj_factor" in live.columns
+                   or "price_scale" in live.columns))
     if live is None or live.empty:
         return local if local is not None else pd.DataFrame()
     if local is None or local.empty:
         add = live.copy()
-        add["adj_factor"] = 1.0
+        if not marked:
+            add["adj_factor"] = 1.0
+        elif "adj_factor" not in add.columns:
+            add["adj_factor"] = 1.0
         add["trading_day"] = trading_days(add.index).to_numpy()
         return add
 
@@ -321,6 +334,7 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
         ov = local.index[lo:hi].intersection(live.index)
         if len(ov):
             if (getattr(live, "attrs", {}).get("live_is_adjusted")
+                    or marked
                     or "adj_factor" not in out.columns):
                 # 柜台序列自己已经带前复权价 ⇒ 重叠段不能再乘本地因子。
                 # 天勤源仍然按老规矩乘（它的实时主连是原始价）
@@ -333,11 +347,23 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
             for c in ("volume", "open_oi", "close_oi"):
                 if c in out.columns and c in live.columns:
                     out.loc[ov, c] = live.loc[ov, c].to_numpy()
+            if marked:
+                # 已复权帧的因子列也是对的（按当前锚归一），跟着覆盖行一起带回来
+                for c in ("adj_factor", "price_scale"):
+                    if c in out.columns and c in live.columns:
+                        out.loc[ov, c] = pd.to_numeric(
+                            live.loc[ov, c], errors="coerce").to_numpy()
 
     add = live[live.index > local.index[-1]].copy()
     if add.empty:
+        if marked:
+            out.attrs["roll_merged"] = True
         return out
-    add["adj_factor"] = 1.0
+    if marked and "adj_factor" in add.columns:
+        add["adj_factor"] = pd.to_numeric(
+            add["adj_factor"], errors="coerce").fillna(1.0).to_numpy()
+    else:
+        add["adj_factor"] = 1.0
     add["trading_day"] = trading_days(add.index).to_numpy()
     for c in ("open_oi", "close_oi"):
         if c not in add.columns:
@@ -383,6 +409,8 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     # 实测 AG 2026-11-20：带 attrs score=+0.4582 sig=0；丢 attrs
     # score=-0.5568 sig=-1（`war_chg_5` 有效值 2438 → 0）。
     merged.attrs = dict(local.attrs)
+    if marked or getattr(local, "attrs", {}).get("roll_merged"):
+        merged.attrs["roll_merged"] = True
     return merged
 
 
@@ -461,6 +489,9 @@ def merge_live_rolled(local: pd.DataFrame, live: pd.DataFrame,
         f_l = f_l / f_anchor
 
         base_use = local.copy()
+        marked = (bool(getattr(live, "attrs", {}).get("roll_merged"))
+                  and ("adj_factor" in live.columns
+                       or "price_scale" in live.columns))
         ps_last = None
         if "price_scale" in base_use.columns:
             try:
@@ -501,7 +532,11 @@ def merge_live_rolled(local: pd.DataFrame, live: pd.DataFrame,
         merged = merge_live(base_use, live)
         pos = np.flatnonzero(np.asarray(merged.index > local.index[-1],
                                         dtype=bool))
-        if len(pos):
+        # `roll_merged` 的 live 已经按它自己末根（= 实时段末根）的因子复权过，
+        # `f_anchor` 正是那个因子 ⇒ `ft` 恒为 1；再乘一遍就是二次缩放
+        # （2026-12-16 JM 查看回测历史段整段矮一截 / 悬空 K）。已复权帧
+        # 直接沿用 live 自带的价与因子列（`merge_live` 里已带回来）。
+        if len(pos) and not marked:
             td_m = pd.DatetimeIndex(
                 trading_days(pd.DatetimeIndex(merged.index[pos])))
             ft = np.asarray(factor_at(ser, td_m), dtype=float) / f_anchor
@@ -522,6 +557,8 @@ def merge_live_rolled(local: pd.DataFrame, live: pd.DataFrame,
                     dtype=float).copy()
                 arr[pos] = ft
                 merged["price_scale"] = arr
+        merged.attrs = dict(getattr(local, "attrs", {}) or {})
+        merged.attrs["roll_merged"] = True
         return merged
     except Exception:                        # noqa: BLE001 - 折算失败退回老路
         return merge_live(local, live)

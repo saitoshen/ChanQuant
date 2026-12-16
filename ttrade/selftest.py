@@ -11276,6 +11276,76 @@ def _run() -> tuple[bool, list[str]]:
 
     check("实时拼接跨换月按复权因子对齐", _merge_live_rolled_seam)
 
+    def _merge_live_rolled_idempotent():
+        """已复权合并帧再拼一次不能二次缩放（2026-12-16 JM 查看回测）。
+
+        用户现场：黑色截面对冲 JM 腿 K 线历史段整段矮了一截、最后一根悬空
+        （12-15 应为 1355，被再乘一次 0.907785 变成 1230）。原因：
+        `_apply_live_bars_impl` 把**已合并复权**的 `merged` 登记进
+        `set_live_tail()`，`DataStore._with_live_tail()` / `_live_refresh()` /
+        组合页 `_merge_seg()` / `_apply_live_multi()` 又把它当原始价实时段
+        调一次 `merge_live_rolled()`：重叠段乘上本地旧因子、新增段再乘
+        factor/f_anchor ⇒ 二次缩放。按 1d_tq 的真实数据形状钉住幂等性。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import tqlive
+
+        ser = pd.Series([0.9, 1.0], index=pd.to_datetime(
+            ["1990-01-01", "2026-12-16"]))
+        orig = tqlive._switch_factor_series
+        tqlive._switch_factor_series = lambda *a, **k: ser
+        try:
+            idx_b = pd.to_datetime(["2026-12-14", "2026-12-15"])
+            local = pd.DataFrame({
+                "open": [102.0, 100.0], "high": [102.0, 100.0],
+                "low": [102.0, 100.0], "close": [102.0, 100.0],
+                "volume": [10.0, 10.0],
+                "adj_factor": [0.9, 0.9], "price_scale": [1.0, 1.0],
+                "trading_day": [pd.Timestamp("2026-12-14"),
+                                pd.Timestamp("2026-12-15")]},
+                index=idx_b)
+            # 实时段：12-15 还是老合约（原始价 100），12-16 新主力（原始价 90）
+            live = pd.DataFrame({
+                "open": [100.0, 90.0], "high": [100.0, 90.0],
+                "low": [100.0, 90.0], "close": [100.0, 90.0],
+                "volume": [10.0, 10.0]},
+                index=pd.to_datetime(["2026-12-15", "2026-12-16"]))
+            once = tqlive.merge_live_rolled(local, live, "JM", "DCE")
+            if not once.attrs.get("roll_merged"):
+                raise RuntimeError("合并帧没打 roll_merged 标记")
+            if len(once) != 3:
+                raise RuntimeError(f"第一次合并根数不对：{len(once)}")
+            if not np.allclose(once["close"].values, [91.8, 90.0, 90.0]):
+                raise RuntimeError(f"第一次合并价格不对：{once['close'].tolist()}")
+            # ① 已合并帧被当成 live 再拼到本地历史（_with_live_tail / _live_refresh）
+            twice = tqlive.merge_live_rolled(local, once, "JM", "DCE")
+            if len(twice) != len(once) or not np.allclose(
+                    twice["close"].values, once["close"].values):
+                raise RuntimeError(
+                    "已复权合并帧被二次缩放："
+                    f"{twice['close'].tolist()} != {once['close'].tolist()}")
+            if not np.allclose(twice["adj_factor"].values,
+                               once["adj_factor"].values):
+                raise RuntimeError("二次拼接把 adj_factor 改坏了")
+            # ② 已合并帧当 base、原始 live 段再拼（组合页 _catch_step / _apply_live_multi）
+            again = tqlive.merge_live_rolled(once, live, "JM", "DCE")
+            if not np.allclose(again["close"].values, once["close"].values):
+                raise RuntimeError(
+                    f"已合并帧 + 原始实时段不幂等：{again['close'].tolist()}")
+            # ③ merge_live(M, 原始 live)（日线分支）：重叠段按 M 自己的因子折、
+            #    不能把 M 的复权价再乘一次 M 的 adj_factor
+            plain = tqlive.merge_live(once, live)
+            if not np.allclose(plain["close"].values, once["close"].values):
+                raise RuntimeError(
+                    f"merge_live 重复拼已复权帧不对：{plain['close'].tolist()}")
+        finally:
+            tqlive._switch_factor_series = orig
+        return "合并帧带 roll_merged / 再拼不改价（1 次 = 2 次）/ 因子列不被改坏"
+
+    check("已复权合并帧二次拼接不缩放", _merge_live_rolled_idempotent)
+
     def _ts_precision_ns_us():
         """时间戳精度：实盘帧是 ns、库内帧是 us —— `merge_asof` 会直接抛。
 
@@ -20956,6 +21026,52 @@ def _run() -> tuple[bool, list[str]]:
 
     check("当日盈亏分今仓昨仓（持仓框 + 组合页昨收口径）",
           _day_pnl_split_today)
+
+    def _roll_scale_czce_3digit():
+        """郑商所 3 位合约代码十年一轮回：老记录不能污染新合约的复权因子。
+
+        2026-12-16 用户现场（白糖 SR 组合页）：理论 −7 手、价 5147，当日盈亏
+        显示 +81,495（应为 +1,890 左右）。`_contract_factors()` 按 3 位代码
+        `SR705` 建键，2016 年那条 `SR701→SR705`（ratio 1.008644）把 2027 年
+        同名合约的因子覆盖成 0.8198；而 2026-08-13 换到 `SR701` 之后表里
+        还没有 `SR701→SR2705` 那条 ⇒ `_roll_scale_rec(SR701→SR705)` 算出
+        1.2198 的假价差，昨收 5174 被放大成 6311。
+        """
+        import pandas as pd
+
+        from ttrade import strategy_runner as SR
+
+        if SR._contract_year_code("CZCE.SR705", "2026-12-16") != "sr2705":
+            raise RuntimeError("2026 年的 SR705 该补成 sr2705")
+        if SR._contract_year_code("CZCE.SR705", "2016-12-02") != "sr1705":
+            raise RuntimeError("2016 年的 SR705 该补成 sr1705")
+        if SR._contract_year_code("DCE.jm2705", "2026-12-16") != "jm2705":
+            raise RuntimeError("4 位合约代码该原样返回")
+        rec = pd.DataFrame({
+            "switch_date": ["2016-12-02", "2025-09-15", "2026-08-13"],
+            "old_tq": ["CZCE.SR701", "CZCE.SR605", "CZCE.SR609"],
+            "new_tq": ["CZCE.SR705", "CZCE.SR609", "CZCE.SR701"],
+            "ratio": [1.008644, 1.015, 1.026382]})
+        got = SR._roll_scale_rec(rec, "CZCE.SR701", "CZCE.SR705",
+                                 ref_day="2026-12-16")
+        if abs(got - 1.0) > 1e-9:
+            raise RuntimeError(
+                f"SR701→SR705(2026) 应是 1.0（新主力不在表里 ⇒ 最新段），"
+                f"实际 {got}")
+        back = SR._roll_scale_rec(rec, "CZCE.SR609", "CZCE.SR701",
+                                  ref_day="2026-12-16")
+        if abs(back - 1.026382) > 1e-6:
+            raise RuntimeError(f"SR609→SR701 应是 1.026382，实际 {back}")
+        old = SR._roll_scale_rec(rec, "CZCE.SR701", "CZCE.SR705",
+                                 ref_day="2016-12-02")
+        if abs(old - 1.008644) > 1e-6:
+            raise RuntimeError(f"2016 年的 SR701→SR705 应按老记录 1.008644，"
+                               f"实际 {old}")
+        return ("3 位代码按参考日补年份 / 2016 老记录不撞 2027 新合约 / "
+                "SR701→SR705=1.0 / 历史记录仍按 1.008644")
+
+    check("郑商所 3 位合约代码换月因子不撞十年同名合约",
+          _roll_scale_czce_3digit)
 
     def _resample_modes():
         """2h / 4h 的合成方式可切换（2026-12-02 用户）。

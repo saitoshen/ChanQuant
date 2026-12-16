@@ -4253,6 +4253,11 @@ class PortfolioPage(QWidget):
             att = attach_for_period(both, sym, ex, period, aux_dir,
                                     curve_source=curve_source_of(period))
             out = att[att.index.isin(live.index)]
+            if len(out):
+                # `both.attrs` 借的是 base 的（可能带 `roll_merged`）—— 补数段
+                # 本身是原始价实时段，不能继承「已复权合并帧」的标记，否则
+                # 后面 `merge_live_rolled()` 会把它的新增段当已复权处理
+                out.attrs = dict(getattr(live, "attrs", {}) or {})
             return out if len(out) else live
         except Exception as exc:                    # noqa: BLE001
             # 不静默：挂不上就会让补数段的展期/期权因子整列 NaN，分数和实盘分叉

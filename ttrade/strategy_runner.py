@@ -363,6 +363,55 @@ def _contract_code(v) -> str:
     return s.rsplit(".", 1)[-1]
 
 
+def _contract_year_code(v, ref_day=None) -> str:
+    """**带完整年份**的合约键（`sr705` + 参考日 2026-12 ⇒ `sr2705`）。
+
+    🔴 郑商所合约是 3 位「YMM」编码（SR705 = 2027-05），10 年一轮回 ——
+    2016 年的 `SR705`（2017-05 交割）与 2026 年的 `SR705`（2027-05 交割）
+    字符串完全一样。`_contract_factors` 若按 3 位代码做字典键，2016 那条记录
+    会把 2027 年合约的因子覆盖成 0.8198 ⇒ `_roll_scale_rec(SR701→SR705)`
+    算出 1.2198（真实应 1.0），昨收 5174 被放大成 6311，白糖当日盈亏
+    +81,495 里有 6 万多全是这个假价差（2026-12-16 用户现场）。
+
+    这里按参考日推断交割年份（取「离参考日最近」的同尾数年），把 3 位码补成
+    4 位；大商所 / 上期所本来就是 4 位（jm2705）原样返回。
+    """
+    s = _contract_code(v)
+    if not s:
+        return ""
+    i = 0
+    while i < len(s) and s[i].isalpha():
+        i += 1
+    alpha, dig = s[:i], s[i:]
+    if not alpha or not dig.isdigit() or len(dig) < 3:
+        return s
+    try:
+        ref = (pd.Timestamp(ref_day) if ref_day is not None
+               else pd.Timestamp.today()).normalize()
+    except Exception:                        # noqa: BLE001
+        ref = pd.Timestamp.today().normalize()
+    if len(dig) >= 4:
+        yy, mm = int(dig[:2]), int(dig[2:4])
+        return f"{alpha}{yy:02d}{mm:02d}"
+    yd, mm = int(dig[0]), int(dig[1:3])
+    if not (1 <= mm <= 12):
+        return s
+    best = None
+    for yy in range(ref.year - 3, ref.year + 3):
+        if yy % 10 != yd:
+            continue
+        try:
+            dd = pd.Timestamp(year=yy, month=mm, day=1)
+        except ValueError:
+            continue
+        d = abs((dd - ref).days)
+        if best is None or d < best[0]:
+            best = (d, yy)
+    if best is None:
+        return s
+    return f"{alpha}{best[1] % 100:02d}{mm:02d}"
+
+
 def _contract_on_day(rec, day) -> str:
     """`day` 当天生效的主力合约（含当天换月后的新合约）。
 
@@ -450,6 +499,9 @@ def _contract_factors(rec) -> dict:
 
     表是链式的：第 k 条记录 `old_tq → new_tq` 的 `ratio` 就是老合约因子 / 新合约
     因子。直接用 `adj_factor_series` 的因子值取值，不另写一遍连乘。
+
+    键用 `_contract_year_code`（带交割年份，如 `sr2705`），不能用 3 位郑商所
+    代码：`SR705` 十年一轮会撞上 2016 年的老合约（见该函数注释）。
     """
     ser = _adj_series_of(rec)
     if ser is None:
@@ -460,28 +512,49 @@ def _contract_factors(rec) -> dict:
         n = len(r)
         if len(vals) != n + 1:
             return {}
-        out = {_contract_code(r["old_tq"].iloc[0]): float(vals[0])}
+        d0 = r["switch_date"].iloc[0]
+        out = {_contract_year_code(r["old_tq"].iloc[0], d0): float(vals[0])}
         for k in range(n):
-            out[_contract_code(r["new_tq"].iloc[k])] = float(vals[k + 1])
+            dk = r["switch_date"].iloc[k]
+            ck = _contract_year_code(r["new_tq"].iloc[k], dk)
+            if ck:
+                out[ck] = float(vals[k + 1])
         return out
     except Exception:                       # noqa: BLE001
         return {}
 
 
-def _roll_scale_rec(rec, src, dst) -> float:
+def _roll_scale_rec(rec, src, dst, ref_day=None) -> float:
     """`src` 合约价格空间 → `dst` 合约空间的比例（乘数）。
 
     直接取 `adj_factor_series` 的累计因子作比：`factor(src) / factor(dst)`。
     老合约 → 新合约 = `ratio`（如 jm2701 → jm2705 = 0.907785）；反向取倒数。
     找不到 / 无表返回 1.0（不折，不炸显示）。
+
+    🔴 `src` / `dst` 必须按 `ref_day`（默认今天）解析成带年份的合约键：
+    库里库尾之后刚换到的新主力（如 SR2705 / 天勤 `CZCE.SR705`）可能还没进
+    切换表 —— 它是**最新一段**，因子就是 1.0，不能拿 2016 年同名老合约的
+    因子 0.8198 去顶 ⇒ 那样 SR701→SR705 会给出 1.2198 的假价差。
     """
-    s, t = _contract_code(src), _contract_code(dst)
+    if rec is None or getattr(rec, "empty", True):
+        return 1.0
+    try:
+        ref = (ref_day if ref_day is not None
+               else pd.Timestamp.today().strftime("%Y-%m-%d"))
+    except Exception:                       # noqa: BLE001
+        ref = None
+    s, t = _contract_year_code(src, ref), _contract_year_code(dst, ref)
     if not s or not t or s == t:
         return 1.0
     m = _contract_factors(rec)
     a, b = m.get(s), m.get(t)
-    if not (a and b and a > 0 and b > 0
-            and math.isfinite(a) and math.isfinite(b)):
+    if a is None:
+        return 1.0
+    if b is None:
+        # 目标合约不在切换表里 ⇒ 它是当前最新主力（最新一段因子 = 1.0）。
+        # 例：SR 表止于 2026-08-13 的 SR701，实盘已在 SR2705 上，两段同价空间。
+        b = 1.0
+    if not (a > 0 and b > 0 and math.isfinite(a) and math.isfinite(b)):
         return 1.0
     return a / b
 
@@ -4332,10 +4405,15 @@ class PortfolioRunner:
         cache[key] = (now, rec)
         return rec
 
-    def _roll_scale(self, st, src_contract: str, dst_contract: str) -> float:
-        """`src_contract` 价格空间 → `dst_contract` 的乘数（无换月/无表 = 1.0）。"""
+    def _roll_scale(self, st, src_contract: str, dst_contract: str,
+                    day=None) -> float:
+        """`src_contract` 价格空间 → `dst_contract` 的乘数（无换月/无表 = 1.0）。
+
+        `day` 只用来把 3 位郑商所代码解析到正确年份（见 `_contract_year_code`）。
+        """
         try:
-            return _roll_scale_rec(self._roll_table(st), src_contract, dst_contract)
+            return _roll_scale_rec(self._roll_table(st), src_contract, dst_contract,
+                                   ref_day=day)
         except Exception:                    # noqa: BLE001 - 显示层兜底
             return 1.0
 
@@ -4353,7 +4431,12 @@ class PortfolioRunner:
         dst = str(getattr(st, "underlying", "") or "")
         if not src or not dst:
             return entry
-        f = self._roll_scale(st, src, dst)
+        day = ""
+        try:
+            day = self._asof_td(st)
+        except Exception:                    # noqa: BLE001
+            day = ""
+        f = self._roll_scale(st, src, dst, day=day or None)
         if f > 0 and math.isfinite(f):
             return entry * f
         return entry
@@ -5362,7 +5445,7 @@ class PortfolioRunner:
             try:
                 rec = self._roll_table(st)
                 raw_space = _contract_before_day(rec, today)
-                scale = _roll_scale_rec(rec, raw_space, target)
+                scale = _roll_scale_rec(rec, raw_space, target, ref_day=today)
             except Exception:                  # noqa: BLE001 - 折算失败按不折（老口径）
                 scale = 1.0
         def _one(fn) -> float:
@@ -5912,7 +5995,8 @@ class PortfolioRunner:
         src_space = str(getattr(st, "theo_sym", "") or "")
         if sig == cur_sig and cur_px > 0 and src_space and space \
                 and _contract_code(src_space) != _contract_code(space):
-            f = self._roll_scale(st, src_space, space)
+            f = self._roll_scale(st, src_space, space,
+                                 day=self._asof_td(st) or None)
             if f > 0 and math.isfinite(f) and abs(f - 1.0) > 1e-12:
                 st.theo_px = cur_px * f
                 st.theo_sym = space
