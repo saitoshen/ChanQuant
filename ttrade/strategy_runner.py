@@ -74,6 +74,7 @@ import time
 from dataclasses import dataclass, field
 
 import pandas as pd
+import numpy as np
 
 from ttrade import cross_live
 from ttrade import cross_ml
@@ -261,6 +262,19 @@ MISMATCH_GAP = 5.0
 # 返回「活引用」，实盘里真的断过一次，而断了不报错。
 POS_ANCHOR_SEC = 2.0
 
+# 同一合约上刚发过单（或别的策略还有单在途）时，要让后来的策略等多久才许动仓。
+#
+# 🔴 2026-12-16 eb2701 现场（`eb·多因子·1h` 与 `1h 2` 同一秒翻空）：
+#   两条策略的 `_legs()` 都读到同一份**旧的**账户多头 21 手，于是都发
+#   `SELL CLOSE 21 + OPEN x`；第一条的 CLOSE 21 成交后，第二条的 CLOSE 21
+#   被柜台打回 `[30] 平仓量超过持仓量`，只剩 OPEN 10 成交 —— 这条策略该开的
+#   31 手实际只开了 10 手（F 方案下发单即落定基线，被拒的那 21 手不会再补）。
+#   根因不是 delta 算错，是「账户反向仓」在同一瞬间被两个策略各平了一次。
+#   处置：同合约的调仓串行化 —— 别的策略在这合约上还有在途单，或刚发过单且
+#   持仓快照还没变化时，后来者让路（下一 tick 再算一遍，那时快照已更新）。
+#   5 秒只是兜底：正常持仓快照更新（柜台每秒一个查询、报单后还会让一拍）就释放。
+SYM_SETTLE_SEC = 5.0
+
 # 同一条不一致连续存在多久才往 `live.log` 写一行 `[MM]`。界面每 5 秒算一次，
 # 写进去的必须是「查了三分钟还没动」的那种，否则日志全是噪音。
 MM_LOG_SEC = 120.0
@@ -287,7 +301,7 @@ def drop_entry(st) -> None:
         fn()
         return
     for key, val in (("theo_px", 0.0), ("theo_day", ""), ("theo_sig", 0),
-                     ("theo_src", ""), ("theo_lots", 0),
+                     ("theo_src", ""), ("theo_sym", ""), ("theo_lots", 0),
                      ("theo_lots_sig", 0), ("theo_lots_src", "")):
         setattr(st, key, val)
 
@@ -339,6 +353,137 @@ def atr(df: pd.DataFrame, n: int = 14) -> float:
 #:           建仓价刷成「此刻的现价」。真发出委托照样升到 `order`。
 THEO_SIG, THEO_IB, THEO_ORDER, THEO_BT = "sig", "ib", "order", "bt"
 _THEO_RANK = {THEO_SIG: 1, THEO_BT: 1, THEO_IB: 2, THEO_ORDER: 3}
+
+
+def _contract_code(v) -> str:
+    """合约名归一化：`DCE.jm2701` / `dce.JM2701` / `jm2701` → `jm2701`。"""
+    s = str(v or "").strip().lower()
+    if not s:
+        return ""
+    return s.rsplit(".", 1)[-1]
+
+
+def _contract_on_day(rec, day) -> str:
+    """`day` 当天生效的主力合约（含当天换月后的新合约）。
+
+    换月发生在交易日开始时（夜盘 21:00 归下一交易日），所以「当天那根 bar」
+    已经属于新合约。`rec` 为空 / 日期认不出来返回空串。
+    """
+    d = str(day or "")[:10]
+    if not d or rec is None or getattr(rec, "empty", True):
+        return ""
+    try:
+        ds = pd.to_datetime(rec["switch_date"]).dt.strftime("%Y-%m-%d").tolist()
+    except Exception:                       # noqa: BLE001
+        return ""
+    hit = -1
+    for i, x in enumerate(ds):
+        if x <= d and (hit < 0 or x >= ds[hit]):
+            hit = i
+    if hit >= 0:
+        return str(rec["new_tq"].iloc[hit] or "")
+    return str(rec["old_tq"].iloc[0] or "") if len(ds) else ""
+
+
+def _contract_before_day(rec, day) -> str:
+    """`day` **之前**（不含当天换月）生效的主力合约。
+
+    主连原始序列里「昨收」那根 bar 属于换月前的合约 —— 换月日是 `D` 时，
+    前一交易日收盘仍是老合约的价。用它才不会被换月跳空当成当日盈亏。
+    """
+    d = str(day or "")[:10]
+    if not d or rec is None or getattr(rec, "empty", True):
+        return ""
+    try:
+        ds = pd.to_datetime(rec["switch_date"]).dt.strftime("%Y-%m-%d").tolist()
+    except Exception:                       # noqa: BLE001
+        return ""
+    # `_contract_on_day` 的查找从后往前找 `switch_date < d` 的最后一条；
+    # 这里直接找 `switch_date >= d` 的第一条，它的 old_tq 就是「之前的主力」。
+    ordered = sorted(range(len(ds)), key=lambda i: ds[i])
+    for i in ordered:
+        if ds[i] >= d:
+            return str(rec["old_tq"].iloc[i] or "")
+    return str(rec["new_tq"].iloc[ordered[-1]] or "")
+
+
+def _td_vec(index) -> pd.DatetimeIndex:
+    """K 线时间戳 → 交易日（夜盘 20:00 后归下一个工作日，周末顺延）。
+
+    和 `daylimit.trading_day()` 同一套规则，只是批量算给整帧用：换月表的
+    `switch_date` 是交易日，判断「这根 bar 属于哪个主力合约」必须按交易日，
+    不能按自然日（12-15 21:00 的夜盘 bar 已经属于 12-16 新合约）。
+    """
+    s = pd.DatetimeIndex(pd.to_datetime(index))
+    d = s.normalize()
+    night = np.asarray(s.hour >= 20, dtype=bool)
+    if night.any():
+        d = d + pd.to_timedelta(night.astype(int), unit="D")
+    wd = np.asarray(pd.DatetimeIndex(d).weekday)
+    add = np.where(wd == 5, 2, np.where(wd == 6, 1, 0))
+    if add.any():
+        d = d + pd.to_timedelta(add, unit="D")
+    return pd.DatetimeIndex(d)
+
+
+def _adj_series_of(rec):
+    """由主力切换表算出的**现成复权因子序列**（`tqfetch.adj_factor_series`）。
+
+    后复权口径、最新一段 = 1：某天的因子就是「那天的原始价 → 最新主力合约价」
+    的累计比例。换月拼接 / 昨收折算一律复用它，不再自己造第二套 ratio 连乘。
+    """
+    if rec is None or getattr(rec, "empty", True):
+        return None
+    try:
+        from ttrade import tqfetch
+
+        r = (rec.sort_values("switch_date")
+             if "switch_date" in getattr(rec, "columns", ()) else rec)
+        ser = tqfetch.adj_factor_series(r)
+        return ser if ser is not None and len(ser) else None
+    except Exception:                       # noqa: BLE001
+        return None
+
+
+def _contract_factors(rec) -> dict:
+    """合约代码 → 该合约在复权因子序列里的累计因子（最新主力 = 1.0）。
+
+    表是链式的：第 k 条记录 `old_tq → new_tq` 的 `ratio` 就是老合约因子 / 新合约
+    因子。直接用 `adj_factor_series` 的因子值取值，不另写一遍连乘。
+    """
+    ser = _adj_series_of(rec)
+    if ser is None:
+        return {}
+    try:
+        r = rec.sort_values("switch_date")
+        vals = ser.to_numpy(dtype=float)
+        n = len(r)
+        if len(vals) != n + 1:
+            return {}
+        out = {_contract_code(r["old_tq"].iloc[0]): float(vals[0])}
+        for k in range(n):
+            out[_contract_code(r["new_tq"].iloc[k])] = float(vals[k + 1])
+        return out
+    except Exception:                       # noqa: BLE001
+        return {}
+
+
+def _roll_scale_rec(rec, src, dst) -> float:
+    """`src` 合约价格空间 → `dst` 合约空间的比例（乘数）。
+
+    直接取 `adj_factor_series` 的累计因子作比：`factor(src) / factor(dst)`。
+    老合约 → 新合约 = `ratio`（如 jm2701 → jm2705 = 0.907785）；反向取倒数。
+    找不到 / 无表返回 1.0（不折，不炸显示）。
+    """
+    s, t = _contract_code(src), _contract_code(dst)
+    if not s or not t or s == t:
+        return 1.0
+    m = _contract_factors(rec)
+    a, b = m.get(s), m.get(t)
+    if not (a and b and a > 0 and b > 0
+            and math.isfinite(a) and math.isfinite(b)):
+        return 1.0
+    return a / b
 
 
 def _as_float_seq(v, n: int):
@@ -547,6 +692,9 @@ class Entry:
     px: float = 0.0         # 建仓价（原始价口径，已折回复权）
     day: str = ""           # 建仓交易日（夜盘归次日）
     src: str = ""           # 建仓价来源：order / ib / sig / bt
+    #: `px` 所在的**合约价格空间**（如 `DCE.jm2701`）。换月后按切换表 ratio
+    #: 折到当前主力；空串 = 老状态 / 自检桩，不做折算（老口径）。
+    sym: str = ""
     lots_sig: int = 0       # 这个手数是给哪个方向算的，方向一变就作废
     lots_src: str = ""      # 手数来源：sig / ib
 
@@ -715,6 +863,14 @@ class SlotState:
     @theo_src.setter
     def theo_src(self, v) -> None:
         self._e().src = str(v or "")
+
+    @property
+    def theo_sym(self) -> str:
+        return self._e().sym
+
+    @theo_sym.setter
+    def theo_sym(self, v) -> None:
+        self._e().sym = str(v or "")
 
     @property
     def theo_lots(self) -> int:
@@ -1357,6 +1513,9 @@ class PortfolioRunner:
         self._pos_warned = 0.0
         # 上一次重挂持仓引用的时刻。见 `POS_ANCHOR_SEC` / `_reanchor()`
         self._pos_ts = 0.0
+        # 同合约调仓串行化闸门：合约 -> (发单前的(多,空), 最近一次发单/追单活动时刻)。
+        # 见 `SYM_SETTLE_SEC` / `_sym_busy()` / `_arm_sym_gate()`
+        self._sym_gate: dict[str, tuple[tuple[int, int], float]] = {}
         # 界面想看的实时 K 线。放这里而不是让界面直接读 `_klines`：那是天勤的
         # 活引用，只有 worker 线程能动，跨线程读会撞上它正在被写的时刻。
         self._want: list[str] = []
@@ -3387,6 +3546,16 @@ class PortfolioRunner:
                         s.theo_day = day0
                         s.theo_sig = 1 if want > 0 else -1
                         s.theo_src = THEO_BT
+                        # 建仓价 `entry_px` 是那份帧的前复权价 ⇒ 属于帧末交易日
+                        # 主力合约的价格空间（换月后按切换表折到当前主力用）
+                        try:
+                            fr = frames.get(key)
+                            rec = self._roll_table(s)
+                            d_last = _td_vec([fr.index[-1]])[0] if fr is not None and len(fr) else None
+                            s.theo_sym = (_contract_on_day(rec, f"{d_last:%Y-%m-%d}")
+                                          if d_last is not None else "")
+                        except Exception:            # noqa: BLE001 - 没表就老口径
+                            s.theo_sym = ""
                         # 建仓日不是今天 ⇒ 这一腿算隔夜仓，当日盈亏按昨收盯市
                         if day0 and day0 < today_td:
                             overnight += 1
@@ -3394,6 +3563,7 @@ class PortfolioRunner:
                         # 这一腿回测末态是空仓：理论仓 0，建仓价一起清掉
                         s.theo_px, s.theo_day, s.theo_sig, s.theo_src = \
                             0.0, "", 0, ""
+                        s.theo_sym = ""
                     if want != prev:
                         applied += 1
                 if sched_td:
@@ -4024,6 +4194,63 @@ class PortfolioRunner:
         if msg:
             self._log(f"{st.title()}：{msg}")
 
+    def _roll_table(self, st):
+        """这个品种的**主力切换表**（短缓存，库变了立刻失效）。
+
+        换月信息是策略理论盈亏的唯一价格空间依据：`theo_px` 记的是哪个合约的价、
+        昨收基准属于哪个合约，都靠它折到当前主力。缓存 5 秒，避免界面每次刷新
+        都开一次 DuckDB；但用户补完切换表后 5 秒内一定生效。
+        """
+        cfg = getattr(st, "cfg", None)
+        sym = str(getattr(cfg, "symbol", "") or "")
+        ex = str(getattr(cfg, "exchange", "") or "")
+        if not sym or not ex:
+            return pd.DataFrame()
+        key = (sym, ex)
+        cache = getattr(self, "_roll_tbl", None)
+        if cache is None:
+            cache = self._roll_tbl = {}
+        now = time.time()
+        hit = cache.get(key)
+        if hit is not None and now - hit[0] < 5.0:
+            return hit[1]
+        try:
+            from ttrade import tqstore
+
+            rec = tqstore.load_switch(sym, ex)
+        except Exception:                    # noqa: BLE001 - 读不到表不影响老口径
+            rec = pd.DataFrame()
+        if rec is None:
+            rec = pd.DataFrame()
+        cache[key] = (now, rec)
+        return rec
+
+    def _roll_scale(self, st, src_contract: str, dst_contract: str) -> float:
+        """`src_contract` 价格空间 → `dst_contract` 的乘数（无换月/无表 = 1.0）。"""
+        try:
+            return _roll_scale_rec(self._roll_table(st), src_contract, dst_contract)
+        except Exception:                    # noqa: BLE001 - 显示层兜底
+            return 1.0
+
+    def _theo_price_now(self, st) -> float:
+        """`st.theo_px` 折到**当前主力合约**的价格空间。
+
+        理论置仓价可能在老合约的价空间里（换月前记的下单价 / 回测冷启动播种），
+        直接拿新合约现价比就是一条换月价差当成盈亏（JM 2026-12-16 因此凭空
+        −38 万）。有 `theo_sym` 时才折 —— 老状态/自检桩没这个字段，保持原值。
+        """
+        entry = float(getattr(st, "theo_px", 0.0) or 0.0)
+        if not (entry > 0):
+            return entry
+        src = str(getattr(st, "theo_sym", "") or "")
+        dst = str(getattr(st, "underlying", "") or "")
+        if not src or not dst:
+            return entry
+        f = self._roll_scale(st, src, dst)
+        if f > 0 and math.isfinite(f):
+            return entry * f
+        return entry
+
     def _switch_between(self, sym: str, ex: str, after) -> bool:
         """`after` 之后（不含）有没有发生过主力换月。"""
         try:
@@ -4249,10 +4476,86 @@ class PortfolioRunner:
                 cache[ck] = (now, crossed)
         if not crossed:
             return True
-        self._base_note(st, "库尾之后有换月 —— 复权因子要按新切换表重刷整段历史，"
-                              "本根不算信号（已叫天勤补库，补完自动恢复）")
+        self._base_note(st, "库尾之后有换月 —— 本根按切换表复权因子修正拼接"
+                              "（后台同时催天勤补库重刷整段因子）")
         self._maybe_switch_topup(st)
         return False
+
+    def _roll_merge(self, st: SlotState, base: pd.DataFrame,
+                    live: pd.DataFrame):
+        """库尾之后跨换月：**按切换表的复权因子直接重新拼接**历史 + 实时。
+
+        用户 2026-12-16：「最主要需要把行情按照换月价差做修正拼接，不然信号
+        会不准确了」「已经有复权函数，直接使用就可以了吧」。所以这里不再自己
+        写 ratio 连乘，直接复用 `tqfetch.adj_factor_series()` + `factor_at()`：
+
+        - 实时段每根按自己的交易日取累计因子（新主力那根 = 1）；
+        - 历史段是 `load_main(adjust="qfq")` 给的（已除以库尾那根因子），逐根
+          校正到同一个锚（实时段末根所在合约）：`raw × factor / factor(锚)`；
+        - 新追加的实时段价格乘各自因子，`adj_factor` / `price_scale` 一并写对。
+
+        这样接缝处是「前复权连续链」，不会出现旧合约价 + 新合约价拼出来的假
+        跳空；返回 None 表示没有切换表 / 无需折算，调用方退回 `merge_live`。
+        """
+        try:
+            if base is None or base.empty or live is None or live.empty:
+                return None
+            if getattr(live, "attrs", {}).get("live_is_adjusted"):
+                return None
+            rec = self._roll_table(st)
+            ser = _adj_series_of(rec)
+            if ser is None:
+                return None
+            from ttrade import tqfetch
+
+            fa_live = np.asarray(
+                tqfetch.factor_at(ser, _td_vec(live.index)), dtype=float)
+            if not len(fa_live):
+                return None
+            f_anchor = float(fa_live[-1])
+            if not (f_anchor > 0 and math.isfinite(f_anchor)):
+                return None
+            f_live = fa_live / f_anchor
+            f_base = np.asarray(
+                tqfetch.factor_at(ser, _td_vec(base.index)), dtype=float) / f_anchor
+
+            base_use = base.copy()
+            if "adj_factor" in base.columns:
+                db_f = pd.to_numeric(base["adj_factor"], errors="coerce").to_numpy(dtype=float)
+            else:
+                db_f = np.full(len(base), np.nan)
+            ok = np.isfinite(db_f) & (db_f > 0)
+            db_safe = np.where(ok, db_f, 1.0)
+            f_db_last = float(db_safe[-1]) if len(db_safe) else 1.0
+            if not (f_db_last > 0 and math.isfinite(f_db_last)):
+                f_db_last = 1.0
+            # 历史价 = raw × db_f / db_f_last；目标 = raw × factor / anchor
+            corr = (f_base * (f_db_last / db_safe) if ok.any()
+                    else f_base / max(float(f_base[-1]), 1e-12))
+            for col in ("open", "high", "low", "close"):
+                if col in base_use.columns:
+                    base_use[col] = (
+                        pd.to_numeric(base_use[col], errors="coerce")
+                        .to_numpy(dtype=float) * corr)
+            base_use["adj_factor"] = f_base
+            base_use["price_scale"] = f_base
+
+            merged = merge_live(base_use, live)
+            tail = np.asarray(merged.index > base.index[-1], dtype=bool)
+            if tail.any():
+                ft = (pd.Series(f_live, index=live.index)
+                      .reindex(merged.index[tail]).to_numpy(dtype=float))
+                ft = np.where(np.isfinite(ft) & (ft > 0), ft, 1.0)
+                for col in ("open", "high", "low", "close"):
+                    if col in merged.columns:
+                        arr = pd.to_numeric(merged.loc[tail, col],
+                                            errors="coerce").to_numpy(dtype=float)
+                        merged.loc[tail, col] = arr * ft
+                merged.loc[tail, "adj_factor"] = ft
+                merged.loc[tail, "price_scale"] = ft
+            return merged
+        except Exception:                    # noqa: BLE001 - 折算失败退回老路
+            return None
 
     def _attach_base(self, st: SlotState, base: pd.DataFrame,
                        live: pd.DataFrame) -> pd.DataFrame:
@@ -4384,15 +4687,18 @@ class PortfolioRunner:
                 live.attrs["live_is_adjusted"] = True
         if live is None or live.empty:
             return _degrade("合成目标周期后行情帧为空")
-        # 🔴 三个源统一：库尾之后跨了换月就**不算这一根**。`merge_live()` 给新增段
-        # 一律赋 `adj_factor = 1.0`（拿库尾当基准），跨换月时这个 1.0 是错的，
-        # 接缝会出现假跳空。修法只有「写库让因子整段重算」，所以这一根等库更新。
-        if not self._switch_guard(st, base, live):
-            return _degrade("库尾之后有换月，复权因子待重刷，本根不算信号 "
-                            f"（本地止于 {base.index[-1]:%m-%d %H:%M}）")
-        if live.index[0] > base.index[-1]:
+        # 🔴 库尾之后跨了换月：不再停算/降级，直接**按切换表的复权因子重新拼接**
+        # （用户 2026-12-16：「最主要需要把行情按照换月价差做修正拼接，不然信号
+        # 会不准确了」）。`merge_live()` 给新增段一律赋 `adj_factor = 1.0`
+        # （拿库尾当基准），跨换月时那个 1.0 是错的 ⇒ 接缝一根假跳空；这里改成走
+        # `_roll_merge()` 用现成 `adj_factor_series/factor_at` 把两边折到同一锚。
+        # `_switch_guard` 仍调用：它负责触发一次后台写库 + 重刷因子（DB 侧收盘后
+        # 自愈），但**不拦这一根信号**。
+        rolled = not self._switch_guard(st, base, live)
+        if live.index[0] > base.index[-1] and not rolled:
             # 本地历史太旧，和实时段接不上（中间断了一截）。硬拼会在断口造一次
             # 假跳空，比用原始价更糟 —— 退回实时原始价，并记一条日志
+            # （跨换月那一下走 `_roll_merge`；真缺交易日仍由下面 `_hole_days` 拦）
             self._log(f"{st.title()}：本地历史与实时段接不上，暂用实时原始价")
             return _degrade(f"本地历史与实时段接不上（本地止于 "
                             f"{base.index[-1]:%m-%d %H:%M}），用实时原始价 "
@@ -4400,7 +4706,12 @@ class PortfolioRunner:
         # **和回测同源同长**：`replay.run` 先按 `range_years` 切一刀（还多留
         # `WARMUP_BARS` 根预热），这里切同一刀。详情页画多少根、从哪根开始算，
         # 实盘就用同样那些根 —— 所见即所得。
-        merged = merge_live(base, live)
+        if rolled:
+            merged = self._roll_merge(st, base, live)
+            if merged is None or merged.empty:
+                merged = merge_live(base, live)
+        else:
+            merged = merge_live(base, live)
         miss = self._hole_days(merged)
         if miss:
             # 🔴 先用库里的最新进度自愈一次，再决定要不要报缺：`_qfq_base` 是
@@ -4891,7 +5202,7 @@ class PortfolioRunner:
             return 0.0
         return p if p > 0 and math.isfinite(p) else 0.0
 
-    def _day_base(self, st: "SlotState", today: str) -> tuple[float, str]:
+    def _day_base(self, st: "SlotState", today: str, contract: str = "") -> tuple[float, str]:
         """**昨收基准**（当日盈亏 / 已落袋那一半共用）—— 真昨收优先。
 
         🔴 **不能把 `_pre_px()` 排第一**（2026-12-02 用户报 NR 30m / 2h）：
@@ -4904,9 +5215,25 @@ class PortfolioRunner:
         `_prev_close()` 明确要求 `hour < 18`（夜盘 21:00 那根属于次日，不能当
         昨收）。所以顺序是 实时序列 → 本地库 → 昨结算兜底。
 
+        🔴 **换月日必须把昨收折到 `contract`（默认当前主力）的价空间**：
+        主连原始序列里昨天收盘那根还是**老合约**的价（JM 2026-12-16 换月：
+        昨收 1493 属于 jm2701，今天新主力 jm2705 现价 1358.5）。直接相减会把
+        −134.5 点的换月价差当亏损（48 手 × 60 = 38 万）。这里按切换表把
+        「`today` 之前生效的合约 → `contract`」的 ratio 折上去；落在最后那级
+        昨结算兜底时本来就读的是 `contract` 自己的盘口，不再折。
+
         返回 `(基准价, 说明)`；说明非空表示**退到了昨结算**，调用方必须写进
         note / 日志 —— 不能让用户把一个不同口径的数字当成昨收看。
         """
+        target = str(contract or getattr(st, "underlying", "") or "")
+        scale = 1.0
+        if target and getattr(st, "cfg", None) is not None:
+            try:
+                rec = self._roll_table(st)
+                raw_space = _contract_before_day(rec, today)
+                scale = _roll_scale_rec(rec, raw_space, target)
+            except Exception:                  # noqa: BLE001 - 折算失败按不折（老口径）
+                scale = 1.0
         for fn in (lambda: self._live_prev_close(st, today),
                    lambda: self._db_prev_close(st, today)):
             try:
@@ -4914,8 +5241,12 @@ class PortfolioRunner:
             except Exception:                  # noqa: BLE001 - 只影响显示
                 v = 0.0
             if v > 0 and math.isfinite(v):
+                if scale > 0 and math.isfinite(scale) and scale != 1.0:
+                    v = v * scale
                 return v, ""
         v = self._pre_px(st.underlying)
+        if not (v > 0 and math.isfinite(v)) and target and target != st.underlying:
+            v = self._pre_px(target)
         if v > 0 and math.isfinite(v):
             return v, "昨收没取到，退用昨结算价（口径不同，去数据管理补该品种历史）"
         return 0.0, ""
@@ -5301,10 +5632,12 @@ class PortfolioRunner:
         # 🔴 帧是**前复权**价，`_last_px` / `_pre_px` 是**实时报价**（原始价）。
         # 换月前后 adj_factor ≠ 1，直接拿前复权价当建仓价，乘出来的盈亏是错的
         # 价格空间的差（AG 早年能差 30%）。统一折回原始价，和报价同一个口径。
+        div_ok = False
         try:
             f = float(df["adj_factor"].iloc[j])
             if f > 0 and f == f:
                 px /= f
+                div_ok = True
         except (KeyError, IndexError, TypeError, ValueError):
             pass
         if not (px == px and px > 0):
@@ -5325,6 +5658,18 @@ class PortfolioRunner:
         # 不是持仓状态，只做多时还会被裁一刀（2026-12-02 碳酸锂）
         st.theo_sig = int(dir_eff)
         st.theo_src = THEO_SIG
+        # 价格所属合约空间：上面按 `df["adj_factor"].iloc[j]` 折回原始价时是
+        # **j 那根所在交易日**的主力；没折回则是帧末交易日的主力
+        try:
+            rec = self._roll_table(st)
+            if div_ok:
+                d_j = _td_vec([df.index[j]])[0]
+                st.theo_sym = _contract_on_day(rec, f"{d_j:%Y-%m-%d}")
+            else:
+                d_tail = _td_vec([df.index[-1]])[0]
+                st.theo_sym = _contract_on_day(rec, f"{d_tail:%Y-%m-%d}")
+        except Exception:                    # noqa: BLE001 - 没表就老口径
+            st.theo_sym = ""
 
     # ---- 理论建仓价：由策略自己写（主口径） ----
 
@@ -5334,7 +5679,7 @@ class PortfolioRunner:
         return _THEO_RANK.get(str(getattr(st, "theo_src", "") or ""), 0)
 
     def _put_theo(self, st: SlotState, px: float, sig: int, src: str,
-                  day: str = "") -> bool:
+                  day: str = "", space: str = "") -> bool:
         """把策略自己给出的建仓价写进去（`src` 见 `SlotState.theo_src`）。
 
         覆盖规则只有一条：**低档不许盖高档**。具体是
@@ -5343,6 +5688,9 @@ class PortfolioRunner:
         - 同档不覆盖 —— 同方向加仓会把「建仓价」刷成加仓价，持仓盈亏立刻假
           涨一截；反过来 `order` 一直在盖 `order` 也会让每次追单都把成本往上挪。
         - 方向变了（`sig` 和记着的那一波不同）**无条件覆盖**：这是新的一仓。
+
+        `space`：`px` 所在的合约（默认当前主力）。换月后 `_slot_pnl` 靠它把
+        建仓价折到新合约价空间，不能丢。
 
         返回是否真的写了。
         """
@@ -5364,9 +5712,11 @@ class PortfolioRunner:
         st.theo_day = day or self._asof_td(st)
         st.theo_sig = int(sig)
         st.theo_src = src
+        st.theo_sym = str(space or getattr(st, "underlying", "") or "")
         return True
 
-    def _note_order_entry(self, st: SlotState, delta: int, px: float) -> None:
+    def _note_order_entry(self, st: SlotState, delta: int, px: float,
+                          symbol: str = "") -> None:
         """`_send()` 出口：**策略真正下出这一笔**时记下它的价格（主口径）。
 
         为什么用下单价而不是成交回报：成交回报要到 `_chase` 下一轮才回来，
@@ -5381,12 +5731,31 @@ class PortfolioRunner:
 
         只在**开仓 / 反手**时写（`delta` 方向 == 目标方向）。减仓不写 —— 减仓
         的低价不是建仓价。
+
+        🔴 **换月接力不能把连续持仓的建仓价刷成新合约开仓价**：
+        老合约上的仓还持着、主力换了，`_rebalance` 会先平老合约再在新合约
+        开出同方向单子。这一笔是同一笔理论的延续，不是新开仓；旧 `theo_px`
+        在旧合约价空间，折到新合约空间后原样保留（`theo_sym` 更新为新合约）。
+        刷掉的话持仓盈亏会从「整段连续持仓」瞬间跳成「只剩新合约这一腿」，
+        和 `bt` 播种 / 回测口径分叉。
         """
         tgt = int(getattr(st, "target", 0) or 0)
         if not tgt or not delta:
             return
         if (1 if tgt > 0 else -1) != (1 if delta > 0 else -1):
             return                      # 这一笔是平仓，不是建仓
+        sig = 1 if tgt > 0 else -1
+        space = str(symbol or getattr(st, "underlying", "") or "")
+        cur_px = float(getattr(st, "theo_px", 0.0) or 0.0)
+        cur_sig = int(getattr(st, "theo_sig", 0) or 0)
+        src_space = str(getattr(st, "theo_sym", "") or "")
+        if sig == cur_sig and cur_px > 0 and src_space and space \
+                and _contract_code(src_space) != _contract_code(space):
+            f = self._roll_scale(st, src_space, space)
+            if f > 0 and math.isfinite(f) and abs(f - 1.0) > 1e-12:
+                st.theo_px = cur_px * f
+                st.theo_sym = space
+                return
         # 🔴 `day` 必须和 `_day_td()` 同一口径（2026-12-11 用户报原油夜盘策略）：
         # 原来不传，`_put_theo` 落到 `daylimit.trading_day()` = **此刻**的交易日。
         # 21:00 夜盘一开，此刻是「次一交易日」，而策略算的还是**今天日盘**那根
@@ -5400,8 +5769,8 @@ class PortfolioRunner:
         #
         # `_asof_td()` 本来就是「策略最后一根 K 线所属的交易日」，正是
         # `_day_td()` 用的那个 —— 两边取同一个值，`theo_day == td` 才判得对。
-        self._put_theo(st, px, 1 if tgt > 0 else -1, THEO_ORDER,
-                       day=self._asof_td(st))
+        self._put_theo(st, px, sig, THEO_ORDER,
+                       day=self._asof_td(st), space=space)
         # 当日流水：开仓也落一行**内存腿**（用户 2026-11-29「实时的当日开仓
         # 平仓要记录下来」，且「不要用 json 这种持久化设计」）。金额不用它算 ——
         # 持仓浮动的基准是 `theo_px`，这里只为「这一行今天开过仓」留个据
@@ -5821,6 +6190,10 @@ class PortfolioRunner:
         if entry <= 0:
             return (price, float("nan"), float("nan"),
                     "策略还没给出建仓价（这一笔的委托还没发出去）")
+        # 🔴 换月：建仓价在**旧合约价空间**里时，先按切换表 ratio 折到当前
+        # 主力合约再和 `px` 相减（`theo_sym` 老状态为空则不折）。不折的话
+        # 换月价差整段被当成持仓浮亏（JM 2026-12-16 48 手 × 60：−23.6 万）。
+        entry = self._theo_price_now(st)
         pos = (px - entry) * qty * mult
         # 🔴 「当日」= `_day_td`：策略最后一根 K 线所属的交易日，与最近一笔
         # **平仓真的成交**的交易日，取较晚的那个。不是此刻：
@@ -5855,7 +6228,8 @@ class PortfolioRunner:
         day = (px - pre) * qty * mult + real
         return price, day, pos, note
 
-    def _note_order_close(self, st: SlotState, delta: int, px: float) -> None:
+    def _note_order_close(self, st: SlotState, delta: int, px: float,
+                          symbol: str = "") -> None:
         """`_send()` 出口的**平仓那一半**：用**发单价**落一笔当日已落袋。
 
         为什么只有这里可信：平仓价是策略在这一刻真正报进交易所的价（对手价），
@@ -5904,11 +6278,13 @@ class PortfolioRunner:
         # 最后那级是「整段持仓盈亏」不是当日盈亏，只在前面全废时才用，
         # 而且必须留日志（白糖 2026-11-29 的 −2030 就是无提示地退到了它）。
         day = daylimit.trading_day()
-        pre, base_note = self._day_base(st, day)
+        # 基准折到**发单合约**（`symbol`，缺省当前主力）的价格空间：换月日昨收
+        # 还是老合约的价，直接和发单价相减会把换月价差当成已落袋盈亏
+        pre, base_note = self._day_base(st, day, symbol)
         if base_note:
             self._log(f"{st.title()}：{base_note}")
         if pre <= 0:
-            pre = float(getattr(st, "theo_px", 0) or 0)
+            pre = self._theo_price_now(st) or float(getattr(st, "theo_px", 0) or 0)
             self._log(f"{st.title()}：实时序列、本地库都拿不到昨收，"
                       f"这一笔已落袋暂用理论建仓价 {pre:.2f} 当基准 —— "
                       "那不是当日盈亏口径，去「数据管理」补一下该品种历史")
@@ -6034,7 +6410,15 @@ class PortfolioRunner:
         # 🔴 也**不能**用手上这份 `df`（策略周期）的最后一根：4h 的末根是夜盘
         # 22:00 那根，夜盘属于下一个交易日，它的 close 不是昨收（甲醇 2026-11-29
         # 就是这么把 −2250 算成 +150 的）。
-        pre, _ = self._day_base(st, today)
+        # 回测价（`exit_price`/`entry_price`）是这份帧的前复权价 ⇒ 在帧末交易日的
+        # 主力合约价空间里；昨收基准也要折到同一个空间再相减
+        try:
+            rec = self._roll_table(st)
+            d_last = _td_vec([df.index[-1]])[0]
+            space = _contract_on_day(rec, f"{d_last:%Y-%m-%d}")
+        except Exception:        # noqa: BLE001
+            space = ""
+        pre, _ = self._day_base(st, today, space)
         out = 0.0
         for t in trades:
             if getattr(t, "open_position", False):
@@ -6629,6 +7013,58 @@ class PortfolioRunner:
         self._mm_ts = 0.0
         return self.mismatch(fresh=True)
 
+    def _arm_sym_gate(self, symbol: str, sig=None) -> None:
+        """记下一笔刚发出 / 正在追的调仓，给同合约的其它策略让路（见 `_sym_busy`）。
+
+        `sig` 是**发单前**账户该合约的 (多, 空)。不传就沿用闸门里原来那份 ——
+        追单重报时不能拿「已经反映成交后」的快照当基线，否则持仓一变就把闸门
+        误判成「已经跟上」放行了。
+        """
+        if not symbol:
+            return
+        g = getattr(self, "_sym_gate", None)
+        if g is None:
+            g = self._sym_gate = {}
+        if sig is None:
+            old = g.get(symbol)
+            if old is not None:
+                sig = old[0]
+            else:
+                sig = (self._side_pos(symbol, "long"),
+                       self._side_pos(symbol, "short"))
+        g[symbol] = (sig, time.time())
+
+    def _sym_busy(self, symbol: str) -> bool:
+        """这个合约此刻还能不能发单。
+
+        🔴 2026-12-16 eb2701 现场：`eb·多因子·1h` 与 `eb·多因子·1h 2` 同一秒翻空，
+        两者的 `_legs()` 都读到同一份旧快照（账户多头 21 手），于是都拆成
+        「CLOSE 21 + OPEN x」；第一条的 CLOSE 21 成交后，第二条的 CLOSE 21 被
+        柜台打回 `[30] 平仓量超过持仓量`，只剩 OPEN 10 成交，理论该有的 31 手
+        只到位 10 手。账户反向仓被两条策略各平了一次 —— 执行层必须串行：
+
+          ① 本合约上还有任何槽位的在途单（含别的策略、含追单中）⇒ 等它了结；
+          ② 刚发过单、持仓快照还没变化 ⇒ `_legs()` 读到的还是旧的，继续等
+             （快照一变就放行；一直不变最多等 `SYM_SETTLE_SEC`，别卡死）。
+        """
+        if not symbol:
+            return False
+        slots = getattr(self, "_slots", None) or {}
+        for other in list(slots.values()):
+            for o in list(getattr(other, "pending", []) or []):
+                if getattr(o, "symbol", "") == symbol:
+                    return True
+        g = getattr(self, "_sym_gate", None)
+        if g and symbol in g:
+            sig, ts = g[symbol]
+            cur = (self._side_pos(symbol, "long"),
+                   self._side_pos(symbol, "short"))
+            if cur != sig or time.time() - ts >= SYM_SETTLE_SEC:
+                g.pop(symbol, None)
+            else:
+                return True
+        return False
+
     def _rebalance(self, st: SlotState) -> None:
         if not st.underlying:
             return
@@ -6650,6 +7086,8 @@ class PortfolioRunner:
                 st.retired.remove(sym)
                 continue
             # 不传 closeable ⇒ `_legs()` 按账户真实持仓净额平（反向持仓先平）
+            if self._sym_busy(sym):
+                return                   # 同合约还有单在途 / 快照没跟上，等下一 tick
             n = self._send(st, sym, -have)
             if n:
                 # 老合约上的理论仓跟着归零（新合约的仓另起一笔）
@@ -6689,6 +7127,11 @@ class PortfolioRunner:
         if delta == 0:
             st.rejects = 0
             st.reject_msg = ""
+            return
+        if self._sym_busy(st.underlying):
+            # 同一合约刚发过单 / 还有别的策略的单在途：等持仓快照跟上再算腿，
+            # 否则两个策略会拿同一份旧快照把账户那点反向仓各平一次（见 `_sym_busy`）。
+            # 这里**不落定** based_target，下一 tick 重新按 Δ 发。
             return
         if st.rejects >= MAX_REJECTS:
             return                       # `_chase` 已经停机，这里只是兜底
@@ -6826,7 +7269,8 @@ class PortfolioRunner:
 
     def _side_pos(self, symbol: str, side: str) -> int:
         """单边总持仓（手）。`side` 是 long / short。"""
-        p = self._pos.get(symbol) if self._pos is not None else None
+        _pos = getattr(self, "_pos", None)
+        p = _pos.get(symbol) if _pos is not None else None
         if p is None:
             return 0
 
@@ -7010,6 +7454,9 @@ class PortfolioRunner:
             st.last_action = "等盘口（这个合约还没收到行情，可能是冷门合约或刚开盘）"
             return 0
         parts = []
+        # 发单前的账户 (多, 空)：发完要让同合约的其它策略等这份快照变化（见 `_sym_busy`）
+        _sig0 = (self._side_pos(symbol, "long"),
+                 self._side_pos(symbol, "short"))
         for offset, vol in legs:
             # 🔴 `insert_order` / `place` 现在会**在柜台没受理时报错**
             # （`ReqOrderInsert` 返回非 0 就抛，见 `ctp_client.place`）。以前
@@ -7037,13 +7484,14 @@ class PortfolioRunner:
             parts.append(f"{offset} {vol}")
         if not parts:
             return 0
+        self._arm_sym_gate(symbol, _sig0)
         # 理论建仓价**由策略自己写**：这一刻真正报进交易所的价（对手价）。
         # 组合页那两列只认这个数，显示层不再按「下一根开盘 + 成本」去猜 ——
         # 猜出来的价碰到 K 线内（`intrabar`）那一族必错，触发价是盘中算的。
         if st is not self._align_slot:
-            self._note_order_entry(st, delta, price)
+            self._note_order_entry(st, delta, price, symbol=symbol)
             # 平仓那一半：用**这一笔的发单价**落当日已落袋（见 `_note_order_close`）
-            self._note_order_close(st, delta, price)
+            self._note_order_close(st, delta, price, symbol=symbol)
         st.last_action = (
             f"{'买' if direction == 'BUY' else '卖'} {' + '.join(parts)} 手 @ {price:.2f}"
         )
@@ -7186,23 +7634,27 @@ class PortfolioRunner:
             # 之前问一句 —— 它卡在 ALIVE 上时，下面所有分支都表现得像「正常在途」
             self._ack_note(st, o)
 
-            if status == "FINISHED":
-                self._book(st, o, o.volume)
-                st.last_action = "已成交"
-                st.rejects = 0
-                st.reject_msg = ""
-                orderbook.forget(self._book_key, o.order_id)
-                continue
-
-            if status == "DEAD":
-                # 撤单 / 拒单之前可能已经成交了一部分，先把这部分记进账本，
-                # 再把 `o.volume` 减掉 —— 不减的话重报会按原手数再发一遍，
-                # 成交之后就是「本该 5 手，实际 8 手」。
+            # 🔴 2026-12-16 NR 20号胶现场：天勤账户（快期模拟）撤单成功后
+            #   `status` 也会翻成 `FINISHED`（不是 CTP 的 `DEAD`），而
+            #   `volume_left` 仍是未成交手数。原来只看 `status == "FINISHED"`
+            #   就当「全部成交」：`_book(o.volume)` 记一笔假成交、把单子从
+            #   `pending` 摘掉，`_chase` 于是只撤了一次就结束 —— 界面上就是
+            #   「报单一次、撤单一次」，设置的最多追 5 次一次都没发生。
+            #   现在两种终态都按 `volume_left` 算真实成交量；剩下没成交的：
+            #     · 自己撤的（phase == "cancelling"）⇒ 进追单重报；
+            #     · 不是自己撤的（拒单 / 被交易所撤）⇒ 走拒单计数那条路。
+            if status in ("FINISHED", "DEAD"):
                 filled = max(0, o.volume - left)
                 if filled:
                     self._book(st, o, filled)
                     o.volume -= filled
                 orderbook.forget(self._book_key, o.order_id)
+                if o.volume <= 0:
+                    st.last_action = "已成交"
+                    st.rejects = 0
+                    st.reject_msg = ""
+                    self._arm_sym_gate(o.symbol)
+                    continue
                 if o.phase != "cancelling":
                     # 不是我们撤的：拒单、涨跌停打回、资金不足……
                     # 只记一笔是不够的 —— `_rebalance` 下一轮照样再发，而 tick
@@ -7225,17 +7677,19 @@ class PortfolioRunner:
                         st.error = f"连续 {st.rejects} 次被拒，已停机：{why}"
                         st.running = False
                         self._log(f"{st.title()}：{st.error}")
+                    self._arm_sym_gate(o.symbol)
                     continue
-                if o.volume <= 0:
-                    continue             # 已经全部成交，只是状态翻成了 DEAD
+                # 自己撤的：撤单已确认，剩下的手数按追单设置重报
                 if o.retries >= self.chase.retries:
                     st.last_action = f"追单 {o.retries} 次仍未成交，放弃"
                     self._log(f"{st.title()}：{st.last_action}")
-                    orderbook.forget(self._book_key, o.order_id)
+                    self._arm_sym_gate(o.symbol)
                     continue
                 o.retries += 1
                 o.phase = "live"
                 o.ts = now
+                o.cancel_ts = 0.0
+                o.cancel_tries = 0
                 price = self._price_at(o.symbol, o.direction, self.chase.ticks * o.retries)
                 if self.chase.use_market and o.retries >= self.chase.retries:
                     price = float("nan")     # 天勤用 NaN 表示市价
@@ -7250,6 +7704,7 @@ class PortfolioRunner:
                         continue
                     o.order_id = self._order_id(again)
                     o.price = price
+                    self._arm_sym_gate(o.symbol)
                     # 末次追单可能是市价（`price` 是 NaN），别把「@ nan」写进日志
                     px_txt = "市价" if price != price else f"{price:.2f}"
                     st.last_action = f"追单第 {o.retries} 次 @ {px_txt}"

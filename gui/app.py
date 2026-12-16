@@ -8256,6 +8256,12 @@ class MainWindow(QMainWindow):
         self._sync_live_btn(False)
 
     def _on_live_started(self, key: str) -> None:
+        # 🔴 交易页的账户会话**不接管研究页**：研究页没点「启动实时」就只看本地
+        # 历史。以前这里无条件 `_live_started_from(key, "trade")`，于是用户在
+        # 交易页连上账户后，研究页会「偷偷」跟着实时重算（每帧 `merge_live` +
+        # 重绘），界面卡顿、日志刷满 `[LIVE]`，按钮却还是「启动实时」。
+        if not (hasattr(self, "study_live") and self.study_live.running):
+            return
         self._live_started_from(key, "trade")
 
     def _on_study_live_started(self, key: str) -> None:
@@ -8298,6 +8304,8 @@ class MainWindow(QMainWindow):
             return      # 换品种时旧线程收尾，新的已经在跑了，别把标签刷回去
         if self._live_src == "study":
             return      # 图还在研究页那条会话上，别把它的状态刷掉
+        if self._live_src != "trade":
+            return      # 交易页会话从没接管研究页，别动研究页的本地历史标签
         self._live_src = ""
         self.lbl_live.setText("本地历史")
         self.lbl_live.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
@@ -8317,11 +8325,13 @@ class MainWindow(QMainWindow):
         self.lbl_live_msg.setText("实时已停止（只显示本地历史）")
 
     def _on_live_log(self, msg: str) -> None:
-        self.lbl_live_msg.setText(msg)
+        if self._live_src == "trade":
+            self.lbl_live_msg.setText(msg)
         self.trade_page.on_log(msg)
 
     def _on_live_failed(self, msg: str) -> None:
-        self.lbl_live_msg.setText(msg)
+        if self._live_src == "trade":
+            self.lbl_live_msg.setText(msg)
         self.trade_page.on_failed(msg)
 
     def _on_live_state(self, st) -> None:
@@ -8357,6 +8367,9 @@ class MainWindow(QMainWindow):
 
     def _on_live_aux(self, snap) -> None:
         """worker 现算出展期 / IV 摘要：缓存起来，下一帧拼 K 线时只用一份。"""
+        if (self._live_src != "trade"
+                and not (hasattr(self, "study_live") and self.study_live.running)):
+            return          # 研究页没开实时，交易页会话的快照不往研究页塞
         self._live_aux_snap = dict(snap or {})
 
     def _on_live_bars(self, live_df) -> None:
@@ -8574,7 +8587,13 @@ class MainWindow(QMainWindow):
                         continue
                     if c not in out.columns:
                         out[c] = False if c != "stop_dist" else float("nan")
-                    out.loc[patch_idx, c] = sig.loc[patch_idx, c].to_numpy()
+                    vals = sig.loc[patch_idx, c]
+                    # 🔴 列类型对齐：回测结果里 `entry_long` 等是 bool 列，而
+                    # `run_strategy` 给的是 0/1 数值 → pandas 2.x 直接抛
+                    # `TypeError: Invalid value '[0 0 0]' for dtype 'bool'`
+                    if c != "stop_dist" and out[c].dtype == bool:
+                        vals = pd.to_numeric(vals, errors="coerce").fillna(0).astype(bool)
+                    out.loc[patch_idx, c] = vals.to_numpy()
                 return out
 
             cfg = self._factor_cfg()
@@ -8667,6 +8686,10 @@ class MainWindow(QMainWindow):
                     out[c] = ("" if c.endswith("_note") else float("nan"))
                 if out[c].dtype == object or c.endswith("_note"):
                     out.loc[patch_idx, c] = res.df.loc[patch_idx, c].to_numpy()
+                elif out[c].dtype == bool:
+                    out.loc[patch_idx, c] = (pd.to_numeric(res.df.loc[patch_idx, c],
+                                                           errors="coerce")
+                                             .fillna(0).astype(bool).to_numpy())
                 else:
                     out.loc[patch_idx, c] = res.df.loc[patch_idx, c].astype(float).to_numpy()
             # 因子列同样整段回填：`f_` 是原始量、`s_` 是标准化值（参与合成
