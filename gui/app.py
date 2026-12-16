@@ -1167,7 +1167,10 @@ class DataStore:
                           f"{type(exc).__name__}: {exc}", flush=True)
                 except Exception:                       # noqa: BLE001
                     pass
-            out = tqlive.merge_live(df, tail)
+            if str(period or "") in ("1d", "2d", "1w"):
+                out = tqlive.merge_live(df, tail)
+            else:
+                out = tqlive.merge_live_rolled(df, tail, sym, ex)
             return out if out is not None and len(out) else df
         except Exception:                        # noqa: BLE001
             return df
@@ -1751,6 +1754,10 @@ class MainWindow(QMainWindow):
         # 当前喂这张图的是哪条会话：`trade`（账户页连的）/ `study`（研究页
         # 「启动实时」）/ 空（只画本地历史）。两条同时跑时只让其中一条画
         self._live_src = ""
+        # 交易页刚发出「连接账户」、还没收到 started/failed 的那段空窗。
+        # 顶栏那行「正在连接…」靠它兜底：连接失败 / 全部断开时也要把它收回去，
+        # 不能因为 `_live_src` 还是空串就永远挂在「正在连接…」（2026-12-16 现场）
+        self._live_pending = False
         self._live_last = None                         # 上一根 bar 的时间，用来判断「新 bar」
         self._live_bar_key = None                      # 稳定 bar 桶（`live_bar_key`）
         self._live_aux_snap: dict = {}                 # 实时现算的展期 / IV 摘要
@@ -8084,6 +8091,7 @@ class MainWindow(QMainWindow):
         # 两条会话画的是同一张图，同品种同周期会互相把 `_live_last` 顶掉。账户
         # 这条连上之后本来就会喂研究页的 K 线（见上面的说明），研究页那条先收掉
         self._stop_study_live()
+        self._live_pending = True
         self.live.start(specs, pair[0], pair[1], period, need_history=False,
                         feed=feed or "")
         self.lbl_live_msg.setText("正在连接…")
@@ -8261,7 +8269,16 @@ class MainWindow(QMainWindow):
         # 交易页连上账户后，研究页会「偷偷」跟着实时重算（每帧 `merge_live` +
         # 重绘），界面卡顿、日志刷满 `[LIVE]`，按钮却还是「启动实时」。
         if not (hasattr(self, "study_live") and self.study_live.running):
+            # 但顶栏那行「正在连接…」必须收掉：连上了就换成连接摘要，否则它会
+            # 一直挂在「本地历史，正在连接…」（2026-12-16 TL 现场）
+            if self._live_pending:
+                self._live_pending = False
+                try:
+                    self.lbl_live_msg.setText(self._live_feed_text())
+                except Exception:                # noqa: BLE001
+                    pass
             return
+        self._live_pending = False
         self._live_started_from(key, "trade")
 
     def _on_study_live_started(self, key: str) -> None:
@@ -8269,6 +8286,7 @@ class MainWindow(QMainWindow):
 
     def _live_started_from(self, key: str, src: str) -> None:
         sym, _ex = split_key(key)
+        self._live_pending = False
         self._live_key = key
         # 图归最后启动的那条会话。两条同时跑时（研究页点了实时、交易页也连着），
         # 让各自的推送都往上画会互相把 `_live_last` 顶掉，表现是「一根 bar 反复重算」。
@@ -8305,6 +8323,18 @@ class MainWindow(QMainWindow):
         if self._live_src == "study":
             return      # 图还在研究页那条会话上，别把它的状态刷掉
         if self._live_src != "trade":
+            # 连接还没 started 就全断了（例如全部账户登录失败）：把顶栏的
+            # 「正在连接…」收回；已经写过失败原因的别覆盖
+            if self._live_pending:
+                self._live_pending = False
+                self.lbl_live.setText("本地历史")
+                self.lbl_live.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
+                try:
+                    if self.lbl_live_msg.text() == "正在连接…":
+                        self.lbl_live_msg.setText(
+                            "实时已停止（只显示本地历史；连接在「账户透视和交易」页）")
+                except Exception:                # noqa: BLE001
+                    pass
             return      # 交易页会话从没接管研究页，别动研究页的本地历史标签
         self._live_src = ""
         self.lbl_live.setText("本地历史")
@@ -8331,6 +8361,12 @@ class MainWindow(QMainWindow):
 
     def _on_live_failed(self, msg: str) -> None:
         if self._live_src == "trade":
+            self.lbl_live_msg.setText(msg)
+        elif self._live_pending:
+            # 连接还没 started 就失败：`_live_src` 是空串，以前这里直接不更新，
+            # 顶栏就一直停在「正在连接…」
+            self.lbl_live.setText("本地历史")
+            self.lbl_live.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
             self.lbl_live_msg.setText(msg)
         self.trade_page.on_failed(msg)
 
@@ -8472,7 +8508,15 @@ class MainWindow(QMainWindow):
         # 本地一根都没有（这个周期还没补过历史，或者补历史失败了）时也要画：
         # 实时段自己就是全部行情，3000 根 1h 足够算指标。早先这里在
         # `_live_base is None` 上直接 return，表现是「标签写着实时中、图一动不动」
-        merged = tqlive.merge_live(self._live_base, live_df)
+        # 跨换月：本地历史还停在老合约、实时已是新合约原始价时按切换表复权
+        # 对齐（同策略侧 `_roll_merge`），否则接缝会跳到另一个价格空间
+        _period_now = self._live_period or self._period()
+        if str(_period_now or "") in ("1d", "2d", "1w"):
+            merged = tqlive.merge_live(self._live_base, live_df)
+        else:
+            _sym_now, _, _ex_now = str(self._live_key).rpartition("_")
+            merged = tqlive.merge_live_rolled(
+                self._live_base, live_df, _sym_now, _ex_now)
         if merged.empty:
             return
         # 登记一份给「查看回测」用（零请求复用这条会话已经推下来的行情）
@@ -8518,7 +8562,15 @@ class MainWindow(QMainWindow):
             # 还没跑过一次完整回测：没有信号可增量，只把 K 线画出来
             self.view.update_kline(merged)
             return
-        show = tqlive.merge_live(base, merged)
+        _period_now = self._live_period or self._period()
+        _sym_now, _, _ex_now = str(self._live_key).rpartition("_")
+
+        def _merge_now(a, b):
+            if str(_period_now or "") in ("1d", "2d", "1w") or not (_sym_now and _ex_now):
+                return tqlive.merge_live(a, b)
+            return tqlive.merge_live_rolled(a, b, _sym_now, _ex_now)
+
+        show = _merge_now(base, merged)
         if show is None or show.empty:
             return
         # 🔴 **算因子必须喂全量历史**（2026-12-11 定位到的真因）。
@@ -8538,7 +8590,7 @@ class MainWindow(QMainWindow):
             full_base = self.store.get(self._live_key,
                                        self._live_period or self._period())
             if full_base is not None and len(full_base) > len(base):
-                calc = tqlive.merge_live(full_base, merged)
+                calc = _merge_now(full_base, merged)
                 if calc is None or calc.empty:
                     calc = show
         except Exception:                    # noqa: BLE001 - 拿不到全量就按老路走

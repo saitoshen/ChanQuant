@@ -178,7 +178,7 @@ from ttrade import symbols_info as SI
 from ttrade import tqlive
 from ttrade import uitrace
 from ttrade import workspace_store as WS
-from ttrade.tqlive import merge_live
+from ttrade.tqlive import merge_live, merge_live_rolled
 from ttrade.backtest import combine, combine_trades
 from ttrade.strategies import STRATEGIES, param_label
 from ttrade.strategy_runner import (GROUP_SEP, PortfolioRunner, day_on_market,
@@ -4263,6 +4263,21 @@ class PortfolioPage(QWidget):
                 pass
             return live
 
+    @staticmethod
+    def _rolled_merge(base, live, key: str = "", period: str = ""):
+        """实时段拼到历史后面：跨换月时按切换表复权因子对齐（同策略侧口径）。
+
+        日线（Tushare 口径）的换月序列和天勤切换表不一定同一天，保持原样不折；
+        分钟 / 天勤日线（1d_tq）走 `merge_live_rolled`，避免接缝跳到另一个合约的
+        价格空间（本地还停在换月前、实时已是新合约原始价）。
+        """
+        if str(period or "") in ("1d", "2d", "1w") or not key:
+            return merge_live(base, live)
+        sym, _, ex = str(key).rpartition("_")
+        if not (sym and ex):
+            return merge_live(base, live)
+        return merge_live_rolled(base, live, sym, ex)
+
     def _merge_seg(self, base, live, title: str = "", key: str = "",
                    period: str = ""):
         """把实时段拼到本地历史后面。拼不上就**原样退回**，绝不硬拼。
@@ -4281,7 +4296,7 @@ class PortfolioPage(QWidget):
             return base
         live = self._attach_seg_aux(base, live, key, period, title)
         try:
-            merged = merge_live(base, live)
+            merged = self._rolled_merge(base, live, key, period)
         except Exception as exc:      # noqa: BLE001
             self._on_log(f"{title}：实时段拼不上（{type(exc).__name__}: {exc}），"
                          "回测只用本地历史")
@@ -5058,7 +5073,10 @@ class PortfolioPage(QWidget):
             # 每 5 秒跑一次的刷新**没挂 —— 于是图上最终看到的是这一份。
             live = self._attach_seg_aux(
                 self._live_base, live, cfg.key(), cfg.period, cfg.title())
-            df = merge_live(self._live_base, live)
+            df = self._rolled_merge(
+                self._live_base, live,
+                f"{getattr(cfg, 'symbol', '')}_{getattr(cfg, 'exchange', '')}",
+                str(getattr(cfg, "period", "") or ""))
             if df is None or df.empty:
                 return
             # 🔴 图上不能把「中间缺了几天」画成连续走势：本地历史停在 11-10、
@@ -5076,7 +5094,16 @@ class PortfolioPage(QWidget):
                         "策略此时不会交易，请先在「数据管理」补该品种历史")
             rp = replay.run(cfg, df, extra=self._extra_periods(cfg))
         except Exception as exc:  # noqa: BLE001
-            self._on_failed(f"实时 K 线刷新失败：{type(exc).__name__}: {exc}")
+            # 红字只显示一行、几秒后就被别的消息盖掉；堆栈同时写进错误日志
+            # （`logs/error_*.log`），下次报「实时 K 线刷新失败」能直接查
+            import traceback as _tb
+            _msg = f"实时 K 线刷新失败：{type(exc).__name__}: {exc}"
+            try:
+                from ttrade import eventlog
+                eventlog.emit("error", _msg + "\n" + _tb.format_exc())
+            except Exception:      # noqa: BLE001
+                pass
+            self._on_failed(_msg)
             return
         if not rp.ok:
             return
@@ -5129,7 +5156,8 @@ class PortfolioPage(QWidget):
             if not key or key not in base or live is None or live.empty:
                 continue
             try:
-                merged = merge_live(base[key], live)
+                merged = self._rolled_merge(
+                    base[key], live, key, str(getattr(cfg, "period", "") or ""))
                 if merged is None or merged.empty:
                     continue
                 base[key] = merged          # 下一轮在最新这份上继续拼
@@ -5143,7 +5171,14 @@ class PortfolioPage(QWidget):
                     df_show = rp.df if rp.ok else merged
                 view.update_leg_kline(key, df_show)
             except Exception as exc:  # noqa: BLE001
-                self._on_log(f"{key} 实时 K 线刷新失败：{type(exc).__name__}: {exc}")
+                import traceback as _tb
+                _msg = f"{key} 实时 K 线刷新失败：{type(exc).__name__}: {exc}"
+                try:
+                    from ttrade import eventlog
+                    eventlog.emit("error", _msg + "\n" + _tb.format_exc())
+                except Exception:      # noqa: BLE001
+                    pass
+                self._on_log(_msg)
 
     def _render_diag(self, t, i: int, cfg) -> None:
         """三列资金占用：平均开仓占用 / 峰值保证金占用 / 利用率。

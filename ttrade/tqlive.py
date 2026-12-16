@@ -386,6 +386,147 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     return merged
 
 
+_ROLL_SER: dict = {}
+
+
+def _switch_factor_series(symbol: str, exchange: str, ttl: float = 15.0):
+    """该品种的复权因子序列（`tqfetch.adj_factor_series`），带短缓存。
+
+    GUI 的组合页 / 研究页每几秒刷新一次 K 线，每次都开 DuckDB 读切换表太浪费；
+    缓存 ttl 秒，切换表更新后最多这么久生效。
+    """
+    if not symbol or not exchange:
+        return None
+    key = (str(symbol), str(exchange))
+    now = time.time()
+    hit = _ROLL_SER.get(key)
+    if hit is not None and now - hit[0] < ttl:
+        return hit[1]
+    ser = None
+    try:
+        from . import tqstore
+        from .tqfetch import adj_factor_series
+
+        rec = tqstore.load_switch(key[0], key[1])
+        if rec is not None and len(rec) and "ratio" in rec.columns:
+            if "switch_date" in rec.columns:
+                rec = rec.sort_values("switch_date")
+            s = adj_factor_series(rec)
+            if s is not None and len(s):
+                ser = s
+    except Exception:                        # noqa: BLE001 - 读不到切换表按老口径
+        ser = None
+    if len(_ROLL_SER) > 64:
+        _ROLL_SER.clear()
+    _ROLL_SER[key] = (now, ser)
+    return ser
+
+
+def merge_live_rolled(local: pd.DataFrame, live: pd.DataFrame,
+                      symbol: str = "", exchange: str = "") -> pd.DataFrame:
+    """`merge_live` + **跨换月时按切换表复权因子对齐**（界面 K 线用）。
+
+    策略侧的 `_roll_merge()` 做的是同一件事。这里给研究页 / 组合页补上：
+    本地历史如果停在换月前（qfq 基准仍是老合约的因子），而实时段已经是新合约
+    的原始价，直接 `merge_live` 会在接缝处造一次假跳空 / 悬空 K 线。用
+    `adj_factor_series()` + `factor_at()` 把两段折到同一锚（实时段末根合约）：
+
+      · 历史段：`qfq 价 × (F_i / F_anchor) × (db_last / db_f_i)`；
+      · 新增段：`原始价 × (F_live / F_anchor)`。
+
+    `live_is_adjusted`（柜台序列自带前复权）或读不到切换表时退回普通合并。
+    """
+    if local is None or getattr(local, "empty", True) or live is None or live.empty:
+        return merge_live(local, live)
+    if getattr(live, "attrs", {}).get("live_is_adjusted"):
+        return merge_live(local, live)
+    ser = _switch_factor_series(symbol, exchange)
+    if ser is None:
+        return merge_live(local, live)
+    try:
+        import numpy as np
+
+        from .tqfetch import factor_at
+
+        td_b = pd.DatetimeIndex(trading_days(local.index))
+        td_l = pd.DatetimeIndex(trading_days(live.index))
+        f_b = np.asarray(factor_at(ser, td_b), dtype=float)
+        f_l = np.asarray(factor_at(ser, td_l), dtype=float)
+        if not len(f_l):
+            return merge_live(local, live)
+        f_anchor = float(f_l[-1])
+        if not (f_anchor > 0 and math.isfinite(f_anchor)):
+            return merge_live(local, live)
+        f_b = f_b / f_anchor
+        f_l = f_l / f_anchor
+
+        base_use = local.copy()
+        ps_last = None
+        if "price_scale" in base_use.columns:
+            try:
+                ps_last = float(pd.to_numeric(
+                    base_use["price_scale"], errors="coerce").iloc[-1])
+            except Exception:                # noqa: BLE001
+                ps_last = None
+        if ps_last is not None and math.isfinite(ps_last) and ps_last > 0:
+            # 帧里带 price_scale ⇒ 它已按「末根归一」复权过（qfq），换锚只是
+            # 一个常数倍 F_base_last / F_anchor（`price_scale` 末值就是
+            # F_base_last/F_load_last，所以常量 = f_b[-1] / ps_last）。
+            # 这条对「回测窗口裁过的 qfq 帧」也成立（列里的原始因子不是归一基准）。
+            ratio = float(f_b[-1]) / ps_last if len(f_b) else 1.0
+            corr = np.full(len(base_use), ratio, dtype=float)
+        elif "adj_factor" in base_use.columns:
+            db_f = pd.to_numeric(base_use["adj_factor"],
+                                 errors="coerce").to_numpy(dtype=float)
+            ok = np.isfinite(db_f) & (db_f > 0)
+            db_safe = np.where(ok, db_f, 1.0)
+            db_last = float(db_safe[-1]) if len(db_safe) else 1.0
+            if not (db_last > 0 and math.isfinite(db_last)):
+                db_last = 1.0
+            corr = np.where(ok, f_b * (db_last / db_safe), f_b)
+        else:
+            # 没有复权列时只能按「本地 qfq 已按末根归一」推：
+            # 目标空间只差一个常数倍 F_base_last / F_anchor
+            ratio = float(f_b[-1]) if len(f_b) else 1.0
+            corr = np.full(len(base_use), ratio, dtype=float)
+        for col in ("open", "high", "low", "close"):
+            if col in base_use.columns:
+                arr = pd.to_numeric(base_use[col],
+                                    errors="coerce").to_numpy(dtype=float)
+                base_use[col] = arr * corr
+        base_use["adj_factor"] = f_b
+        if "price_scale" in base_use.columns:
+            base_use["price_scale"] = f_b
+
+        merged = merge_live(base_use, live)
+        pos = np.flatnonzero(np.asarray(merged.index > local.index[-1],
+                                        dtype=bool))
+        if len(pos):
+            td_m = pd.DatetimeIndex(
+                trading_days(pd.DatetimeIndex(merged.index[pos])))
+            ft = np.asarray(factor_at(ser, td_m), dtype=float) / f_anchor
+            ft = np.where(np.isfinite(ft) & (ft > 0), ft, 1.0)
+            for col in ("open", "high", "low", "close"):
+                if col in merged.columns:
+                    arr = pd.to_numeric(merged[col], errors="coerce").to_numpy(
+                        dtype=float).copy()
+                    arr[pos] = arr[pos] * ft
+                    merged[col] = arr
+            if "adj_factor" in merged.columns:
+                arr = pd.to_numeric(merged["adj_factor"], errors="coerce").to_numpy(
+                    dtype=float).copy()
+                arr[pos] = ft
+                merged["adj_factor"] = arr
+            if "price_scale" in merged.columns:
+                arr = pd.to_numeric(merged["price_scale"], errors="coerce").to_numpy(
+                    dtype=float).copy()
+                arr[pos] = ft
+                merged["price_scale"] = arr
+        return merged
+    except Exception:                        # noqa: BLE001 - 折算失败退回老路
+        return merge_live(local, live)
+
+
 # ------------------------------------------------------------------ 会话
 
 

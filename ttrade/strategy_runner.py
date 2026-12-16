@@ -1000,6 +1000,8 @@ class SlotState:
     ib_entry_long: float = float("nan")    # 本根做多触发价
     ib_entry_short: float = float("nan")   # 本根做空触发价
     ib_stop_dist: float = float("nan")     # 止损距离（价格单位，= 倍数 × ATR）
+    # 本根 bar 的开盘价（触发时算手数用：回测 `fill = max(开, 触发价)`）
+    ib_bar_open: float = 0.0
     # 这一笔**实际挂的**止损价：绑在成交时的触发价上，不跟着 bar 走。
     # 重启会丢，`_ib_arm` 会按标记价补挂一条并写日志
     ib_stop: float = float("nan")
@@ -3324,7 +3326,12 @@ class PortfolioRunner:
                         df.index[-1], st.cfg.symbol, st.cfg.exchange, st.cfg.period):
                     # 和 `_refresh_signal` 同一条规矩：最后一根还在走，不算它
                     df = df.iloc[:-1]
+                # 价格空间合约要跟着帧穿过 trim / 挂衍生列（`attach_for_period`
+                # 会返回新表、把 attrs 丢光）——截面冷启动播种靠它写 `theo_sym`
+                roll_space = str(getattr(df, "attrs", {}).get("roll_space", "") or "")
                 df = self._with_aux(st, df)
+                if roll_space:
+                    df.attrs["roll_space"] = roll_space
                 x.put(k, last, df)
                 st.last_bar = last
             out[k] = x.get(k)
@@ -3346,11 +3353,23 @@ class PortfolioRunner:
             df = df.iloc[:-1]
         if len(df) < 2:
             return None
+        # 这份是 `_qfq_base`（`load_main(qfq)` 的缓存），价格空间锚在库尾那根的
+        # 交易日主力上 —— 记下来，截面播种时 `theo_sym` 才不会再折一次。
+        space = ""
+        try:
+            rec_sp = self._roll_table(st)
+            d_sp = _td_vec([df.index[-1]])[0]
+            space = _contract_on_day(rec_sp, f"{d_sp:%Y-%m-%d}")
+        except Exception:                        # noqa: BLE001 - 没表就老口径
+            space = ""
         try:
             df = self._with_aux(st, df)
         except Exception:                        # noqa: BLE001 - 衍生列拿不到也要能算
             pass
-        return _fill_trading_day(df)
+        df = _fill_trading_day(df)
+        if space:
+            df.attrs["roll_space"] = space
+        return df
 
     def _cross_load_period(self, cfg, period: str) -> dict:
         """截面第一步 / 第二步专用周期的**全品种**行情（前复权 + 衍生列 + 同区间）。
@@ -3546,14 +3565,23 @@ class PortfolioRunner:
                         s.theo_day = day0
                         s.theo_sig = 1 if want > 0 else -1
                         s.theo_src = THEO_BT
-                        # 建仓价 `entry_px` 是那份帧的前复权价 ⇒ 属于帧末交易日
-                        # 主力合约的价格空间（换月后按切换表折到当前主力用）
+                        # 建仓价 `entry_px` 是那份帧的前复权价 ⇒ 属于**帧价格空间
+                        # 所锚的合约**（`_roll_merge` 已把它折到实时段末根的合约上，
+                        # 与「帧最后一根是哪天」无关 —— 最后一根常被 iloc[:-1] 切掉，
+                        # 换月日切掉后就停在老合约的交易日上）。照最后一根日期取
+                        # 会写错成 jm2701，`_slot_pnl` 再乘一次 0.907785 ⇒ 建仓价
+                        # 二次折算（JM 2026-12-16 +57 万里多算 34 万）。
                         try:
                             fr = frames.get(key)
                             rec = self._roll_table(s)
-                            d_last = _td_vec([fr.index[-1]])[0] if fr is not None and len(fr) else None
-                            s.theo_sym = (_contract_on_day(rec, f"{d_last:%Y-%m-%d}")
-                                          if d_last is not None else "")
+                            space = str(getattr(fr, "attrs", {}).get("roll_space", "")
+                                        or "") if fr is not None else ""
+                            if not space:
+                                d_last = (_td_vec([fr.index[-1]])[0]
+                                          if fr is not None and len(fr) else None)
+                                space = (_contract_on_day(rec, f"{d_last:%Y-%m-%d}")
+                                         if d_last is not None else "")
+                            s.theo_sym = space
                         except Exception:            # noqa: BLE001 - 没表就老口径
                             s.theo_sym = ""
                         # 建仓日不是今天 ⇒ 这一腿算隔夜仓，当日盈亏按昨收盯市
@@ -3602,6 +3630,44 @@ class PortfolioRunner:
         legs = [(s.cfg.key(), int(s.target or 0)) for s in sts]
 
         def _price(key):
+            # 🔴 **必须用调仓那一根（权重行）的收盘价，不能用当前最新价，也不
+            # 能用帧末价**：
+            #   · `_mark_price` 取的是实时报价，每个 tick 都在变 —— 手数每 tick
+            #     都在漂，重新加载后又是一个数；
+            #   · 帧末也不稳：`decide()` 只在调仓行变化时才重算，而 step>1 时
+            #     最近调仓行往往早于帧末好几根（日线截面按固定时刻算更明显），
+            #     同一组权重拿帧末 close 折手数，等于用了调仓日之后的行情，
+            #     多来一根 bar / 重启一次手数就变。
+            # 回测 `trades_from_weights` 是 `|w| × f0 / (p0 × mt)`，`p0` 就是
+            # 权重行那根的 close（前复权），`f0` 是同行的 `price_scale`；
+            # 所以这里锁 `x.at`（`_weights_once` 写下的权重行时间戳）那一根，
+            # `close / price_scale` 还原成原始价，和回测同一个数。
+            fr = frames.get(key)
+            if fr is not None and len(fr):
+                try:
+                    j = len(fr) - 1
+                    try:
+                        at = getattr(x, "at", None)
+                        if at is not None:
+                            ts = pd.Timestamp(at)
+                            pos = int(fr.index.get_indexer([ts])[0])
+                            if pos < 0:
+                                pos = int(fr.index.searchsorted(ts, side="right")) - 1
+                            if 0 <= pos < len(fr):
+                                j = pos
+                    except Exception:            # noqa: BLE001 - 定位失败退帧末
+                        j = len(fr) - 1
+                    px = float(fr["close"].iloc[j])
+                    try:
+                        sc = float(fr["price_scale"].iloc[j])
+                    except Exception:            # noqa: BLE001
+                        sc = 1.0
+                    if sc > 0 and math.isfinite(sc):
+                        px = px / sc
+                    if px > 0 and math.isfinite(px):
+                        return px
+                except Exception:                # noqa: BLE001 - 退回旧口径
+                    pass
             s = by_key.get(key)
             return self._mark_price(s, frames[key]) if s is not None else 0.0
 
@@ -3749,7 +3815,13 @@ class PortfolioRunner:
             # 手数先在这里算好：它和信号无关，只跟价格 / ATR 有关；而信号从后台
             # 回来时**往往没有新 bar**（收盘之后更是永远等不到），那一刻现算手数
             # 既没有 df 也没有意义
-            st.lots = self._lots(st, self._mark_price(st, df),
+            # 基准手数用**已收盘帧的末根收盘价**，不用实时盘口最新价
+            # （后者每 tick 都变，重载/刷新一次手数就变一个数）
+            try:
+                _px0 = float(df["close"].iloc[-1])
+            except Exception:                # noqa: BLE001
+                _px0 = self._mark_price(st, df)
+            st.lots = self._lots(st, _px0,
                                  atr(df, st.cfg.stop_atr_n))
             pred = self._predictor_for(st)
             st.ml_fast = pred is not None
@@ -3769,7 +3841,11 @@ class PortfolioRunner:
         # 这里的 `df` 是行情帧，压根没有 `signal` 列（2026-12-11 因此整页无色）。
         # 正解在 `_signal()` 里 —— 它手上有策略刚算出的**完整 signal 序列**，
         # 顺手 `_note_frame_trade(st, 序列)` 切出今天最后一笔，零额外开销。
-        st.lots = self._lots(st, self._mark_price(st, df), atr(df, st.cfg.stop_atr_n))
+        try:
+            _px0 = float(df["close"].iloc[-1])
+        except Exception:                    # noqa: BLE001
+            _px0 = self._mark_price(st, df)
+        st.lots = self._lots(st, _px0, atr(df, st.cfg.stop_atr_n))
         if self._ib_on(st):
             # 🔴 方向以**状态机**为准（`theo_sig` 由 `_note_theo_entry` 从
             # `ib_open_trade` 写进来）。`signal` 列对 `sbbox_ib` 不是持仓状态，
@@ -3937,18 +4013,23 @@ class PortfolioRunner:
         st.ib_entry_long = lv["entry_long"]
         st.ib_entry_short = lv["entry_short"]
         st.ib_stop_dist = lv["stop_dist"]
-        # 「按止损金额定仓」：手数直接用**这一根的止损距离**算，
-        # 而不是 `stop_mult × ATR(stop_atr_n)` 反推 —— 后者要求
-        # `cfg.stop_mult` / `cfg.stop_atr_n` 和策略自己的参数一字不差，
-        # 改一个滑杆没同步另一个，仓位就按另一个风险在走，还不报错。
-        # 放在这里算：止损距离只有策略自己知道（它是 `atr_n × stop_mult`）
-        if (st.cfg.sizing or "").lower() == "risk":
+        try:
+            st.ib_bar_open = float(full["open"].iloc[-1])
+        except Exception:                    # noqa: BLE001
+            st.ib_bar_open = 0.0
+        # 手数用**这一根开盘之前就定型**的量算：`lv["stop_dist"]` 由
+        # `next_levels()` 取策略里 shift(1) / 上一根 ATR 那列，加上本根开盘价
+        # （已知），绝不拿正在走的这根 K 线的 high/low/close 算 ATR —— 那是前视。
+        # 回测同一处：`size_lots_intrabar(cfg, fill, cash, stop_d[i], mult)`。
+        if (st.cfg.sizing or "").lower() != "fixed":
             d = float(lv["stop_dist"])
             m = self._volume_multiple(st)
             if d == d and d > 0 and m > 0:
-                # 与回测同一个函数（`size_lots_intrabar`）；原来这里自己写了一遍
-                # `max(1, lots_round(risk_amount/(d×m)))`，是第三份副本
-                st.lots = int(size_lots_intrabar(bt_cfg(st.cfg), 0.0, 0.0, d, m))
+                n = int(size_lots_intrabar(bt_cfg(st.cfg),
+                                           float(st.ib_bar_open or 0.0),
+                                           0.0, d, m))
+                if n > 0:
+                    st.lots = n
         st.ib_fired = False
         st.ib_armed = True
 
@@ -4011,6 +4092,26 @@ class PortfolioRunner:
         st.theo_lots_sig = int(direction)
         st.theo_lots_src = THEO_IB
 
+    def _ib_trigger_lots(self, st: SlotState, ref: float) -> int:
+        """触发那一刻按**触发基准价**重算手数（和回测 `do_open` 同一套输入）。
+
+        回测 `fill = max(开, 触发价)`（做空 `min`），`size_lots_intrabar(cfg, fill,
+        cash, stop_d[i], mult)`；这里用本根开盘价与触发价合成同一个 ref。
+        `risk` 口径分子分母都不含价格，结果与 `_ib_arm` 一致；`capital` /
+        `budget` / `unit` 才需要这个价，避免拿「当根最新价 / 盘口价」去折。
+        """
+        try:
+            d = float(st.ib_stop_dist)
+            m = self._volume_multiple(st)
+            if d == d and d > 0 and m > 0 and ref > 0 and math.isfinite(ref):
+                n = int(size_lots_intrabar(bt_cfg(st.cfg), float(ref),
+                                           0.0, d, m))
+                if n > 0:
+                    return n
+        except Exception:                    # noqa: BLE001 - 算不出按原值
+            pass
+        return int(getattr(st, "lots", 0) or 0)
+
     def _intrabar_tick(self, st: SlotState) -> None:
         """每个 tick 拿最新价比一次触发价 / 止损价，越价就把目标仓改掉。
 
@@ -4049,8 +4150,11 @@ class PortfolioRunner:
 
         d = st.ib_stop_dist
         el, es = st.ib_entry_long, st.ib_entry_short
+        bo = float(getattr(st, "ib_bar_open", 0.0) or 0.0)
         if el == el and price >= el and not getattr(st.cfg, "short_only", False):
             # 禁止做多时多头触发价作废：价格冲上去了也不开多
+            ref = max(bo, float(el)) if (bo > 0 and math.isfinite(bo)) else float(el)
+            st.lots = self._ib_trigger_lots(st, ref)
             st.target = st.lots
             st.ib_fired = True
             st.ib_exit_pending = False     # 重新持仓了，上一笔的平仓账已清
@@ -4070,7 +4174,10 @@ class PortfolioRunner:
             # 不允许做空时忽略空头触发价。判据走 `replay.resolve_allow_short()`，
             # 不要看 `note`：`note` 只是备注（曾被当批次标签写），照它判会让
             # 回测能双向、实盘只做多（#145）
-            st.target = -st.lots
+            n = self._ib_trigger_lots(
+                st, min(bo, float(es)) if (bo > 0 and math.isfinite(bo)) else float(es))
+            st.lots = n
+            st.target = -n
             st.ib_fired = True
             st.ib_exit_pending = False
             self._latch_to_order(st, -1)
@@ -4553,6 +4660,19 @@ class PortfolioRunner:
                         merged.loc[tail, col] = arr * ft
                 merged.loc[tail, "adj_factor"] = ft
                 merged.loc[tail, "price_scale"] = ft
+            # 🔴 这份合并帧的价格空间锚在**实时段末根所在合约**上（历史段已乘
+            # factor/f_anchor）。后面 `_cross_step` 冷启动播种 / `_note_theo_entry`
+            # 要拿它决定 `theo_sym`：如果照「最后一根（可能已被 iloc[:-1] 切掉）
+            # 的交易日」取合约，会把新合约空间里的建仓价再折一次（JM 2026-12-16
+            # 1307.46 折成 1186.90，48 手持仓盈亏凭空多出 34 万）。记在 attrs 上
+            # 跟着帧走，切尾 / 挂衍生列都不会丢（调用方显式保留）。
+            try:
+                d_anchor = _td_vec([live.index[-1]])[0]
+                anchor = _contract_on_day(rec, f"{d_anchor:%Y-%m-%d}")
+                if anchor:
+                    merged.attrs["roll_space"] = anchor
+            except Exception:                # noqa: BLE001 - 只影响理论价显示口径
+                pass
             return merged
         except Exception:                    # noqa: BLE001 - 折算失败退回老路
             return None
@@ -4712,6 +4832,17 @@ class PortfolioRunner:
                 merged = merge_live(base, live)
         else:
             merged = merge_live(base, live)
+        # 价格空间所属合约（给截面播种 / 理论建仓价用）：`_roll_merge` 折过的帧
+        # 锚在实时段末根那个合约上；没折过的帧锚在帧末交易日的主力上。
+        try:
+            if not getattr(merged, "attrs", {}).get("roll_space"):
+                rec_sp = self._roll_table(st)
+                d_sp = _td_vec([merged.index[-1]])[0]
+                sp = _contract_on_day(rec_sp, f"{d_sp:%Y-%m-%d}")
+                if sp:
+                    merged.attrs["roll_space"] = sp
+        except Exception:                    # noqa: BLE001 - 没表就老口径
+            pass
         miss = self._hole_days(merged)
         if miss:
             # 🔴 先用库里的最新进度自愈一次，再决定要不要报缺：`_qfq_base` 是
@@ -5234,16 +5365,34 @@ class PortfolioRunner:
                 scale = _roll_scale_rec(rec, raw_space, target)
             except Exception:                  # noqa: BLE001 - 折算失败按不折（老口径）
                 scale = 1.0
-        for fn in (lambda: self._live_prev_close(st, today),
-                   lambda: self._db_prev_close(st, today)):
+        def _one(fn) -> float:
             try:
                 v = float(fn() or 0)
             except Exception:                  # noqa: BLE001 - 只影响显示
                 v = 0.0
-            if v > 0 and math.isfinite(v):
-                if scale > 0 and math.isfinite(scale) and scale != 1.0:
-                    v = v * scale
-                return v, ""
+            return v if (v > 0 and math.isfinite(v)) else 0.0
+
+        lv = _one(lambda: self._live_prev_close(st, today))
+        dv = _one(lambda: self._db_prev_close(st, today))
+        scaled = scale > 0 and math.isfinite(scale) and abs(scale - 1.0) > 1e-12
+        if not scaled:
+            if lv > 0:
+                return lv, ""
+            if dv > 0:
+                return dv, ""
+        elif lv > 0:
+            # 🔴 换月日的实时昨收可能是两种空间：本地库（adjust="none"）肯定是
+            # 老合约原始价；实时序列则看来源 —— 柜台历史段 / 天勤主连的历史段
+            # 可能已经是当前主力空间（JM 2026-12-16 实时取到的 12-15 昨收是
+            # 1357.5，已经是 jm2705 的价），再乘 0.907785 就成了 1232.3 的二次
+            # 复权（当日盈亏凭空多出 35 万）。拿本地老价当参照比远近区分。
+            if dv > 0:
+                if abs(lv - dv) <= abs(lv - dv * scale):
+                    return lv * scale, ""
+                return lv, ""
+            return lv, ""
+        elif dv > 0:
+            return dv * scale, ""
         v = self._pre_px(st.underlying)
         if not (v > 0 and math.isfinite(v)) and target and target != st.underlying:
             v = self._pre_px(target)
@@ -5417,7 +5566,7 @@ class PortfolioRunner:
         return ib_open_trade(df, bt, e_long, e_short, x_long, x_short, stop_dist)
 
     def _entry_lots_at(self, st: SlotState, df: pd.DataFrame, j: int,
-                       px: float, stop_dist=None) -> int:
+                       px: float, stop_dist=None, atr_j: int | None = None) -> int:
         """第 `j` 根（**开仓那一根**）按当时的价 / 止损距离算出来的手数。
 
         和回测 `size_lots(cfg, 开仓价, 现金, 开仓那根的 ATR)` / `size_lots_intrabar`
@@ -5449,7 +5598,12 @@ class PortfolioRunner:
             # 🔴 j 是 T+1 成交那根；回测在开盘成交时只认 T 根已收完的 ATR
             # （`atr_arr[i-1]`），不能把 j 这根自己的 high/low/close 算进去。
             # 2026-12-01 起与 `backtest.run_backtest` / `run_level_backtest` 同口径。
-            cut = df.iloc[:j] if j > 0 else df.iloc[:1]
+            # 信号刚出在末根（T+1 还没长出来）时，调用方传 `atr_j = j + 1`：
+            # 要算的是 T 那根已收完的 ATR，而不是倒退到 T-1。
+            jj = int(atr_j) if atr_j is not None else int(j)
+            if jj > len(df):
+                jj = len(df)
+            cut = df.iloc[:jj] if jj > 0 else df.iloc[:1]
             a = atr(cut, cfg.stop_atr_n)
         except Exception:                    # noqa: BLE001 - 算不出就退回本根
             return 0
@@ -5590,7 +5744,9 @@ class PortfolioRunner:
             # 真相的一档，收盘后状态机会自己追上并把来源降回 `sig`。
             # 🔴 `and sig`：signal 列 0 就是「没有这一波」，不能拿它去估手数
             # （`_entry_lots_at` 会按信号段起点那根硬算出一个数）。
-            got = self._entry_lots_at(st, df, j, ref, stop_dist)
+            got = self._entry_lots_at(
+                st, df, j, ref, stop_dist,
+                atr_j=(j if filled else min(n, j + 1)))
             if got > 0 and (int(got) != prev_lots or prev_sig != sig
                             or prev_src != THEO_SIG):
                 st.theo_lots = int(got)
@@ -5666,8 +5822,13 @@ class PortfolioRunner:
                 d_j = _td_vec([df.index[j]])[0]
                 st.theo_sym = _contract_on_day(rec, f"{d_j:%Y-%m-%d}")
             else:
-                d_tail = _td_vec([df.index[-1]])[0]
-                st.theo_sym = _contract_on_day(rec, f"{d_tail:%Y-%m-%d}")
+                # 没折回原始价时，px 留在帧的价格空间里 —— 以帧自己标的锚定合约
+                # 为准（`_roll_merge` 折过的帧锚在实时段末根，不是帧末那根的日期）
+                space = str(getattr(df, "attrs", {}).get("roll_space", "") or "")
+                if not space:
+                    d_tail = _td_vec([df.index[-1]])[0]
+                    space = _contract_on_day(rec, f"{d_tail:%Y-%m-%d}")
+                st.theo_sym = space
         except Exception:                    # noqa: BLE001 - 没表就老口径
             st.theo_sym = ""
 

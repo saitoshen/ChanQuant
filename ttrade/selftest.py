@@ -2136,6 +2136,8 @@ def _run() -> tuple[bool, list[str]]:
             _seed_theo = SR.PortfolioRunner._seed_theo
             _theo_qty = SR.PortfolioRunner._theo_qty
             _intrabar_tick = SR.PortfolioRunner._intrabar_tick
+            _ib_trigger_lots = SR.PortfolioRunner._ib_trigger_lots
+            _volume_multiple = SR.PortfolioRunner._volume_multiple
             _latch_to_order = SR.PortfolioRunner._latch_to_order
 
             def __init__(self, px):
@@ -11195,6 +11197,84 @@ def _run() -> tuple[bool, list[str]]:
         return "补数段衍生列（pcr / iv_near / c1_close）保留，价格仍取实时值"
 
     check("实时合并保留补数段衍生列", _merge_live_keeps_aux)
+
+    def _aux_attach_no_dup_cols():
+        """已有衍生列带洞时补算：不许造重名列（`merge_live` 会直接抛错）。
+
+        🔴 2026-12-16 TL 5m 现场：查看回测卡在「本地历史，正在连接…」、组合页
+        红字「实时 K 线刷新失败：ValueError: cannot reindex on an axis with
+        duplicate labels」。根因是 `_join_day_snapshot` 把新算的列 `concat` 到
+        已有同名列（库尾 300 根带 aux、补数段纯 OHLCV ⇒ 尾部 NaN 触发补算）上，
+        `merge_live` 的 `add.reindex(columns=local.columns)` 遇到重名列就炸。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import auxdata as AD
+
+        idx = pd.date_range("2026-12-01", periods=3, freq="D")
+        out = pd.DataFrame({"close": [1.0, 2.0, 3.0],
+                            "c1_close": [10.0, 11.0, np.nan]}, index=idx)
+        part = pd.DataFrame({"c1_close": [100.0, 110.0, 120.0]}, index=idx)
+        day = pd.Series(idx, index=idx)
+        before = out["c1_close"].copy()
+        got = AD._join_day_snapshot(out, part, day, fill_gaps=True)
+        if got.columns.duplicated().any():
+            raise RuntimeError(f"挂衍生列造出了重名列：{got.columns.tolist()}")
+        if got["c1_close"].isna().any():
+            raise RuntimeError("补数段的洞没补上")
+        if not np.allclose(got["c1_close"].iloc[:2], [10.0, 11.0]):
+            raise RuntimeError("原有值被新算的覆盖了（该只补空格）")
+        if not np.allclose(before.iloc[:2], [10.0, 11.0]) or not np.isnan(before.iloc[2]):
+            raise RuntimeError("原地改坏了调用方的行情表")
+        return "已有列只补空格、不造重名列、不污染原表"
+
+    check("实时补数段挂衍生列不造重名列", _aux_attach_no_dup_cols)
+
+    def _merge_live_rolled_seam():
+        """跨换月拼实时段：历史与实时折到同一锚，接缝不跳空。"""
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import tqlive
+
+        ser = pd.Series([0.9, 1.0], index=pd.to_datetime(
+            ["1990-01-01", "2026-12-16"]))
+        orig = tqlive._switch_factor_series
+        tqlive._switch_factor_series = lambda *a, **k: ser
+        try:
+            idx_b = pd.to_datetime(["2026-12-15 14:00"])
+            local = pd.DataFrame({
+                "open": [100.0], "high": [100.0], "low": [100.0],
+                "close": [100.0], "volume": [10.0],
+                "adj_factor": [0.9], "price_scale": [1.0],
+                "trading_day": [pd.Timestamp("2026-12-15")]}, index=idx_b)
+            idx_l = pd.to_datetime(["2026-12-16 09:00"])
+            live = pd.DataFrame({
+                "open": [90.0], "high": [90.0], "low": [90.0],
+                "close": [90.0], "volume": [10.0]}, index=idx_l)
+            got = tqlive.merge_live_rolled(local, live, "JM", "DCE")
+            if got.columns.duplicated().any():
+                raise RuntimeError("合并后出现重名列")
+            if len(got) != 2:
+                raise RuntimeError(f"没拼上新 bar：{got.index.tolist()}")
+            old_px = float(got["close"].iloc[0])
+            new_px = float(got["close"].iloc[1])
+            if abs(old_px - 89.999) > 1e-3 and abs(old_px - 90.0) > 1e-6:
+                raise RuntimeError(f"历史段没按因子折到新锚：{old_px}")
+            if abs(new_px - 90.0) > 1e-6:
+                raise RuntimeError(f"新 bar 原始价被折错了：{new_px}")
+            if abs(float(got["adj_factor"].iloc[0]) - 0.9) > 1e-9 \
+                    or abs(float(got["adj_factor"].iloc[1]) - 1.0) > 1e-9:
+                raise RuntimeError(f"adj_factor 不对：{got['adj_factor'].tolist()}")
+            if abs(float(got["price_scale"].iloc[0]) - 0.9) > 1e-9 \
+                    or abs(float(got["price_scale"].iloc[1]) - 1.0) > 1e-9:
+                raise RuntimeError(f"price_scale 不对：{got['price_scale'].tolist()}")
+        finally:
+            tqlive._switch_factor_series = orig
+        return "历史 100→90、新 bar 90 不变、因子/price_scale 写对、接缝连续"
+
+    check("实时拼接跨换月按复权因子对齐", _merge_live_rolled_seam)
 
     def _ts_precision_ns_us():
         """时间戳精度：实盘帧是 ns、库内帧是 us —— `merge_asof` 会直接抛。
@@ -20934,17 +21014,23 @@ def _run() -> tuple[bool, list[str]]:
         last = sess.iloc[-1]
         if float(last["open"]) != 6.0 or float(last["close"]) != 7.0:
             raise RuntimeError(f"夜盘 2h 吃到了日盘：open={last['open']}")
-        # 老档（clock）在这份**缺 12-02 日盘**的帧里必然会把 14:00 与 21:00
-        # 拼一起 —— 这正是用户看到的现场，留着当反例
-        if "21:00" not in got_c:
-            raise RuntimeError(f"clock 档的反例不见了（照理应出现 21:00）：{got_c}")
+        # 老档（clock）的特点：不切午休 —— 11:00 会被并进 13:00 那根。
+        # 🔴 2026-12-16 起夜盘不再跟日盘同组（`trading_days()` 尾段顺延到下一
+        # 个工作日），所以 clock 也不会再把 14:00 与 21:00 拼一起；反例改成
+        # 「午休被并掉」这一条（`open=3` 来自 11:00 那根）
+        if got_c != ["10:00", "13:00", "14:00", "22:00"]:
+            raise RuntimeError(f"clock 档边界变了：{got_c}")
+        if float(clock.loc["2026-12-01 13:00", "open"]) != 3.0:
+            raise RuntimeError(
+                f"clock 档该把 11:00 并进 13:00（open 应为 3.0）："
+                f"{float(clock.loc['2026-12-01 13:00', 'open'])}")
         # ④ 午休两侧不许拼：session 档里 11:00 那根必须自成一段
         if float(sess.loc["2026-12-01 11:00", "open"]) != 3.0:
             raise RuntimeError("11:00 那根把 13:00 吃进去了")
 
-        return ("两档可切：clock=交易日内每 N 根（老行为，会把 14:00 与 21:00 "
-                "拼一起）；session=休市重新起头（10:00/11:00/14:00/22:00）；"
-                "午休两侧不合并；非法值写不进去")
+        return ("两档可切：clock=交易日内每 N 根（老行为，不切午休：11:00 并进 "
+                "13:00）；session=休市重新起头（10:00/11:00/14:00/22:00）；"
+                "夜盘按交易日单独成组（不再与尾盘拼）；非法值写不进去")
 
     check("2h/4h 合成方式：自然时间 / 有效交易时段",
           _resample_modes)
@@ -24510,18 +24596,20 @@ def _run() -> tuple[bool, list[str]]:
             if actual != want:
                 raise AssertionError(f"{stamp} 应归交易日 {want}，实得 {actual}")
 
-        # 反证老写法确实会错，免得以后又改回去
-        old = tqdata.trading_days(
+        # 单根时间戳也要归对：尾段没有后继日盘时 `trading_days()` 按星期顺延
+        # 到下一个工作日（2026-12-16 修，原先退回自然日 11-30 ⇒ 夜盘记成当天）
+        got_one = tqdata.trading_days(
             pd.DatetimeIndex([pd.Timestamp("2026-11-30 21:05")]))[0]
-        if str(pd.Timestamp(old).date()) != "2026-11-30":
-            raise AssertionError("老写法的反证失效，请重查夜盘交易日口径")
+        if str(pd.Timestamp(got_one).date()) != "2026-12-01":
+            raise AssertionError(
+                f"单根夜盘时间戳应顺延到下一交易日 12-01，实得 {got_one}")
 
         src = inspect.getsource(SR.PortfolioRunner._cross_step)
         if "scheduled_trading_day(now)" not in src:
             raise AssertionError("_cross_step 没用修正后的交易日口径")
         if "tqdata.trading_days(pd.DatetimeIndex([now]))" in src:
             raise AssertionError("_cross_step 又用回单根时间戳的老写法")
-        return "；".join(got) + "；_cross_step 已改走 daylimit 口径"
+        return "；".join(got) + "；单根夜盘交易日顺延；_cross_step 已改走 daylimit 口径"
 
     check("截面夜盘交易日：21:05 归下一交易日", _cross_night_trading_day)
 

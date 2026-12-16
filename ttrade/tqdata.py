@@ -186,13 +186,26 @@ def trading_days(ts: pd.Series | pd.DatetimeIndex) -> pd.Series:
     dates = s.dt.normalize().to_numpy()
     out = pd.Series(dates)
     night = (s.dt.hour >= 20).to_numpy()
-    if night.any() and len(day_session):
-        pos = day_session.values.searchsorted(dates[night], side="right")
-        nxt = np.where(
-            pos < len(day_session),
-            day_session.values[np.clip(pos, 0, len(day_session) - 1)],
-            dates[night],
-        )
+    if night.any():
+        night_dates = pd.to_datetime(dates[night])
+        nxt = np.empty(len(night_dates), dtype="datetime64[ns]")
+        if len(day_session):
+            pos = day_session.values.searchsorted(night_dates, side="right")
+            has = pos < len(day_session)
+            if has.any():
+                nxt[has] = day_session.values[pos[has]]
+        else:
+            has = np.zeros(len(night_dates), dtype=bool)
+        if (~has).any():
+            # 🔴 尾段：这一批里没有更晚的日盘（盘后 / 凌晨只写了夜盘那几根，
+            # 或者 5m 只补了最近几根）⇒ 按星期顺延到下一个工作日。原来这里回
+            # 退成 `dates[night]`（自然日），夜盘 bar 就被记成前一个交易日：
+            # JM 2026-12-15 21:00/22:00 两根 1h 落成 12-15，复权因子按 12-15 取
+            # 成 0.907785（该是 12-16 的 1.0），画图时被再折一次成了悬空的低 K 线。
+            d = night_dates[~has] + pd.Timedelta(days=1)
+            wd = d.weekday
+            add = np.where(wd == 5, 2, np.where(wd == 6, 1, 0))
+            nxt[~has] = (d + pd.to_timedelta(add, unit="D")).to_numpy()
         out.iloc[np.flatnonzero(night)] = nxt
     return out
 

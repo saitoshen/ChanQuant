@@ -700,6 +700,23 @@ def _join_day_snapshot(out: pd.DataFrame, part: pd.DataFrame,
             add[c] = snap[c]
     if not len(add.columns):
         return out
+    # 🔴 已经有同名列（例如调用方把「库尾 300 根（带 aux）+ 补数段（纯 OHLCV）」
+    # 拼起来再挂）：直接 `concat` 会造出**重名列**，随后 `merge_live()` 里的
+    # `add.reindex(columns=local.columns)` 抛
+    # `ValueError: cannot reindex on an axis with duplicate labels`，
+    # 组合页「实时 K 线刷新失败」红字就是它（2026-12-16 TL 现场）。
+    # 已有列不能 concat 进去：原有值优先，空格用新算的补（CoW：浅拷贝后赋列
+    # 不会写回调用方的表）。
+    overlap = [c for c in add.columns if c in out.columns]
+    fresh = [c for c in add.columns if c not in out.columns]
+    if overlap:
+        out = out.copy(deep=False)
+        for c in overlap:
+            base = out[c]
+            out[c] = base.where(base.notna(), add[c])
+        if fresh:
+            out = pd.concat([out, add[fresh]], axis=1)
+        return out
     return pd.concat([out, add], axis=1)
 
 
@@ -727,8 +744,11 @@ def _join_bar_asof(out: pd.DataFrame, part: pd.DataFrame,
     """
     if part.empty:
         return out
+    # 与 `_join_day_snapshot` 同一条判据：不在、**或有洞**（补数段拼进来的列
+    # 库尾有值、尾部几行是 NaN，只看 `not in` 会跳过 ⇒ 补数段的期权 IV 全空）
     cols = [c for c in part.columns
-            if c not in out.columns and pd.api.types.is_numeric_dtype(part[c])]
+            if pd.api.types.is_numeric_dtype(part[c])
+            and (c not in out.columns or bool(out[c].isna().any()))]
     if not cols:
         return out
     exact = coarse is not None
@@ -763,6 +783,17 @@ def _join_bar_asof(out: pd.DataFrame, part: pd.DataFrame,
     # （3.0.3 上偏偏不炸，于是本地全绿、CI 三平台全红）。逐列 `where` 不碰这条路径。
     for c in vals.columns:
         vals[c] = vals[c].where(keep)
+    # 同上：已有列不能 `join` 出重名列（原因见 `_join_day_snapshot`）。
+    # 已有值优先、空格用新算的补；新列直接接上。
+    overlap = [c for c in vals.columns if c in out.columns]
+    if overlap:
+        out = out.copy(deep=False)
+        for c in overlap:
+            base = out[c]
+            out[c] = base.where(base.notna(), vals[c])
+        vals = vals[[c for c in vals.columns if c not in overlap]]
+    if not len(vals.columns):
+        return out
     return out.join(vals)
 
 
