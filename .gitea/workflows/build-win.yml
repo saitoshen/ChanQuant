@@ -137,6 +137,33 @@ jobs:
           print("落盘", out, os.path.getsize(out) // (1024 * 1024), "MB")
           PY
 
+      # release 上的轻量库是历史快照，A_DCE 有 8 组重复换月（同合约对比率写相邻
+      # 两天），因子连乘两遍 ⇒ 打包版自检「天勤分钟级行情」必红。下载后先自愈：
+      # 去重 + 按当前判据重刷 1h/5m 因子，和本地完整库同一口径。幂等，重跑不动。
+      - name: 修正轻量库换月表与因子
+        run: |
+          set -euo pipefail
+          "$CQ_PY" - <<'PY'
+          import os
+          import duckdb
+          from ttrade import tqfetch as T
+          # 轻量库是老 schema（meta 表无主键），不能用 S.connect() 写 —— 它在
+          # 写入 schema_version 时会报 BinderException。直连即可。
+          p = os.path.abspath(os.path.join("data_tq", "tq_lite.duckdb"))
+          con = duckdb.connect(p, read_only=False)
+          removed = T.clean_duplicate_switches(con)
+          print("重复换月去重品种数:", len(removed), "总删除:", sum(removed.values()))
+          pairs = con.execute("SELECT DISTINCT symbol, exchange FROM switch").fetchall()
+          for sym, ex in pairs:
+              for period in ("1h", "5m"):
+                  try:
+                      T.refresh_factors(con, str(sym), str(ex), period)
+                  except Exception as e:
+                      print(f"刷新 {sym}_{ex} {period} 失败: {e}")
+          con.close()
+          print("轻量库换月表与因子已自愈")
+          PY
+
       - name: 打包
         run: |
           set -euo pipefail

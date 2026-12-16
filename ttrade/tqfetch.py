@@ -579,6 +579,66 @@ def daily_close_via(con, symbol: str, exchange: str, period: str = "") -> pd.Ser
     return g.sort_index()
 
 
+def clean_duplicate_switches(con) -> dict[tuple[str, str], int]:
+    """删掉切换表里的**重复换月记录**，返回 `{(sym, ex): 删除条数}`。
+
+    天勤每日主力映射偶尔把同一次换月写成相邻两天（同 `old_tq / new_tq / ratio`），
+    老版本 `realign_switch()` 挪日期时也可能留下两条。留着会让 `adj_factor_series`
+    把同一个 ratio **连乘两遍** —— A_DCE 实测 8 组重复，价格凭空多跳 0.2%~0.86%。
+
+    判据和 `aligned_switch_records()` 同源：`err(t)=|log(close[t]/close[t-1]/ratio)|`，
+    相邻两条同合约对比率一致时，保留 err 更小（真正跳空）那天，删另一条。
+    只删不改日期，收敛且幂等 —— 再跑一遍不会再动。
+
+    🔴 调用方删完要对该品种**重刷因子**（`refresh_factors()`），否则因子还是连乘的旧值。
+    """
+    pairs = con.execute(
+        "SELECT DISTINCT symbol, exchange FROM switch ORDER BY 1, 2"
+    ).fetchall()
+    removed: dict[tuple[str, str], int] = {}
+    for sym, ex in pairs:
+        rec = con.execute(
+            "SELECT switch_date, old_tq, new_tq, ratio FROM switch"
+            " WHERE symbol=? AND exchange=? ORDER BY switch_date",
+            [sym, ex],
+        ).df()
+        if rec is None or len(rec) < 2:
+            continue
+        closes = daily_close_via(con, str(sym), str(ex), "1h")
+        if len(closes) < 3:
+            continue
+        days = pd.DatetimeIndex(pd.to_datetime(closes.index))
+        vals = np.asarray(pd.to_numeric(closes, errors="coerce"), dtype=float)
+
+        def _err(day, ratio) -> float:
+            ts = pd.Timestamp(day)
+            if ts not in days or not np.isfinite(ratio) or ratio <= 0:
+                return float("inf")
+            k = int(days.get_loc(ts))
+            if k == 0:
+                return float("inf")
+            return abs(float(np.log(vals[k] / vals[k - 1] / ratio)))
+
+        drop = []
+        for i in range(1, len(rec)):
+            a, b = rec.iloc[i - 1], rec.iloc[i]
+            same = (a["old_tq"] == b["old_tq"] and a["new_tq"] == b["new_tq"]
+                    and abs(float(a["ratio"]) - float(b["ratio"])) < 1e-9)
+            if not same:
+                continue
+            ea, eb = _err(a["switch_date"], a["ratio"]), _err(b["switch_date"], b["ratio"])
+            loser = a if ea > eb else b
+            drop.append(pd.Timestamp(loser["switch_date"]).date())
+        for d in drop:
+            con.execute(
+                "DELETE FROM switch WHERE symbol=? AND exchange=? AND switch_date=?",
+                [sym, ex, d],
+            ).fetchall()
+        if drop:
+            removed[(str(sym), str(ex))] = len(drop)
+    return removed
+
+
 def realign_switch(con, symbol: str, exchange: str) -> int:
     """把切换日校正到「主连序列真正跳过去的那一天」，返回改动的记录数。
 
@@ -1490,6 +1550,9 @@ def refresh_all(pairs: list[tuple[str, str]], on_msg=None) -> tuple[int, int]:
     """
     moved = touched = 0
     with S.connect() as con:
+        # 先删重复换月记录：同合约对比率写相邻两天会让因子连乘两遍（A_DCE 实测
+        # 8 组、0.86% 假跳空）。删完下面逐周期重刷因子就会用干净的表。
+        clean_duplicate_switches(con)
         for sym, ex in pairs:
             periods = sorted(S.periods_of(sym, ex, con=con))
             if not periods:

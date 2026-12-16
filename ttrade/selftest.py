@@ -11579,6 +11579,69 @@ def _run() -> tuple[bool, list[str]]:
 
     check("换月日按周期对齐（日线早一天）", _switch_align_per_period)
 
+    def _dedup_switch_records():
+        """重复换月记录（同合约对比率写相邻两天）必须去掉，且幂等。
+
+        用户 2026-12-16 现场：A_DCE 切换表把同一次换月写了相邻两天，因子把
+        ratio 连乘两遍，打包版自检「天勤分钟级行情」报 29 根不一致。历史上
+        `realign_switch()` 挪日期留下这类重复（全库 284 条、62 个品种）。
+        判据按 ratio 指纹保留真正跳空那天，重跑不再动。
+        """
+        import duckdb
+        import pandas as pd
+
+        from ttrade import tqfetch
+
+        con = duckdb.connect(":memory:")
+        con.execute(
+            "CREATE TABLE switch (symbol VARCHAR, exchange VARCHAR, switch_date DATE,"
+            " old_tq VARCHAR, new_tq VARCHAR, ratio DOUBLE)")
+        con.execute(
+            "CREATE TABLE bars (symbol VARCHAR, exchange VARCHAR, period VARCHAR,"
+            " dt TIMESTAMP, trading_day DATE, close DOUBLE)")
+        rows = [
+            ("A", "DCE", "2026-10-15", "DCE.a2611", "DCE.a2701", 1.008577),
+            ("A", "DCE", "2026-10-16", "DCE.a2611", "DCE.a2701", 1.008577),
+            ("A", "DCE", "2026-11-10", "DCE.a2701", "DCE.a2703", 0.995),
+        ]
+        for r in rows:
+            con.execute("INSERT INTO switch VALUES (?,?,?,?,?,?)", list(r))
+        # 1h 收盘：10-15 相对 10-14 的涨跌贴合 ratio ⇒ 10-15 是真跳空日
+        closes = [
+            ("2026-10-14", 1000.0), ("2026-10-15", 1008.6),
+            ("2026-10-16", 1010.0), ("2026-11-10", 1005.0),
+        ]
+        for day, c in closes:
+            con.execute(
+                "INSERT INTO bars VALUES ('A','DCE','1h',?,?,?)",
+                [pd.Timestamp(day), pd.Timestamp(day).date(), c])
+
+        # 用打桩的 daily_close_via 提供收盘序列（避免依赖真实库）
+        import ttrade.tqfetch as T
+
+        old_daily = T.daily_close_via
+        ser = pd.Series([c for _, c in closes],
+                        index=pd.DatetimeIndex([pd.Timestamp(d) for d, _ in closes]))
+        try:
+            T.daily_close_via = lambda con_, sym, ex, period="": ser
+            got = T.clean_duplicate_switches(con)
+            if got != {("A", "DCE"): 1}:
+                raise RuntimeError(f"去重结果不对：{got}（应删 1 条）")
+            left = con.execute(
+                "SELECT switch_date FROM switch WHERE symbol='A' AND exchange='DCE'"
+                " ORDER BY switch_date").fetchall()
+            days = [str(x[0])[:10] for x in left]
+            if days != ["2026-10-15", "2026-11-10"]:
+                raise RuntimeError(f"保留的日期不对：{days}（该留 10-15 真跳空日）")
+            if T.clean_duplicate_switches(con):
+                raise RuntimeError("去重不幂等：第二遍又删了记录")
+        finally:
+            T.daily_close_via = old_daily
+            con.close()
+        return "重复换月按 ratio 指纹去重、保留真跳空日、幂等（全库 284 条自愈）"
+
+    check("重复换月记录自愈（ratio 指纹去重）", _dedup_switch_records)
+
     def _daily_live_no_double_adjust():
         """日线 qfq 帧 + 原始实时段：重叠那根不能再次乘 ratio。"""
         import numpy as np

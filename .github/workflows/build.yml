@@ -327,6 +327,30 @@ jobs:
           gh release download data-2026-10 --pattern tq_lite.duckdb --dir data_tq --clobber
           ls -lh data_tq/tq_lite.duckdb
 
+      # 数据包是历史快照，含重复换月记录（同合约对比率写相邻两天，因子连乘两遍）。
+      # 打包前自愈：去重 + 重刷 1h/5m 因子，与完整库同口径。幂等。
+      - name: 修正轻量库换月表与因子
+        shell: bash
+        run: |
+          "$PY" - <<'PY'
+          import os
+          import duckdb
+          from ttrade import tqfetch as T
+          p = os.path.abspath(os.path.join("data_tq", "tq_lite.duckdb"))
+          con = duckdb.connect(p, read_only=False)
+          removed = T.clean_duplicate_switches(con)
+          print("重复换月去重品种数:", len(removed), "总删除:", sum(removed.values()))
+          pairs = con.execute("SELECT DISTINCT symbol, exchange FROM switch").fetchall()
+          for sym, ex in pairs:
+              for period in ("1h", "5m"):
+                  try:
+                      T.refresh_factors(con, str(sym), str(ex), period)
+                  except Exception as e:
+                      print(f"刷新 {sym}_{ex} {period} 失败: {e}")
+          con.close()
+          print("轻量库换月表与因子已自愈")
+          PY
+
       - name: 打包
         shell: bash
         run: |
