@@ -4375,18 +4375,28 @@ class PortfolioRunner:
             self._log(f"{st.title()}：{msg}")
 
     def _roll_table(self, st):
-        """这个品种的**主力切换表**（短缓存，库变了立刻失效）。
+        """这个品种的**主力切换表**（按策略周期对齐，短缓存）。
 
         换月信息是策略理论盈亏的唯一价格空间依据：`theo_px` 记的是哪个合约的价、
-        昨收基准属于哪个合约，都靠它折到当前主力。缓存 5 秒，避免界面每次刷新
-        都开一次 DuckDB；但用户补完切换表后 5 秒内一定生效。
+        昨收基准属于哪个合约，都靠它折到当前主力。
+
+        🔴 **必须用按周期对齐的切换表，不能用库里的原始映射日期**：天勤主连
+        K 线会先于官方映射表换月 —— JM 2026-12 主连日线/小时线 12-15 就跳到
+        jm2705，库表却记 12-16。若拿原表算昨收，12-16 那天的昨收 1357.5 已经在
+        jm2705 价空间，还要再乘一次 0.907785 → 1232.3，当日盈亏凭空多出 38 万
+        （48 手 × 60 × 152 点）。库内 `adj_factor` / `_roll_merge()` / GUI 四个
+        入口都按对齐日期算，这里必须同一套口径。
+
+        缓存 5 秒，避免界面每次刷新都开一次 DuckDB；用户补完切换表后 5 秒内
+        一定生效。缓存键带周期：日线和小时线的对齐日期可能不同。
         """
         cfg = getattr(st, "cfg", None)
         sym = str(getattr(cfg, "symbol", "") or "")
         ex = str(getattr(cfg, "exchange", "") or "")
+        period = str(getattr(cfg, "period", "") or "")
         if not sym or not ex:
             return pd.DataFrame()
-        key = (sym, ex)
+        key = (sym, ex, period)
         cache = getattr(self, "_roll_tbl", None)
         if cache is None:
             cache = self._roll_tbl = {}
@@ -4394,12 +4404,20 @@ class PortfolioRunner:
         hit = cache.get(key)
         if hit is not None and now - hit[0] < 5.0:
             return hit[1]
+        rec = pd.DataFrame()
         try:
-            from ttrade import tqstore
+            from ttrade import tqfetch
 
-            rec = tqstore.load_switch(sym, ex)
-        except Exception:                    # noqa: BLE001 - 读不到表不影响老口径
-            rec = pd.DataFrame()
+            rec = tqfetch.aligned_switch_table(sym, ex, period)
+        except Exception:                    # noqa: BLE001 - 读不到再试原表
+            pass
+        if rec is None or getattr(rec, "empty", True):
+            try:
+                from ttrade import tqstore
+
+                rec = tqstore.load_switch(sym, ex)
+            except Exception:                # noqa: BLE001 - 读不到表不影响老口径
+                rec = pd.DataFrame()
         if rec is None:
             rec = pd.DataFrame()
         cache[key] = (now, rec)

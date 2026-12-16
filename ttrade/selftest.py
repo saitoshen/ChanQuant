@@ -297,7 +297,7 @@ def _run() -> tuple[bool, list[str]]:
         """
         from ttrade import tqdata as T
         from ttrade import tqstore as S
-        from ttrade.tqfetch import adj_factor_series, factor_at
+        from ttrade.tqfetch import factor_at, switch_series_via
 
         import pandas as pd
 
@@ -326,9 +326,13 @@ def _run() -> tuple[bool, list[str]]:
 
         sym, ex, period = picked
         df = T.load_main(sym, ex, period, adjust="none")
-        sw = S.load_switch(sym, ex)
+        # 🔴 因子是按**本周期对齐后**的切换日刷的（`refresh_factors()` 走
+        # `switch_series_via(..., period)`）。这里必须同一套：拿原始映射表重算
+        # 会把 A_DCE 那几个被对齐过的历史切换点算成另一种因子，误报 50 根不一致。
+        with S.connect(read_only=True) as con:
+            ser = switch_series_via(con, sym, ex, period)
         got = df["adj_factor"].to_numpy(float)
-        want = factor_at(adj_factor_series(sw), pd.Series(df["trading_day"]))
+        want = factor_at(ser, pd.Series(df["trading_day"]))
         bad = int((abs(got - want) > 1e-12).sum())
         if bad:
             raise RuntimeError(
@@ -5824,6 +5828,77 @@ def _run() -> tuple[bool, list[str]]:
                 "没有就不编；行情没订阅上时底数按昨收算，绝不退到开仓价")
 
     check("当日已落袋：基准必须是昨收（不是开仓价）", _prev_close_basis)
+
+    def _jm_rollover_day_base():
+        """JM 换月：昨收已经在**新合约价空间**时绝不再乘一次 ratio。
+
+        用户 2026-12-16 现场「黑色截面对冲 JM 当日盈亏过大」：主连 12-15
+        21:00 夜盘就跳到 jm2705（12-15 日盘收 1357.5、12-16 现价 1384），
+        但库里的映射表写的是 12-16 换月、ratio 0.907785。旧 `_roll_table()`
+        拿原表算昨收 ⇒ 1357.5 × 0.907785 = 1232.3，48 手 × 60 凭空多出
+        43.8 万。库内因子 / `_roll_merge()` / GUI 四入口都已按周期对齐换月日，
+        盈亏链必须用同一份对齐表。
+        """
+        import pandas as pd
+        from types import SimpleNamespace as NS
+
+        from ttrade import strategy_runner as R
+        from ttrade import tqfetch
+
+        rec_raw = pd.DataFrame({
+            "switch_date": ["2026-08-19", "2026-12-16"],
+            "old_tq": ["DCE.jm2609", "DCE.jm2701"],
+            "new_tq": ["DCE.jm2701", "DCE.jm2705"],
+            "ratio": [1.124778, 0.907785],
+        })
+        rec_al = rec_raw.copy()
+        rec_al.loc[rec_al["switch_date"] == "2026-12-16",
+                   "switch_date"] = "2026-12-15"
+
+        r = R.PortfolioRunner.__new__(R.PortfolioRunner)
+        r._log_fn = None
+        r._pre_px = lambda sym: 0.0
+        st = NS(cfg=NS(symbol="JM", exchange="DCE", period="1d"),
+                underlying="DCE.jm2705")
+        r._live_prev_close = lambda st_, td: 1357.5
+        r._db_prev_close = lambda st_, td: 1357.5
+
+        def _base(td, table, lv=None, dv=None):
+            if lv is not None:
+                r._live_prev_close = lambda st_, _td, v=lv: v
+                r._db_prev_close = lambda st_, _td, v=dv: v
+            tqfetch.aligned_switch_table = lambda s, e, p="": table
+            r._roll_tbl = {}
+            r._pc_cache = {}
+            return r._day_base(st, td)[0]
+
+        old = tqfetch.aligned_switch_table
+        try:
+            # ① 12-16 的昨收 1357.5 已是 jm2705 价，不能再折
+            got = _base("2026-12-16", rec_al)
+            if abs(got - 1357.5) > 1e-6:
+                raise RuntimeError(
+                    f"JM 换月次日昨收被二次复权：{got}（应为 1357.5，"
+                    f"乘 ratio 会变成 1232.3 ⇒ 48 手多算 43.8 万）")
+            # ② 用例确实能抓旧口径：原表（12-16 才换月）会折成 1232.3
+            bad = _base("2026-12-16", rec_raw)
+            if abs(bad - 1357.5 * 0.907785) > 1e-6:
+                raise RuntimeError(
+                    f"对照用例失效：原表应给出二次复权值，实际 {bad}")
+            # ③ 12-15 的昨收 1480.5 仍是老合约 jm2701 价，必须折
+            b15 = _base("2026-12-15", rec_al, 1480.5, 1480.5)
+            if abs(b15 - 1480.5 * 0.907785) > 1e-6:
+                raise RuntimeError(
+                    f"换月当天老合约昨收没折到新价空间：{b15} "
+                    f"（应为 {1480.5 * 0.907785}）")
+        finally:
+            tqfetch.aligned_switch_table = old
+
+        return ("JM 换月按周期对齐表算昨收：12-16 基准 1357.5（原表会错成 "
+                "1232.3、48 手多算 43.8 万）；12-15 老合约昨收 1480.5 正常折")
+
+    check("当日盈亏：换月次日昨收不重复复权（JM 43.8 万）",
+          _jm_rollover_day_base)
 
     def _macro_pit():
         """宏观因子的「只用 T-1 及更早」这条（5m / 1h 不前视）。
