@@ -42,7 +42,7 @@ import pandas as pd
 
 from . import daylimit, hubreg, symbols_info
 from .paths import resolve_file, resolve_in_dir, user_dir
-from .tqdata import PERIODS, daily_csv_path, resample, trading_days
+from .tqdata import PERIODS, daily_csv_path, is_daily, resample, trading_days
 from .tqfetch import PERIOD_SEC, local_time
 from .tqsdk_symbols import contract_from_input, contract_key, is_stock, trade_symbol
 
@@ -284,22 +284,61 @@ def _prefer_local_cols(local: pd.DataFrame, add: pd.DataFrame,
     return add
 
 
+def _is_rolled_live(live) -> bool:
+    """`live` 本身是不是已经复权合并过的帧（`merge_live_rolled()` 的输出）。
+
+    🔴 除了 `attrs["roll_merged"]`，还必须认**结构特征**：已复权合并帧一定同时
+    带 `adj_factor` 和 `price_scale` 两列，而实时原始段（天勤 K 线 / 补数段）
+    只有 OHLCV + 量仓。attrs 太容易在调用链上被 pandas 丢掉（`pd.concat`、
+    布尔切片、`attach_for_period` 都会清空 `df.attrs`）—— 只认 attrs 时，
+    `DataStore._with_live_tail()` 挂完衍生列切回来的 tail 就丢了标记，被当成
+    原始价再乘一次本地 `adj_factor`：2026-12-17 研究页 P 日线 12-07 前整段
+    二次复权（8869 → 9337 量级），接缝凭空跳空 5.3%。
+    """
+    if live is None or not hasattr(live, "columns"):
+        return False
+    cols = live.columns
+    if "adj_factor" not in cols or "price_scale" not in cols:
+        return False
+    attrs = getattr(live, "attrs", {}) or {}
+    if attrs.get("roll_merged"):
+        return True
+    # 🔴 结构兜底还要求这两列**真有值**（>0）。`attach_for_period()` 会给原始
+    # 实时段补上同名的 `adj_factor` / `price_scale` 列，但值是整列 NaN —— 列名
+    # 一模一样，价格却仍是原始价。只看列名会把它当「已复权合并帧」：
+    # `merge_live()` 里 `f = 1.0`（不乘本地因子）⇒ 实时段覆盖重叠区时整段退回
+    # 未复权价，2026-12-17 组合页「查看回测」P 日线 12-07 前历史变成旧合约价
+    # （8425 而不是 8869）、12-07 一口气跳到 8907（+5.7% 假跳空），持仓连线跟着
+    # 错位。所以「列在」不够，得「列里有有效因子」才算已复权帧。
+    for c in ("adj_factor", "price_scale"):
+        try:
+            v = pd.to_numeric(live[c], errors="coerce")
+        except Exception:                   # noqa: BLE001 - 认不出来按原始段
+            return False
+        if not bool((v > 0).any()):
+            return False
+    return True
+
+
 def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     """把实时 K 线接到本地历史后面。
 
     只接**严格晚于**本地最后一根的实时 bar，因子用本地那份（本地已经带了正确的
     复权因子，实时段一律 1.0，混着用会在拼接处产生一次假的缩放）。
 
-    **重叠段用实时的 OHLC 覆盖**（乘上本地那根的 `adj_factor`）。两个理由：
+    **未复权的实时段只有库尾那一根**（`local.index[-1]`）可以和实时段重叠、用实时
+    的 OHLC 覆盖（乘上本地那根的 `adj_factor`）：本地最后一根可能是**下载 / 补库
+    时写的半根快照**，价格停在那一刻，而实时这根一直在动。不覆盖的话图上最后一根
+    永远不动 —— 日线最明显，库里已经有当天那根，实时这根被整根丢掉，一天里价格
+    怎么走图都不变。（已带前复权价的来源 —— 柜台 `live_is_adjusted` / 已合并帧
+    `marked` —— 跟本地同一锚，保留整段重叠覆盖，f=1.0 不缩放。）
 
-    1. 本地最后一根可能是**下载 / 补库时写的半根快照**，价格停在那一刻，而实时
-       这根一直在动。不覆盖的话图上最后一根永远不动 —— 日线最明显，库里已经有
-       当天那根，实时这根被整根丢掉，一天里价格怎么走图都不变。
-    2. 更糟的是**库尾半根不在最后一行**：库里停在 10:30（半根），实时段从 10:35
-       往后接，那根半根就卡在中间、`iloc[:-1]` 切不到它，指标（ATR、60 根动量、
-       突破阈值）全都按半根的 close 算。2026-11-19 库里实测到这种 bar：cu 11-03
-       21:55 的 close 比天勤差 70 元、成交量只有一半。**只覆盖最后一根是不够的**，
-       所以按整段重叠覆盖。
+    2026-12-17 起**未复权实时段重叠段里更早的历史一律不动**（以前是「整段重叠
+    覆盖」，当时是为了修 2026-11-19 那批半根；半根已不再进库，缺数由 topup 自己
+    补）：日线实时段其实是主连整段历史（研究页 2,463 根 / 引擎约 400 根），整段
+    覆盖会拿「实时价 × 本地因子」改写历史，只要天勤主连与本地切换表在换月日上
+    差一根（P 日线 12-04：天勤已用新合约价 8895/8869，本地记 12-07 才换月），
+    那根就被乘第二次（8869 → 9337，单根飞上去，其余全对）。详见下面 `ov` 处注释。
 
     实时价是**原始价**、本地是「原始价 × 复权因子」，所以覆盖时必须乘回本地的
     因子，否则接缝处会跳一下。
@@ -311,9 +350,7 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     # （2026-12-16 JM 查看回测：12-15 从 1355 掉到 1230）。标记跟着帧走，
     # `DataStore._with_live_tail()` / `_live_refresh()` / 组合页 `_merge_seg()`
     # 拿到的都是这一份，必须在入口就认出它。
-    marked = (bool(getattr(live, "attrs", {}).get("roll_merged"))
-              and ("adj_factor" in live.columns
-                   or "price_scale" in live.columns))
+    marked = _is_rolled_live(live)
     if live is None or live.empty:
         return local if local is not None else pd.DataFrame()
     if local is None or local.empty:
@@ -332,12 +369,29 @@ def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     hi = int(local.index.searchsorted(live.index[-1], side="right"))
     if hi > lo:
         ov = local.index[lo:hi].intersection(live.index)
+        # 🔴 **未复权的**实时段（`adj_src=False`，天勤主连原始价）只许刷新「库尾
+        # 那一根」（`local.index[-1]`，可能是下载 / 补库写的半根快照）以及严格更晚
+        # 的新 bar；重叠段里**更早的历史一律以本地前复权库为准**，实时段不许改写。
+        # 已带前复权价的来源（柜台 `live_is_adjusted` / 已合并帧 `marked`）价格跟
+        # 本地同一锚，仍按整段重叠覆盖（老口径，不缩放）。
+        # 2026-12-17 现场（研究页 / 查看回测 / 实盘引擎 P 日线 12-04 单根飞上去）：
+        # 日线的「实时段」不是几根新 bar —— `MarketFeed.bars("1d_tq")` 给的是
+        # 天勤主连 `KQ.m@` 的**整段历史**（2,463 根），引擎订的 `live_len` 也有
+        # 约 400 根。天勤主连在 12-04 已用新合约价（8895/8869），本地切换表记
+        # 12-07 才换月（12-04 旧合约原始价 8450/8425 × adj_factor 1.052712 =
+        # 8895/8869）。旧逻辑「整段重叠覆盖」把 12-04 再乘一次 1.052712 ⇒ 单根
+        # 8869 → 9337（其余全对）。任何一天只要两家口径差一根（换月日、复权
+        # 因子重刷时刻）都会踩同一个坑。
+        adj_src = bool(getattr(live, "attrs", {}).get("live_is_adjusted")
+                       or marked)
+        if len(ov) and not adj_src:
+            ov = ov[ov >= local.index[-1]]
         if len(ov):
-            if (getattr(live, "attrs", {}).get("live_is_adjusted")
-                    or marked
-                    or "adj_factor" not in out.columns):
-                # 柜台序列自己已经带前复权价 ⇒ 重叠段不能再乘本地因子。
-                # 天勤源仍然按老规矩乘（它的实时主连是原始价）
+            if adj_src or "adj_factor" not in out.columns:
+                # 柜台 / 已复权帧自己已经带前复权价 ⇒ 重叠段不能再乘本地因子
+                # （这两类价格跟本地是同一锚，全重叠覆盖不会缩放；老口径保留）。
+                # 天勤源仍然是**原始价**（`adj_src=False`），上面的裁剪保证它只
+                # 刷库尾那一根，不拿历史去乘本地因子。
                 f = 1.0
             else:
                 f = out.loc[ov, "adj_factor"].astype(float).to_numpy()
@@ -489,9 +543,7 @@ def merge_live_rolled(local: pd.DataFrame, live: pd.DataFrame,
         f_l = f_l / f_anchor
 
         base_use = local.copy()
-        marked = (bool(getattr(live, "attrs", {}).get("roll_merged"))
-                  and ("adj_factor" in live.columns
-                       or "price_scale" in live.columns))
+        marked = _is_rolled_live(live)
         ps_last = None
         if "price_scale" in base_use.columns:
             try:
@@ -1693,7 +1745,11 @@ class LiveHub:
         else:
             df = resample(bars_from_serial(self._klines, self.period), self._n)
             self._bars_hit = ((self._n, id(self._klines)), now, df)
-        if df.empty or symbols_info.in_session(self._sym, self._ex):
+        if df.empty or symbols_info.in_session(self._sym, self._ex) \
+                or is_daily(self.period):
+            # 日线（1d_tq）的 index 是交易日 00:00，`in_session(ts)` 恒 False ——
+            # 非交易时段会把整条日线砍空（同 `MarketFeed.bars`，2026-12-17
+            # 午休点「启动实时」拿不到当天 bar 的现场）。日线不砍尾。
             # 浅拷贝：调用方往上面加列 / 改 attrs 不该污染缓存（pandas 3 的 CoW
             # 保证「写入即分裂」，所以这一下几乎不花钱）
             return df.copy(deep=False)

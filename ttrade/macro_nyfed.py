@@ -213,6 +213,31 @@ def fetch_effr_recent(n_years: int = 2) -> pd.Series:
     return df["effr"].astype(float).sort_index()
 
 
+#: EFFR 长历史的起点（用户 2026-12-17：「美联邦基金有效利率目前数据只是从 2020 年
+#: 开始，补充数据从 2000 年开始」）。FRED 的官方序列 `EFFR` 从 **2000-07-03** 起
+#: （这是该序列最早的日期；纽约联储接口本身只到 2020-01）。2000 年以前只有 `DFF`，
+#: 它含非交易日、口径与 EFFR 业务日序列不同，不混用。
+EFFR_HISTORY_START = date(2000, 1, 1)
+
+
+def fetch_effr_history(start: date | None = None,
+                       end: date | None = None) -> pd.Series:
+    """EFFR（联邦基金有效利率）长历史：2000 起，来自 FRED 官方序列 `EFFR`。
+
+    FRED 的 `EFFR` 就是纽约联储统计的同一序列（`percentRate`），只是历史更长 ——
+    纽约联储接口最早 2020-01，`EFFR` 从 2000-07-03 起。实测与库里现有纽约联储
+    数据重叠段逐日一致（2020-01-02 ~ 2026-12-15 共 1746 个交易日，最大差 0.0）。
+    失败时抛 `RuntimeError`，由调用方回退到纽约联储近期数据。
+    """
+    s = _fred_series("EFFR")
+    if not len(s):
+        raise RuntimeError("FRED EFFR 序列为空")
+    s = s[s.index >= pd.Timestamp(start or EFFR_HISTORY_START)]
+    if end is not None:
+        s = s[s.index <= pd.Timestamp(end)]
+    return s.astype(float)
+
+
 if __name__ == "__main__":       # 手动核对：python -m ttrade.macro_nyfed
     d = fetch(start=date.today() - timedelta(days=400))
     if d.empty:

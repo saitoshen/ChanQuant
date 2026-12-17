@@ -159,8 +159,15 @@ _cache: dict[str, pd.Series] = {}
 # 那批数据的写入戳；同一天 FRED 的 `DFII10` 到北京 11-19 09:30 还没有 11-18
 # （财政部有），说明财政部的 D+1 更新确实集中在北京次日早晨，不在前一夜。
 #
-# 只作用于这三项。其余宏观量（PMI / CPI / SHIBOR 等）本来就是低频、各走各的
-# 发布节奏，不套这条。
+# 只作用于「美国收盘」的序列。其余宏观量（PMI / CPI / SHIBOR 等）本来就是低频、
+# 各走各的发布节奏，不套这条。
+#
+# 🔴🔴 2026-12-17 用户要求：**所有美国相关的宏观因子**都套 `us_real10` 这套口径 ——
+# 分钟/小时级 +8 小时（`_bar_open_time` 返回 bar 起点，再 −8h −1d）；
+# 日线以上有夜盘的品种 T-2（夜盘日线起点被算成 D-1 21:00，再 −8h −1d ⇒ D-2）、
+# 无夜盘 T-1。这一条取代了以前「只作用于 dxy/usdcnh/us_real10/美股」的窄口径。
+# 不是美国收盘的（SHIBOR/LPR/PMI/CPI/PPI/M1/M2/社融/GDP，港股 hsi、日经 n225）
+# 不套；`*_lag1` 变体走 `_BUFFER_2_BARS`，也不在这张表里。
 AVAIL_08 = ("dxy", "usdcnh", "us_real10",
             # 东财口径的两条（纽约日 D 的收盘在北京 D+1 06:00，见 `macro._em_fx`）
             "usdcnh_em", "dxy_em",
@@ -170,7 +177,13 @@ AVAIL_08 = ("dxy", "usdcnh", "us_real10",
             # 标签没问题，问题只在「几点可取」，所以归这一组而不是加 `_LABEL_LAG`。
             "spx", "ixic",
             # 派生自 spx：标签跟着 spx 走，取数时刻也必须跟着走
-            "spx_vol20")
+            "spx_vol20",
+            # 美债名义收益率（tushare.us_tycr）及其利差：纽约收盘才成立 ⇒ 北京次日
+            "us_y2", "us_y10", "us_10y2y",
+            # 美债实际收益率（treasury.real_yield）除 us_real10 外的其余四条
+            "us_real5", "us_real30", "us_real10_5", "us_real30_10",
+            # 美联储政策利率（纽约联储）：美东发布，同样只能次日早晨取
+            "us_fed_target", "us_effr")
 
 
 def clear_cache() -> None:

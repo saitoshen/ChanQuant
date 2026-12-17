@@ -943,7 +943,7 @@ class MarketFeed:
         """
         from ttrade import symbols_info
         from ttrade.barclock import rt_sec
-        from ttrade.tqdata import PERIODS
+        from ttrade.tqdata import PERIODS, is_daily
         from ttrade.tqlive import bars_from_serial, resample
         from ttrade.tqsdk_symbols import trade_symbol
 
@@ -964,7 +964,17 @@ class MarketFeed:
         if df is None or df.empty:
             return pd.DataFrame() if df is None else df
         try:
-            if not symbols_info.in_session(symbol, exchange):
+            # 🔴 日线（1d_tq）的 index 是「交易日 00:00」，`in_session(ts)` 对
+            # 00:00 永远是 False —— 非交易时段（午休 / 收盘后 / 开盘前）这里会把
+            # 整条日线序列从尾往前一路砍光，`bars()` 直接返回空表。2026-12-17
+            # 用户现场：11:52（午休）研究页点「启动实时」，一条 bar 都推不上来，
+            # 图停在 12-16、当天的 12-17 日线补不上（同时刻查看回测走引擎的
+            # 快照，有 12-17，两边又对不上）。
+            # 日线没有「时段外还在长 bar」这回事（模拟账户继续长的是分钟 bar），
+            # 不做这道尾部裁剪；要不要丢掉没走完的那根由消费者按 `tail_is_live`
+            # 自己判（引擎 `_refresh_signal` 就是这么做的）。
+            if (not symbols_info.in_session(symbol, exchange)
+                    and not is_daily(period)):
                 j = len(df) - 1
                 while j >= 0 and not symbols_info.in_session(
                         symbol, exchange, df.index[j]):

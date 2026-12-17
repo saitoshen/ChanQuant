@@ -659,6 +659,52 @@ def _run() -> tuple[bool, list[str]]:
 
     check("EDB 读写连接不冲突", _edb_mixed_conn)
 
+    def _tq_mixed_conn():
+        """tq 库更新持写连接时，另一条链路读同库不能报连接配置冲突。
+
+        用户现场（2026-12-17）：数据页补数整轮失败，先
+        `ConnectionException: ... different configuration than existing
+        connections`，重试后 `ResourceInUseException: Cannot attach "tq" ...
+        already attached by database "tq"`。DuckDB 2.0 同一进程不许同一文件
+        read_only / read_write 混开；tqstore.connect 原来按参数真换配置，写连接
+        持有时另一处开只读就炸。修法同 edb：统一 read_write 打开。
+        """
+        import os
+        import shutil
+        import tempfile
+
+        import pandas as pd
+        from ttrade import tqstore as S
+
+        tmp = tempfile.mkdtemp(prefix="tq_conn_")
+        path = os.path.join(tmp, "tq.duckdb")
+        old_env = os.environ.get("TRENDDESK_TQ_DB")
+        os.environ["TRENDDESK_TQ_DB"] = path      # db_path 两边都走这一路径，且跳过 seed
+        try:
+            bar = pd.DataFrame({
+                "dt": [pd.Timestamp("2026-01-05 15:00:00")],
+                "trading_day": [pd.Timestamp("2026-01-05").date()],
+                "open": [4000.0], "high": [4010.0], "low": [3990.0], "close": [4005.0],
+                "volume": [100], "open_oi": [10], "close_oi": [10],
+            })
+            with S.connect() as w:                # 写连接
+                S.upsert_bars(w, "IF", "CFFEX", "1d", bar)
+                with S.connect(read_only=True) as r:   # 读语义连接（实际 rw）
+                    n = int(r.execute(
+                        "SELECT count(*) FROM bars WHERE symbol='IF'"
+                    ).fetchone()[0])
+            if n != 1:                            # pragma: no cover - 防守
+                raise RuntimeError(f"bars 读到 {n} 行，期望 1")
+        finally:
+            if old_env is None:
+                os.environ.pop("TRENDDESK_TQ_DB", None)
+            else:
+                os.environ["TRENDDESK_TQ_DB"] = old_env
+            shutil.rmtree(tmp, ignore_errors=True)
+        return "写连接未关时只读语义的连接也能开，tq 连接配置统一"
+
+    check("tq 读写连接不冲突", _tq_mixed_conn)
+
 
     def _qfq_tail():
         """前复权之后，最后一根必须等于真实盘面价。
@@ -6028,6 +6074,23 @@ def _run() -> tuple[bool, list[str]]:
                 raise RuntimeError(
                     f"{code} 的收盘在纽约时段（北京次日 04:00~06:00 才成立），"
                     f"不在 AVAIL_08 里就会在夜盘凌晨用上当天才收的那一行")
+        # 🔴 2026-12-17 用户要求：**所有美国相关宏观因子**都套这套口径，
+        #    不止 us_real10。按命名/语义枚举，漏一条就是凌晨会偷看当天收盘。
+        us_codes = {
+            c for c in FM._LABEL
+            if (c.startswith("us")
+                or c in ("spx", "ixic", "spx_vol20", "dxy", "dxy_em"))
+            and not c.endswith("_lag1")          # 变体走 _BUFFER_2_BARS，不在本表
+        }
+        missing = sorted(us_codes - set(FM.AVAIL_08))
+        if missing:
+            raise RuntimeError(
+                f"美国相关宏观因子没进 AVAIL_08：{missing}；"
+                "漏了就会在夜盘凌晨 / 夜盘日线用上还没发布的行")
+        # 反证：港股 / 日经不是纽约收盘，不该被误加进来
+        for code in ("hsi", "n225", "shibor_on"):
+            if code in FM.AVAIL_08:
+                raise RuntimeError(f"{code} 不是纽约收盘，不该归 AVAIL_08")
         if any(FM._avail_hour(c) != 8 for c in FM.AVAIL_08):
             raise RuntimeError("AVAIL_08 里的 code 有 `_avail_hour` 不等于 8 的")
         # 反证：不在名单里的必须是 0，否则「加进名单」这个动作什么也没改变
@@ -6073,7 +6136,10 @@ def _run() -> tuple[bool, list[str]]:
                                       dd[250] + pd.Timedelta(hours=10)])
             for code in ("usdcnh", "dxy", "us_real10", "ixic",
                          "us_real10_lag1", "ixic_lag1",
-                         "usdcnh_em", "dxy_em"):
+                         "usdcnh_em", "dxy_em",
+                         "us_y2", "us_y10", "us_10y2y",
+                         "us_real5", "us_real30", "us_real10_5", "us_real30_10",
+                         "us_fed_target", "us_effr"):
                 got_by_code[code] = FM._make(code)(
                     pd.DataFrame(index=probe)).to_numpy(float)
             # 期望值按**每个 code 自己的**滞后天数算：FXCM 外汇（usdcnh/dxy）标签
@@ -6095,7 +6161,10 @@ def _run() -> tuple[bool, list[str]]:
         # 🔴 2026-12-11：`us_real10` / `ixic` 的**老行为恢复了**（用户纠正：
         # 不要改老的，要**新增**两条「延迟一天」的变体）。所以这里仍然按
         # `avail_hour` / `lag_days` 那条日历日通路验它们，和 `dxy` 一组。
-        for code in ("dxy", "us_real10", "ixic"):
+        for code in ("dxy", "us_real10", "ixic",
+                     "us_y2", "us_y10", "us_10y2y",
+                     "us_real5", "us_real30", "us_real10_5", "us_real30_10",
+                     "us_fed_target", "us_effr"):
             g = got_by_code[code]
             want = FM._asof(pct, probe, lag_days=FM._lag_days(code),
                             avail_hour=8).to_numpy(float)
@@ -6123,7 +6192,8 @@ def _run() -> tuple[bool, list[str]]:
 
         return ("07:59→D-2 / 08:00→D-1 边界精确；凌晨 02:00 取 D-2、日盘与夜盘 "
                 "21:00 取 D-1；反证 avail=0 会取到 D-1；_make 对 "
-                "usdcnh/dxy/us_real10/usdcnh_em/dxy_em 五条都按各自的 lag_days 接通")
+                "usdcnh/dxy/us_real10/usdcnh_em/dxy_em + 新增 9 条美国因子"
+                "都按各自的 lag_days 接通；全部美国因子均在 AVAIL_08、非美未误加")
 
     check("汇率因子 08:00 前用自然日-2（夜盘凌晨不前视）", _macro_avail_8)
 
@@ -6361,6 +6431,10 @@ def _run() -> tuple[bool, list[str]]:
         if "fetch_effr_recent" not in inspect.getsource(NF) or \
                 "_fetch_recent_df" not in inspect.getsource(NF):
             bad.append("纽约联储没有单请求近期接口")
+        if "fetch_effr_history" not in inspect.getsource(NF):
+            bad.append("纽约联储没有 EFFR 长历史接口（FRED EFFR，2000 起）")
+        if "us_effr" not in M.BACKFILL_CODES:
+            bad.append("BACKFILL_CODES 缺 us_effr，补历史补不到联邦基金有效利率")
         sig = inspect.signature(MT._get)
         if int(sig.parameters["timeout"].default) > 25:
             bad.append(f"财政部 _get timeout={sig.parameters['timeout'].default} 超过看门狗预算")
@@ -7663,7 +7737,10 @@ def _run() -> tuple[bool, list[str]]:
            一根 15m 重算三遍（1h 十二遍），每遍 `show_result()` 重建五页；
         ② 实时帧直接进 `run_analysis`，ML 还会 cancel 上一轮因子线程并等 4 秒。
         现在实时帧只走 `_live_refresh` → `_live_signal_only`，末根信号按尾窗算，
-        历史一根都不动；`run_backtest` / `show_result` 都不在链路上。
+        历史一根都不动；`run_analysis` 不在链路上。新 bar 之后
+        `_present_live_result` 用同一份配置 `run_backtest` 一次，再
+        `show_result(..., keep_window=True)` 把 K 线 / 交易记录 / 绩效 / 因子 /
+        阶段一起刷新（2026-12-17：只刷 K 线时交易记录停在「持仓中 1 笔」）。
         """
         import inspect
 
@@ -7682,8 +7759,14 @@ def _run() -> tuple[bool, list[str]]:
             if bad in sig_src:
                 raise RuntimeError(f"末根信号链路仍然调用 {bad}")
         refresh_src = inspect.getsource(GA.MainWindow._live_refresh)
-        if "self.view.update_kline(" not in refresh_src:
-            raise RuntimeError("增量刷新没有落到只画 K 线的入口")
+        if ("self._present_live_result(" not in refresh_src):
+            raise RuntimeError("增量刷新没把新帧交给整页刷新入口")
+        pres_src = inspect.getsource(GA.MainWindow._present_live_result)
+        if ("show_result(" not in pres_src or "keep_window=True" not in pres_src
+                or "run_backtest(" not in pres_src):
+            raise RuntimeError(
+                "实时新 bar 没有用同一份 cfg 重算回测并整页刷新"
+                "（交易记录 / 绩效 / 阶段会停在上次回测）")
 
         # 合成周期的 bar 桶必须稳定：同一根 15m 的三个时间戳只算一根
         p = pd.Timestamp
@@ -7753,6 +7836,139 @@ def _run() -> tuple[bool, list[str]]:
         return "实时帧整段重算、只回填补数段；run_backtest 未被调用"
 
     check("研究页实时只算末根信号", _study_live_signal_only)
+
+    def _study_live_result_pages_synced():
+        """研究页实时新 bar：整页结果（交易记录 / 绩效 / 阶段 / 因子）一起刷新。
+
+        2026-12-17 用户现场：K 线对了，但「交易记录」还是「共 204 笔（已平 203 ·
+        持仓中 1）」、末笔止于 12-16，绩效 / 阶段也是旧回测的 —— 它们全由
+        `res` / `trades` / `bh` / `raw` 算出来，只换 K 线不会变。
+        修：新 bar 用同一份 cfg `run_backtest` 后走
+        `show_result(..., keep_window=True)`（保留看盘窗口，其余页一起重建）；
+        没有 signal / 重算失败就退回只刷 K 线。
+        """
+        import inspect
+
+        import numpy as np
+        import pandas as pd
+
+        import gui.app as GA
+
+        src = inspect.getsource(GA.MainWindow._live_refresh)
+        if "_present_live_result(" not in src:
+            raise RuntimeError("`_live_refresh()` 没把新帧交给整页刷新入口")
+
+        seen = {}
+
+        class _View:
+            def __init__(self):
+                self.trades = []
+                self.res = None
+
+            def show_result(self, df, raw, res, bh, ctx, keep_window=False,
+                            trades=None):
+                seen.update(df=df, raw=raw, res=res, bh=bh, ctx=ctx,
+                            keep=keep_window)
+
+            def update_kline(self, df):
+                seen["fallback"] = True
+
+        class Dummy:
+            pass
+
+        win = Dummy()
+        win._strategy_label = "T"
+        win.cfg = GA.BacktestConfig(fee_rate=0.0, slippage=0.0)
+        win.view = _View()
+        win.df_raw = None
+        win.df_sig = None
+        win.res = None
+        win.bh = None
+        win.factor_outcome = None
+        win._view_ctx = lambda label: ("ctx", label)
+        fn = GA.MainWindow._present_live_result.__get__(win, Dummy)
+        n = 8
+        idx = pd.date_range("2026-12-01", periods=n, freq="D")
+        close = np.array([100.0] * n)
+        df = pd.DataFrame({
+            "open": close, "high": close * 1.01, "low": close * 0.99,
+            "close": close, "volume": 1e4,
+            "signal": np.array([0, 0, -1, -1, -1, -1, 0, 0]),
+        }, index=idx)
+        raw = df[["open", "high", "low", "close", "volume"]]
+        fn(df, raw)
+        if not seen.get("res") or not seen.get("keep"):
+            raise RuntimeError(
+                "实时新 bar 没有重算回测并整页刷新（show_result keep_window=True）")
+        last = seen["res"].trades[-1]
+        if getattr(last, "open_position", False):
+            raise RuntimeError("signal 已平仓，重算的 trades 却还是持仓中")
+        if pd.Timestamp(last.exit_date) != idx[-1]:
+            raise RuntimeError(
+                f"平仓日对不上：{last.exit_date} != {idx[-1]}")
+        if win.res is not seen["res"] or win.df_sig is not df or win.bh is None:
+            raise RuntimeError("研究页状态没跟着换（res / df_sig / bh）")
+        if seen.get("raw") is None or len(seen["raw"]) != len(df):
+            raise RuntimeError("没把新 bar 的 raw 一起交给结果页（因子分析用）")
+        # 没有 signal：退回只刷 K 线，不抛错、不重跑回测
+        seen.clear()
+        fn(pd.DataFrame({"open": close, "high": close, "low": close,
+                         "close": close}, index=idx), None)
+        if not seen.get("fallback") or "res" in seen:
+            raise RuntimeError("缺 signal 时应退回只刷 K 线")
+        return ("实时新 bar 重跑回测 + show_result(keep_window=True)：K 线/交易记录/"
+                "绩效/阶段/因子同帧刷新；缺 signal 或重算失败退回 update_kline")
+
+    check("研究页实时新 bar 整页结果同步（交易记录/绩效/阶段/因子）",
+          _study_live_result_pages_synced)
+
+    def _study_live_join_keeps_attrs():
+        """研究页实时帧 join 旧结果列后 `attrs["symbol"]` 必须还在。
+
+        2026-12-17 用户现场：P（棕榈油）日线 12-17 —— 研究页「仓单变化 5 日」
+        NaN、查看回测同一根有值；两边「展期收益率」都 NaN、「展期收益率·主力
+        次主力」都有值（后者是 5 日均值 min_periods=3 把 12-17 原始 NaN 吸收
+        掉的假值，两边一致；前者是 12-17 的期限结构快照还没生成，两边一致）。
+        研究页独有的 NaN 出在这里：`_live_refresh` 用 `calc.join(base[extra])`
+        把上次回测的结果列接回实时帧，pandas 的 `join` 不传播 `attrs` ⇒
+        `factors_ext._symbol()` 认不出品种 ⇒ `_fund()` 全 NaN（仓单/库存/
+        利润/现货/基差全部中招）。
+        """
+        import inspect
+
+        import pandas as pd
+
+        import gui.app as GA
+        from ttrade import factors_ext as FX
+
+        src = inspect.getsource(GA.MainWindow._live_refresh)
+        if "join_keep_attrs(" not in src:
+            raise RuntimeError("`_live_refresh` 又把 join 换回不带 attrs 的写法了")
+        idx = pd.DatetimeIndex(["2026-12-16", "2026-12-17"])
+        calc = pd.DataFrame({"close": [9058.0, 9186.0],
+                             "c1_close": [8510.0, float("nan")]}, index=idx)
+        calc.attrs["symbol"] = "P"
+        calc.attrs["exchange"] = "DCE"
+        base = pd.DataFrame({"signal": [0, 0], "f_war_chg_5": [0.1, 0.2]},
+                            index=idx)
+        out = GA.join_keep_attrs(calc, base, how="left")
+        if ((out.attrs or {}).get("symbol") != "P"
+                or (out.attrs or {}).get("exchange") != "DCE"):
+            raise RuntimeError(f"join 之后 attrs 丢了：{out.attrs!r}")
+        if FX._symbol(out) != "P":
+            raise RuntimeError(
+                "join 之后 factors_ext._symbol() 认不出品种 —— 基本面因子会整列 NaN")
+        if "f_war_chg_5" not in out.columns or len(out) != len(idx):
+            raise RuntimeError("旧结果列没接上 / 行数变了")
+        # 反证：裸 pandas join 确实会丢 attrs，否则这条用例测不到东西
+        raw = calc.join(base, how="left")
+        if (raw.attrs or {}).get("symbol"):
+            raise RuntimeError("pandas join 会保 attrs 了？这条用例需要更新")
+        return ("join 旧结果列后 attrs(symbol/exchange) 与 _symbol() 都在，"
+                "基本面因子在实时新 bar 上不再变 NaN")
+
+    check("研究页实时帧 join 旧结果列不丢品种标记（基本面因子不 NaN）",
+          _study_live_join_keeps_attrs)
 
     def _combo_leg_trades_filter():
         """组合报告切「策略」腿时，交易记录按策略名过滤而不是 Trade.symbol。
@@ -11535,6 +11751,130 @@ def _run() -> tuple[bool, list[str]]:
         return "合并帧带 roll_merged / 再拼不改价（1 次 = 2 次）/ 因子列不被改坏"
 
     check("已复权合并帧二次拼接不缩放", _merge_live_rolled_idempotent)
+
+    def _merge_rolled_attrs_stripped():
+        """attrs 被 pandas 抹掉后，已复权合并帧也不能被二次缩放。
+
+        2026-12-17 用户现场（研究页 P 棕榈油日线跳空）：`_apply_live_bars_impl`
+        登记的 merged 带 `roll_merged`，`DataStore._with_live_tail()` 为了挂衍生列
+        做了一次 `pd.concat([_pre, tail])` + `attach_for_period` + 布尔切片，
+        `df.attrs` 被清空 ⇒ `merge_live` 认不出它是已复权帧，重叠段整段乘上本地
+        `adj_factor`（1.052712）：12-07 前历史二次复权（8869→9337），12-07 接缝
+        凭空向下跳空 5.3%。结构化识别（同时带 adj_factor + price_scale 两列）
+        必须能兜住 attrs 丢失。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import tqlive
+
+        ser = pd.Series([0.9, 1.0], index=pd.to_datetime(
+            ["1990-01-01", "2026-12-16"]))
+        orig = tqlive._switch_factor_series
+        tqlive._switch_factor_series = lambda *a, **k: ser
+        try:
+            idx_b = pd.to_datetime(["2026-12-14", "2026-12-15"])
+            local = pd.DataFrame({
+                "open": [102.0, 100.0], "high": [102.0, 100.0],
+                "low": [102.0, 100.0], "close": [102.0, 100.0],
+                "volume": [10.0, 10.0],
+                "adj_factor": [0.9, 0.9], "price_scale": [1.0, 1.0],
+                "trading_day": [pd.Timestamp("2026-12-14"),
+                                pd.Timestamp("2026-12-15")]},
+                index=idx_b)
+            live = pd.DataFrame({
+                "open": [100.0, 90.0], "high": [100.0, 90.0],
+                "low": [100.0, 90.0], "close": [100.0, 90.0],
+                "volume": [10.0, 10.0]},
+                index=pd.to_datetime(["2026-12-15", "2026-12-16"]))
+            once = tqlive.merge_live_rolled(local, live, "JM", "DCE")
+            # ① 直接清掉 attrs（模拟 attach / 切片后的那一份）
+            bare = once.copy()
+            bare.attrs = {}
+            if tqlive._is_rolled_live(bare) is not True:
+                raise RuntimeError("attrs 丢失后没认出已复权合并帧（结构兜底失效）")
+            twice = tqlive.merge_live_rolled(local, bare, "JM", "DCE")
+            if not np.allclose(twice["close"].values, once["close"].values):
+                raise RuntimeError(
+                    "attrs 丢失后合并帧被二次缩放："
+                    f"{twice['close'].tolist()} != {once['close'].tolist()}")
+            plain = tqlive.merge_live(once.copy(), bare)
+            if not np.allclose(plain["close"].values, once["close"].values):
+                raise RuntimeError(
+                    f"attrs 丢失后 merge_live 二次缩放：{plain['close'].tolist()}")
+            # ② 模拟 _with_live_tail 的 concat + attach + 布尔切片的组合操作
+            both = pd.concat([local.tail(300), twice])
+            both = both[~both.index.duplicated(keep="last")].sort_index()
+            sliced = both[both.index.isin(once.index)]
+            if getattr(sliced, "attrs", None):
+                sliced.attrs = {}
+            # 把 attrs 显式清空后与原 once 同形
+            sliced.attrs = {}
+            got = tqlive.merge_live_rolled(local, sliced, "JM", "DCE")
+            if not np.allclose(got["close"].values, once["close"].values):
+                raise RuntimeError(
+                    f"concat/切片后的合并帧被二次缩放：{got['close'].tolist()}")
+        finally:
+            tqlive._switch_factor_series = orig
+        return "attrs 丢失 / concat+切片后仍认出已复权帧，价格不被二次缩放"
+
+    check("已复权合并帧丢 attrs 后仍不缩放", _merge_rolled_attrs_stripped)
+
+    def _merge_rolled_live_nan_factor_cols():
+        """实时段挂了 aux 后带「全 NaN 的 adj_factor / price_scale 列」时，
+        不能被当成已复权合并帧（2026-12-17 组合页「查看回测」P 日线 12-07 跳空）。
+
+        `_attach_seg_aux()` 把补数段接在库尾 300 根后一起 `attach_for_period()`
+        再拆回来，attach 会给补数段补上 `adj_factor` / `price_scale` 两列，但
+        补数段本身是原始价、这两列整列 NaN。`_is_rolled_live()` 只按列名判断时
+        把它当成 `merge_live_rolled()` 的输出 ⇒ `merge_live()` 重叠段 f=1.0
+        （不乘本地因子）⇒ 12-07 前整段退回旧合约原始价（8425 而不是 8869）、
+        12-07 一口气跳到 8907（+5.7% 假跳空），信号与持仓连线跟着错位。
+        结构兜底必须要求这两列**真有有效值**。
+        """
+        import numpy as np
+        import pandas as pd
+
+        from ttrade import tqlive
+
+        ser = pd.Series([0.9, 1.0], index=pd.to_datetime(
+            ["1990-01-01", "2026-12-16"]))
+        orig = tqlive._switch_factor_series
+        tqlive._switch_factor_series = lambda *a, **k: ser
+        try:
+            local = pd.DataFrame({
+                "open": [102.0, 100.0], "high": [102.0, 100.0],
+                "low": [102.0, 100.0], "close": [102.0, 100.0],
+                "volume": [10.0, 10.0],
+                "adj_factor": [0.9, 0.9], "price_scale": [1.0, 1.0],
+                "trading_day": [pd.Timestamp("2026-12-14"),
+                                pd.Timestamp("2026-12-15")]},
+                index=pd.to_datetime(["2026-12-14", "2026-12-15"]))
+            # 补数段：12-15 还是老合约（原始价 100），12-16 新主力（原始价 90）
+            # 挂过 aux 后 adj_factor / price_scale 是整列 NaN（attach 补的）
+            live = pd.DataFrame({
+                "open": [100.0, 90.0], "high": [100.0, 90.0],
+                "low": [100.0, 90.0], "close": [100.0, 90.0],
+                "volume": [10.0, 10.0],
+                "adj_factor": [np.nan, np.nan],
+                "price_scale": [np.nan, np.nan]},
+                index=pd.to_datetime(["2026-12-15", "2026-12-16"]))
+            if tqlive._is_rolled_live(live):
+                raise RuntimeError("全 NaN 因子列的原始实时段被当成已复权合并帧")
+            got = tqlive.merge_live_rolled(local, live, "JM", "DCE")
+            if not np.allclose(got["close"].values, [91.8, 90.0, 90.0]):
+                raise RuntimeError(
+                    "挂了 NaN 因子列后拼接价不对（应连续）："
+                    f"{got['close'].tolist()}")
+            if not np.allclose(got["adj_factor"].values, [0.9, 0.9, 1.0]):
+                raise RuntimeError(
+                    f"拼接后 adj_factor 不对：{got['adj_factor'].tolist()}")
+        finally:
+            tqlive._switch_factor_series = orig
+        return "全 NaN 因子列按原始段处理，重叠段乘本地因子、接缝连续"
+
+    check("实时段带全 NaN 因子列时不误判已复权",
+          _merge_rolled_live_nan_factor_cols)
 
     def _switch_align_per_period():
         """同一换月，日线和小时线的主连跳空日可以差一天（JM 2026-12）。
@@ -19358,6 +19698,72 @@ def _run() -> tuple[bool, list[str]]:
 
     check("K 线 bar 从 MarketFeed 取（图与策略同一份）", _feed_bars_from_marketfeed)
 
+    def _feed_bars_daily_not_trimmed():
+        """日线 index 是「交易日 00:00」，收盘砍尾不能把它砍空（2026-12-17 用户现场）。
+
+        研究页 11:52（午休）点「启动实时」，`MarketFeed.bars()` 见当前不在时段，
+        从尾部往前按 `in_session(ts)` 砍 —— 日线的 00:00 恒不在时段，整条序列被
+        砍成空表 ⇒ 一条 bar 都推不上来，K 线停在 12-16、当天的 12-17 补不上（同时
+        查看回测走引擎快照有 12-17，两边又对不上）。日线不做这道裁剪；分钟周期
+        照旧砍尾（模拟账户非交易时段继续长 bar）。
+        """
+        import threading
+
+        import pandas as pd
+
+        from ttrade import market_feed as MF
+        from ttrade import symbols_info as SI
+        from ttrade import tqlive as TL
+
+        def _ser(days, close_last=9183.0):
+            ns = [int(pd.Timestamp(d, tz="Asia/Shanghai").value) for d in days]
+            n = len(days)
+            return pd.DataFrame({
+                "datetime": ns,
+                "open": [9000.0] * n, "high": [9100.0] * n,
+                "low": [8950.0] * n,
+                "close": [9058.0] * (n - 1) + [close_last],
+                "volume": [100.0] * n,
+                "open_oi": [10.0] * n, "close_oi": [11.0] * n,
+            })
+
+        old_is = SI.in_session
+        try:
+            SI.in_session = lambda s, e, ts=None: False     # 模拟午休
+            mf = object.__new__(MF.MarketFeed)
+            mf.peek = lambda tq, dur: _ser(
+                ["2026-12-16 00:00", "2026-12-17 00:00"])
+            mf.request = lambda *a, **k: None
+            got = MF.MarketFeed.bars(mf, "P", "DCE", "1d_tq")
+            if len(got) != 2 or got.index[-1] != pd.Timestamp("2026-12-17"):
+                raise RuntimeError(
+                    f"日线在非交易时段被砍尾了：{len(got)} 根"
+                    f"（{(got.index[-1] if len(got) else None)}）")
+            mf2 = object.__new__(MF.MarketFeed)
+            mf2.peek = lambda tq, dur: _ser(
+                ["2026-12-17 10:00", "2026-12-17 11:00"])
+            mf2.request = lambda *a, **k: None
+            m = MF.MarketFeed.bars(mf2, "P", "DCE", "1h")
+            if len(m) != 0:
+                raise RuntimeError(
+                    f"小时线在非交易时段没有砍尾：剩 {len(m)} 根")
+            hub = object.__new__(TL.LiveHub)
+            hub._lock = threading.RLock()
+            hub._n = 1
+            hub.period = "1d_tq"
+            hub._sym, hub._ex = "P", "DCE"
+            hub._klines = _ser(["2026-12-16 00:00", "2026-12-17 00:00"])
+            h = hub.bars()
+            if len(h) != 2:
+                raise RuntimeError(f"LiveHub 日线在非交易时段被砍尾了：{len(h)} 根")
+        finally:
+            SI.in_session = old_is
+        return ("日线（交易日 00:00）在午休 / 收盘后不再被 `in_session` 砍空"
+                "（MarketFeed.bars / LiveHub.bars 都返回 12-17）；小时线照旧砍尾")
+
+    check("日线实时 bar 不被收盘砍尾砍空（研究页「启动实时」）",
+          _feed_bars_daily_not_trimmed)
+
     def _shadow_seed_whole_segment():
         """柜台源的顺序：库历史 → **影子整段** 播进 builder → tick 续（12-04 用户）。
 
@@ -20193,18 +20599,23 @@ def _run() -> tuple[bool, list[str]]:
         from gui.app import DataStore
         from ttrade import auxdata
 
-        # ① 研究页必须显式传 curve_source
+        # ① 研究页 / 查看回测统一走 `frame_build.build_frame`（2026-12-17：
+        #    实盘引擎不动，研究页对齐引擎）—— 合并/复权 + 挂 aux 只有一份实现
         src = inspect.getsource(DataStore.get)
-        if "curve_source=curve_source_of(period)" not in src:
-            raise RuntimeError(
-                "研究页 `attach_for_period()` 没传 curve_source ⇒ 展期因子读 "
-                "Tushare，实盘读天勤，两边不同源")
-        # ② 补数段必须挂 aux（要在 merge_live 之前）
+        if "frame_build.build_frame" not in src:
+            raise RuntimeError("研究页取数没走统一口径 frame_build.build_frame")
         wt = inspect.getsource(DataStore._with_live_tail)
-        if "attach_for_period(tail" not in wt:
-            raise RuntimeError("`_with_live_tail` 补数段没挂衍生列 ⇒ 新几根 pcr 是 NaN")
-        if wt.index("attach_for_period(tail") > wt.index("merge_live(df, tail)"):
-            raise RuntimeError("补数段挂 aux 在 `merge_live` 之后 ⇒ 白挂")
+        if "frame_build.build_frame" not in wt:
+            raise RuntimeError("`_with_live_tail` 没走统一口径 frame_build.build_frame")
+        import ttrade.frame_build as FB
+        bf = inspect.getsource(FB.build_frame)
+        if "merge_for_signal" not in bf or "attach_aux" not in bf:
+            raise RuntimeError("build_frame 缺合并或挂 aux 步骤")
+        if bf.index("merge_for_signal") > bf.index("attach_aux"):
+            raise RuntimeError("build_frame 先挂 aux 再合并 —— 会踩 #410")
+        aux_src = inspect.getsource(FB.attach_aux)
+        if 'curve_source="tq"' not in aux_src:
+            raise RuntimeError("frame_build.attach_aux 没强制天勤展期源")
 
         # ③ 行为：3 根裸 OHLCV 挂上 aux 后 pcr 要有值
         idx = pd.DatetimeIndex([pd.Timestamp("2026-12-07 10:00"),
@@ -20225,6 +20636,94 @@ def _run() -> tuple[bool, list[str]]:
                 f"补数段挂 aux 后 pcr 有效 {got}/{len(out)}")
 
     check("查看回测：衍生列与实盘同源（含补数段）", _backtest_aux_parity)
+
+    def _frame_build_live_tail_not_override_history():
+        """实时段只许管「库尾及之后」：日线主连的整段历史不许覆盖本地历史
+        （2026-12-17 研究页 / 查看回测 P 日线 12-04 单根飞上去）。
+
+        现场：天勤主连 `KQ.m@DCE.p` 在 12-04 已经用新合约价（≈ 8895/8869），
+        本地切换表 12-07 才换月（12-04 还是旧合约 × adj 1.052712 = 8869）。
+        `MarketFeed.bars("1d_tq")` 给的是主连**整段历史**（两千多根），
+        `merge_live` 把重叠段整段用「实时价 × 本地因子」覆盖 ⇒ 12-04 被乘了
+        第二次：8895 × 1.052712 ≈ 9337（只有这一根飞上去，邻根全对）。
+        修：`frame_build.live_since_last()` 只留 `index >= base.index[-1]`；
+        `tqlive.merge_live()` 的重叠覆盖同样只认库尾那一根（引擎 `_signal_frame`
+        的约 400 根主连尾段走它，也一起修好）。
+        """
+        import inspect
+
+        import pandas as pd
+
+        from ttrade import frame_build as FB
+        from ttrade import tqlive
+
+        if "live_since_last" not in inspect.getsource(FB.merge_for_signal):
+            raise RuntimeError("merge_for_signal 没把实时段裁到库尾之后")
+        ml_src = inspect.getsource(tqlive.merge_live)
+        if "ov >= local.index[-1]" not in ml_src:
+            raise RuntimeError("merge_live 的重叠覆盖没限制在库尾那一根之后"
+                               "（实盘引擎日线也会被主连历史覆盖）")
+
+        idx_b = pd.DatetimeIndex([
+            pd.Timestamp("2026-12-01"), pd.Timestamp("2026-12-04"),
+            pd.Timestamp("2026-12-07"), pd.Timestamp("2026-12-16")])
+        base = pd.DataFrame({
+            "open": [8895.42, 8895.42, 8823.0, 8908.0],
+            "high": [8895.42, 8958.58, 8978.0, 9058.0],
+            "low": [8787.0, 8803.83, 8803.0, 8850.0],
+            "close": [8838.57, 8869.10, 8907.0, 9058.0],
+            "volume": [1e5] * 4,
+            "adj_factor": [1.052712, 1.052712, 1.0, 1.0],
+        }, index=idx_b)
+        # 实时段 = 主连整段历史（12-04 已是新合约价 = base 的复权价）+ 12-17 新 bar
+        live = base[["open", "high", "low", "close", "volume"]].copy()
+        live.loc["2026-12-04", ["open", "high", "low", "close"]] = [
+            8895.42, 8958.58, 8803.83, 8869.10]
+        live.loc["2026-12-07", ["high"]] = 8978.0
+        add = pd.DataFrame({
+            "open": [9100.5], "high": [9200.0], "low": [9080.0],
+            "close": [9186.0], "volume": [1e5],
+        }, index=pd.DatetimeIndex([pd.Timestamp("2026-12-17")]))
+        live = pd.concat([live, add])
+
+        m = FB.merge_for_signal(base, live, "P", "DCE", "1d_tq", rolled=False)
+        if len(m) != 5:
+            raise RuntimeError(f"合并后应 5 根（4 历史 + 12-17），实际 {len(m)}")
+        got04 = float(m.loc["2026-12-04", "close"])
+        if abs(got04 - 8869.10) > 0.5:
+            raise RuntimeError(
+                f"12-04 被实时段历史覆盖二次缩放：close={got04:.2f}（应 8869.10）")
+        got01 = float(m.loc["2026-12-01", "close"])
+        if abs(got01 - 8838.57) > 0.5:
+            raise RuntimeError(f"12-01 历史价格被实时段改写：{got01:.2f}")
+        if abs(float(m.loc["2026-12-17", "close"]) - 9186.0) > 0.01:
+            raise RuntimeError("库尾之后的新 bar 没接上")
+        if len(live) != 5:
+            raise RuntimeError("merge_for_signal 改掉了调用方传入的实时段")
+
+        # 库里最后一根可能是半根快照：同一根仍要被实时刷新（库尾那根不裁掉）
+        live2 = live.copy()
+        live2.loc["2026-12-16", "close"] = 9070.0
+        m2 = FB.merge_for_signal(base, live2, "P", "DCE", "1d_tq", rolled=False)
+        if abs(float(m2.loc["2026-12-16", "close"]) - 9070.0) > 0.01:
+            raise RuntimeError("库尾半根没被实时刷新（库尾那根被裁掉了）")
+
+        # 实盘引擎那条路：`_signal_frame` 直接 `tqlive.merge_live(base, live)`
+        # （日线约 400 根主连尾段），同样不许改写库尾之前的历史
+        m3 = tqlive.merge_live(base, live.tail(4))
+        got3 = float(m3.loc["2026-12-04", "close"])
+        if abs(got3 - 8869.10) > 0.5:
+            raise RuntimeError(
+                f"引擎路径 merge_live 把 12-04 覆盖成 {got3:.2f}（应 8869.10）")
+        if abs(float(m3.loc["2026-12-17", "close"]) - 9186.0) > 0.01:
+            raise RuntimeError("引擎路径 merge_live 没接上 12-17 新 bar")
+        if len(m3) != 5:
+            raise RuntimeError(f"引擎路径 merge_live 根数不对：{len(m3)}")
+        return ("实时段裁到库尾及之后：整段历史不覆盖（12-04 保持 8869.10），"
+                "库尾半根可刷新、新 bar 照常接；引擎 merge_live 同口径")
+
+    check("实时段只接库尾及之后（日线主连整段历史不覆盖本地历史，含引擎）",
+          _frame_build_live_tail_not_override_history)
 
     def _feed_accounts_dialog():
         """行情源「配置」按钮：每个源各选一个账户（用户 2026-12-05）。
@@ -25037,7 +25536,7 @@ def _run() -> tuple[bool, list[str]]:
             "open": [90.0, 91.0, 100.0], "high": [91.0, 92.0, 101.0],
             "low": [89.0, 90.0, 99.0], "close": [90.0, 91.0, 100.0],
             "volume": [10.0] * 3, "open_oi": [1.0] * 3,
-            "close_oi": [1.0] * 3, "adj_factor": [0.9, 0.9, 1.0]}, index=idx)
+            "close_oi": [1.0] * 3, "adj_factor": [0.9, 0.9, 0.9]}, index=idx)
         # 天勤 K 线时间戳是 UTC 纳秒；本地库索引是北京时间 naive
         ns = [pd.Timestamp(t).tz_localize("Asia/Shanghai").tz_convert("UTC").value
               for t in idx]
@@ -25061,9 +25560,16 @@ def _run() -> tuple[bool, list[str]]:
 
         live2 = bars_from_serial(_serial(False), "5m")
         merged2 = merge_live(local, live2)
-        if abs(float(merged2["close"].iloc[0]) - 90.5 * 0.9) > 1e-9:
-            raise AssertionError("天勤原始价仍要乘本地因子（老口径不能破）")
-        return "柜台历史=qfq，重叠段不二次复权；天勤老口径逐位不变"
+        # 2026-12-17：未复权的实时段只刷库尾那一根，库尾之前的历史以本地 qfq 为准
+        if abs(float(merged2["close"].iloc[0]) - 90.0) > 1e-9:
+            raise AssertionError(
+                "原始实时段改写了库尾之前的历史（应以本地 qfq 为准）")
+        if abs(float(merged2["close"].iloc[1]) - 91.0) > 1e-9:
+            raise AssertionError("原始实时段改写了库尾之前的历史（第二根）")
+        if abs(float(merged2["close"].iloc[-1]) - 90.5 * 0.9) > 1e-9:
+            raise AssertionError("库尾那根的原始实时价没乘本地因子（老口径不能破）")
+        return ("柜台历史=qfq，重叠段不二次复权；天勤原始价只刷库尾那根且仍乘本地因子，"
+                "库尾之前历史不被原始价改写")
 
     check("行情源一致：CTP 历史与天勤同为前复权", _ctp_history_same_adjust_as_tq)
 

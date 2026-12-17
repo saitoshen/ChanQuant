@@ -172,6 +172,7 @@ from ttrade import barclock
 from ttrade import daylimit
 from ttrade import riskguard
 from ttrade import cross as cross_engine
+from ttrade import frame_build
 from ttrade import portfolio_plan as PL
 from ttrade import strategy_store as SStore
 from ttrade import symbols_info as SI
@@ -4270,47 +4271,60 @@ class PortfolioPage(QWidget):
 
     @staticmethod
     def _rolled_merge(base, live, key: str = "", period: str = ""):
-        """实时段拼到历史后面：跨换月时按切换表复权因子对齐（同策略侧口径）。
+        """实时段拼到历史后面：换月按切换表复权（与实盘引擎 `_roll_merge` 同口径）。
 
-        日线（Tushare 口径）的换月序列和天勤切换表不一定同一天，保持原样不折；
-        分钟 / 天勤日线（1d_tq）走 `merge_live_rolled`，避免接缝跳到另一个合约的
-        价格空间（本地还停在换月前、实时已是新合约原始价）。
+        2026-12-17：统一走 `frame_build.merge_for_signal`（引擎那套
+        `aligned_switch_table` + `factor_at` + 同一锚，不是 `tqlive.merge_live_rolled`
+        的 `price_scale` 分支）。
         """
-        if str(period or "") in ("1d", "2d", "1w") or not key:
+        if not key:
             return merge_live(base, live)
         sym, _, ex = str(key).rpartition("_")
         if not (sym and ex):
             return merge_live(base, live)
-        return merge_live_rolled(base, live, sym, ex, period)
+        return frame_build.merge_for_signal(base, live, sym, ex,
+                                            str(period or ""))
 
     def _merge_seg(self, base, live, title: str = "", key: str = "",
                    period: str = ""):
-        """把实时段拼到本地历史后面。拼不上就**原样退回**，绝不硬拼。
+        """把实时段拼到本地历史上，再挂衍生列（和实盘引擎同函数同顺序）。
 
-        🔴 补数段必须**先挂衍生列**再拼（2026-12-11 用户现场：「鸡蛋 / 镍 组合 1h，
-        补数段的期权值、展期值还是 NaN」）。
+        顺序固定为（同 `strategy_runner._signal_frame` + `_with_aux`）：
+        ① `frame_build.merge_for_signal`：纯本地 qfq + 原始实时段 → 换月按切换表
+           复权合并（`roll_merge`）/ 普通 `merge_live`；
+        ② `hole_days` 判缺交易日 —— 断了就不拼（和引擎同一条判据）；
+        ③ `frame_build.fill_trading_day` 补 `trading_day`；
+        ④ `frame_build.attach_aux` 挂天勤源衍生列。
+        没有实时段时也会挂 aux（loader 交来的是纯本地 OHLCV）。
 
-        单品种「查看回测」走的是 `DataStore._with_live_tail()`，那里有
-        「接库尾 300 根一起 `attach_for_period` 再拆回来」这一步；而**多品种 /
-        组合**走的是组合页自己的 `_merge_seg()` —— 它直接 `merge_live(base, live)`，
-        `live` 是 `DataStore.fetch_tail()` 回来的**纯 OHLCV**，于是补数段那几根
-        的 `pcr` / `iv_near` / `roll_*` 全是 NaN，因子分数和信号跟着错
-        （光标框里就是「看跌看涨持仓比 NaN」「展期变化 OI6 NaN」）。
+        用户 2026-12-17：实盘引擎不动，查看回测 / 研究页对齐引擎 —— 以前这里
+        先 `_attach_seg_aux`（挂 aux）再 `_rolled_merge`，顺序反了（#410）。
         """
-        if live is None or base is None or not len(base) or not len(live):
+        if base is None or not len(base):
             return base
-        live = self._attach_seg_aux(base, live, key, period, title)
+        sym, _, ex = str(key or "").rpartition("_")
+        _per = str(period or "")
+        if not (sym and ex):
+            return base
+
+        def _aux_only(frame):
+            try:
+                return frame_build.attach_aux(frame, sym, ex, _per)
+            except Exception:                    # noqa: BLE001
+                return frame
+
+        if live is None or not len(live):
+            return _aux_only(base)
         try:
-            merged = self._rolled_merge(base, live, key, period)
+            merged = frame_build.merge_for_signal(base, live, sym, ex, _per)
         except Exception as exc:      # noqa: BLE001
             self._on_log(f"{title}：实时段拼不上（{type(exc).__name__}: {exc}），"
                          "回测只用本地历史")
-            return base
+            return _aux_only(base)
         if merged is None or merged.empty:
-            return base
+            return _aux_only(base)
         # 中间缺交易日就**不许拼**：断口处会出现假跳空，算出来的信号是假的。
-        # 和策略侧 `_signal_frame()` 用同一条判据（`hole_days`），
-        # 否则「回测赚钱、实盘亏钱」永远说不清是策略不行还是数据断了
+        # 和策略侧 `_signal_frame()` 用同一条判据（`hole_days`）。
         try:
             miss = hole_days(merged)
         except Exception:             # noqa: BLE001
@@ -4320,8 +4334,9 @@ class PortfolioPage(QWidget):
                 f"{title}：本地历史缺 {len(miss)} 个交易日"
                 f"（{miss[0]:%m-%d}~{miss[-1]:%m-%d}），实时段不拼进来 —— "
                 "先把历史补齐，否则回测是两截数据拼出来的假走势")
-            return base
-        return merged
+            return _aux_only(base)
+        merged = frame_build.fill_trading_day(merged)
+        return _aux_only(merged)
 
     def _with_live(self, cfg, df):
         """单品种：库里那份 + 这个 sid 的实时段。"""
@@ -4462,7 +4477,7 @@ class PortfolioPage(QWidget):
             return ("single", None, why)
         # 有实时段就拼上去 —— 「用实时数据重跑一遍回测」才谈得上和实盘对账
         merged = self._with_live(cfg, df)
-        if merged is not df:
+        if merged is not df and len(merged) > len(df):
             step = barclock.rt_sec(cfg.period) or 0
             self._on_log(
                 f"{cfg.title()}：回测拼上实时段 "
@@ -4471,6 +4486,23 @@ class PortfolioPage(QWidget):
                 + (f"，多 {int((merged.index[-1] - df.index[-1]).total_seconds() // step)} 根"
                    if step else "") + "）")
         return ("single", (merged, self._extra_periods(cfg)), why)
+
+    def _load_period_aux(self, mk: str, key: str, period: str):
+        """别的周期的行情：loader（`DataStore.local`）给纯本地历史，这里按
+        实盘引擎 `_period_extra` 的口径挂衍生列（attach_for_period / tq 源）。
+
+        以前 `_loader` 就是 `store.get`，返回时自带 aux；现在 loader 统一交
+        「纯本地 OHLCV」，跨周期因子要吃 aux 必须在这里挂上，否则那几列整列
+        NaN、因子被静默剔除，三处分数又分叉。"""
+        if self._loader is None:
+            return None
+        df = self._loader(mk, key, period)
+        if df is None or (hasattr(df, "empty") and df.empty):
+            return df
+        sym, _, ex = str(key or "").rpartition("_")
+        if not (sym and ex):
+            return df
+        return frame_build.attach_aux(df, sym, ex, str(period or ""))
 
     def _step_period_frames(self, cfg) -> tuple[dict | None, dict | None]:
         """截面两步各自的**专用周期**行情：`(step1_frames, step2_frames)`。
@@ -4501,7 +4533,7 @@ class PortfolioPage(QWidget):
             got: dict = {}
             for key in keys:
                 try:
-                    df = self._loader(mk, key, p)
+                    df = self._load_period_aux(mk, key, p)
                 except Exception:                 # noqa: BLE001
                     continue
                 if df is not None and not df.empty:
@@ -4527,7 +4559,7 @@ class PortfolioPage(QWidget):
         base = getattr(cfg, "period", "") or "1d"
         return fstrat.period_frames(
             fc, list(getattr(cfg, "factor_keys", []) or []), base,
-            lambda p: self._loader(mk, key, p),
+            lambda p: self._load_period_aux(mk, key, p),
             extra_keys=list(getattr(fc, "trigger_keys", None) or []),
         )
 
@@ -4552,7 +4584,7 @@ class PortfolioPage(QWidget):
         for k in frames:
             ex = fstrat.period_frames(
                 fc, keys + tkeys, base,
-                lambda p, _k=k: self._loader(mk, _k, p),
+                lambda p, _k=k: self._load_period_aux(mk, _k, p),
                 extra_keys=list(getattr(fc, "trigger_keys", None) or []),
             )
             if ex:
@@ -4939,7 +4971,7 @@ class PortfolioPage(QWidget):
             "seq": self._catch_seq,
             "mk": replay.market_of(cfg),
             "period": cfg.period or "1d",
-            "queue": list(self._live_base.items()),
+            "queue": list(self._live_base.keys()),
             "moved": 0,
             "tail_ok": False,
             "fresh": {},
@@ -4962,7 +4994,16 @@ class PortfolioPage(QWidget):
         _tabs, view = self._ensure_view("portfolio")
         t0 = time.monotonic()
         while job["queue"] and time.monotonic() - t0 < job["budget"]:
-            key, base = job["queue"].pop(0)
+            key = job["queue"].pop(0)
+            # 每次从 loader 拿**纯本地历史**重新拼（不在上一轮已合并帧上继续叠）
+            base = None
+            if self._loader is not None:
+                try:
+                    base = self._loader(job["mk"], key, job["period"])
+                except Exception:              # noqa: BLE001
+                    base = None
+            if base is None or not len(base):
+                base = (self._live_base or {}).get(key)
             live = None
             if callable(self._tail):
                 try:
@@ -5070,28 +5111,33 @@ class PortfolioPage(QWidget):
         if cfg is None or live is None or live.empty:
             return
         try:
-            # 🔴 实时段必须先挂衍生列再拼（2026-12-11 用户现场：单品种「鸡蛋…
-            # 多因子组合1h」光标框里 raw pcr / iv_near / c1_close / roll_intra
-            # 全是 NaN）。`bars_of()` → `bars_from_serial()` 回来的是**纯天勤
-            # K 线**，只有 OHLCV；这里直接 `merge_live` 就等于把补数段那几根的
-            # aux 全留空。`_prepare` 那条路挂了 aux（`_with_live`），但**这个
-            # 每 5 秒跑一次的刷新**没挂 —— 于是图上最终看到的是这一份。
-            live = self._attach_seg_aux(
-                self._live_base, live, cfg.key(), cfg.period, cfg.title())
-            df = self._rolled_merge(
-                self._live_base, live,
-                f"{getattr(cfg, 'symbol', '')}_{getattr(cfg, 'exchange', '')}",
-                str(getattr(cfg, "period", "") or ""))
+            # 统一口径（2026-12-17，实盘引擎不动、查看回测对齐它）：
+            # 每次从 loader 取**纯本地历史**，经 `_merge_seg`（frame_build：换月
+            # 按切换表复权合并 → 缺日守卫 → 补 trading_day → 挂天勤源 aux）重建，
+            # 不再在 `_live_base` 这份已合并帧上反复叠加。`bars_of()` 回来的是
+            # 原始实时段（纯 OHLCV、原始价），先合并后挂 aux —— 顺序与引擎一致，
+            # 也避免 #410（先挂 aux 把因子列变成整列 NaN）。
+            kk = cfg.key()
+            period = str(getattr(cfg, "period", "") or "1d")
+            local = None
+            if self._loader is not None:
+                try:
+                    local = self._loader(replay.market_of(cfg), kk, period)
+                except Exception:          # noqa: BLE001
+                    local = None
+            if local is None or not len(local):
+                local = self._live_base
+            df = self._merge_seg(local, live, cfg.title(), key=kk,
+                                 period=period)
             if df is None or df.empty:
                 return
-            # 🔴 图上不能把「中间缺了几天」画成连续走势：本地历史停在 11-10、
-            # 实时段从当天接上，看着是连贯的，其实中间五个交易日凭空消失了。
-            # 策略那边按同一条判据**拒绝算信号**（`hole_days`），这里把原因
-            # 说在日志里，否则用户只会看到「回测还持仓、实盘空仓」。
+            # 图上不能把「中间缺了几天」画成连续走势：本地历史停在 11-10、实时段
+            # 从当天接上，看着是连贯的，其实中间五个交易日凭空消失了。策略那边
+            # 按同一条判据拒绝算信号（`hole_days`），这里把原因说在日志里。
             miss = hole_days(df)
-            key = (miss[0], miss[-1]) if miss else None
-            if key != self._live_seam:
-                self._live_seam = key
+            seam = (miss[0], miss[-1]) if miss else None
+            if seam != self._live_seam:
+                self._live_seam = seam
                 if miss:
                     self._on_log(
                         f"K 线缺 {len(miss)} 个交易日（{miss[0]:%m-%d}~{miss[-1]:%m-%d}）："
@@ -5160,12 +5206,22 @@ class PortfolioPage(QWidget):
             key = rev.get(str(sid))
             if not key or key not in base or live is None or live.empty:
                 continue
+            period = str(getattr(cfg, "period", "") or "1d")
             try:
-                merged = self._rolled_merge(
-                    base[key], live, key, str(getattr(cfg, "period", "") or ""))
+                # 同单品种：从 loader 取纯本地历史重建，不在已合并帧上叠加
+                local = None
+                if self._loader is not None:
+                    try:
+                        local = self._loader(replay.market_of(cfg), key, period)
+                    except Exception:      # noqa: BLE001
+                        local = None
+                if local is None or not len(local):
+                    local = base[key]
+                merged = self._merge_seg(local, live, f"{cfg.title()} {key}",
+                                         key=key, period=period)
                 if merged is None or merged.empty:
                     continue
-                base[key] = merged          # 下一轮在最新这份上继续拼
+                base[key] = merged
                 if self._live_kind == "cross":
                     # 截面腿不自己算信号，净值由父级一篮子权重给；这里只更新
                     # 价格，避免拿腿自己的规则算出另一个信号画上去

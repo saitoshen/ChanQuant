@@ -899,8 +899,10 @@ def update(api=None, codes: list[str] | None = None,
     return stats
 
 
-#: 日常增量只拉近两年、历史需要单独补齐的三条（2026-12-15 用户截图反馈）
-BACKFILL_CODES = ("us_fed_target", "us_real5", "us_real30")
+#: 日常增量只拉近两年、历史需要单独补齐的四条（2026-12-15 用户截图反馈；
+#: 2026-12-17 追加 us_effr —— 用户：「联邦基金有效利率目前数据只是从 2020 年开始，
+#: 补充数据从 2000 年开始」）
+BACKFILL_CODES = ("us_fed_target", "us_real5", "us_real30", "us_effr")
 
 
 def backfill_history(codes: tuple[str, ...] | None = None, progress=None) -> dict:
@@ -916,6 +918,11 @@ def backfill_history(codes: tuple[str, ...] | None = None, progress=None) -> dic
       · `us_real5` / `us_real30`：日常只拉财政部最近 2 年（库里只有 2025 起）。
         按年拉全史：5Y 自 2003-01-02（财政部实际收益率曲线数据集起点），
         30Y 自 2010-02-22（30Y TIPS 复发行）；
+      · `us_effr`（2026-12-17 用户：「美联邦基金有效利率目前数据只是从 2020 年
+        开始，补充数据从 2000 年开始」）：日常只拉纽约联储最近 2 年（该接口最早
+        2020-01）。改走 FRED 官方 `EFFR` 序列，从 2000-07-03 起（`EFFR` 序列最早
+        的日期；2000 年以前只有含非交易日的 `DFF`，不混用），与库里 2020 起的
+        纽约联储数据重叠 1746 天逐日一致（最大差 0.0）；
       · 顺带重算派生 `us_real10_5` / `us_real30_10`（原来只有 2025-11 起），
         与库里早已全史的 `us_real10` 对齐。
 
@@ -930,6 +937,13 @@ def backfill_history(codes: tuple[str, ...] | None = None, progress=None) -> dic
         from . import macro_nyfed as _NF
 
         out["us_fed_target"] = _NF.fetch_target_history()
+
+    if "us_effr" in want:
+        if progress is not None:
+            progress(0, 1, "宏观补历史：联邦基金有效利率（FRED 2000 起）…")
+        from . import macro_nyfed as _NF
+
+        out["us_effr"] = _NF.fetch_effr_history()
 
     if "us_real5" in want or "us_real30" in want:
         from . import macro_treasury as _MT

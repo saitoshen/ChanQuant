@@ -120,6 +120,7 @@ from ttrade import (barclock, costs, factors, live_data, mlmodels, symbols_info,
                     tqdata, tqlive)
 from ttrade import cross as cross_engine
 from ttrade import factor_strategy as fstrat
+from ttrade import frame_build
 from ttrade import replay
 # 崩溃取证：主线程「现在在干什么」。心跳栈平时只到 `exec()`，看不出死在
 # 回测的哪一步（2026-12-07 那次 0xc0000409 就卡在这儿）。只做一次字符串赋值
@@ -204,6 +205,29 @@ def live_bar_key(ts, period: str):
     if sec <= 0 or sec >= 86400:
         return t.normalize()
     return t.floor(pd.Timedelta(seconds=sec))
+
+
+def join_keep_attrs(left: pd.DataFrame, right: pd.DataFrame, **kw) -> pd.DataFrame:
+    """`left.join(right, **kw)` 并把 `left.attrs` 原样带过去。
+
+    🔴 pandas 的 `join`（merge 系列）**不传播 `df.attrs`**，而
+    `factors_ext._symbol()` 靠 `attrs["symbol"]` 认品种。研究页实时帧为了把
+    上次回测的结果列接回历史段，会 `calc.join(base[extra])` —— attrs 一丢，
+    `_fund()` 直接返回全 NaN，基本面因子（仓单 / 库存 / 利润 / 现货 / 基差…）
+    在最新那根 bar 上全部变成 NaN。
+
+    2026-12-17 用户现场：P（棕榈油）日线 12-17，研究页「仓单变化 5 日」NaN、
+    查看回测同一根有值；而展期族（读已挂上的 c1_/o6_ 列）不受影响 —— 差的
+    就是这一条 attrs。
+    """
+    attrs = dict(getattr(left, "attrs", {}) or {})
+    out = left.join(right, **kw)
+    if attrs:
+        try:
+            out.attrs.update(attrs)
+        except Exception:                        # noqa: BLE001 - 带不过去就按原样
+            pass
+    return out
 
 
 # ------------------------------------------------------------------ 策略族
@@ -760,7 +784,7 @@ def split_key(key: str) -> tuple[str, str]:
     return k, ""
 
 
-def load_futures_csv(key: str, data_dir: str) -> pd.DataFrame:
+def load_futures_csv(key: str, data_dir: str, attach: bool = True) -> pd.DataFrame:
     """读取期货 CSV（key 形如 CU_SHFE）。不依赖 tushare，避免 GUI 启动时加载重依赖。
 
     剔除价格非正的占位行：部分品种（动力煤、强麦等）在无成交日返回 0 价，
@@ -793,10 +817,15 @@ def load_futures_csv(key: str, data_dir: str) -> pd.DataFrame:
     df.attrs["symbol"] = sym
     df.attrs["exchange"] = ex
     # 并入期限结构 / 期权波动率列（展期因子、期权因子要用）。缺文件时静默跳过。
+    # `attach=False`：DataStore 缓存里只留纯本地 OHLCV，衍生列统一在「合并实时段
+    # 之后」按实盘引擎同一口径挂（见 `frame_build.build_frame`）—— 先挂后合会把
+    # 合并入口的因子列搞成整列 NaN（#410）。
+    if not attach:
+        return df
     try:
         from ttrade.auxdata import attach as attach_aux
 
-        df = attach_aux(df, sym, ex, AUX_DIR)
+        df = attach_aux(df, sym, ex, AUX_DIR, curve_source="tq")
     except Exception:
         pass
     df.attrs["symbol"] = sym
@@ -915,18 +944,26 @@ class DataStore:
                  "name": name, "exchange": ex}
             )
 
-    def get(self, key: str, period: str = PERIOD_1D) -> pd.DataFrame | None:
+    def local(self, key: str, period: str = PERIOD_1D) -> pd.DataFrame | None:
+        """纯本地历史（期货为前复权），**不带实时尾巴、不挂衍生列** —— 缓存里
+        存的就是这一份。
+
+        2026-12-17 统一口径（实盘引擎保持不动，研究页 / 查看回测对齐它）：三处
+        构造信号帧的第一步都是「本地历史 + 原始实时段」，顺序固定为
+        `frame_build.merge_for_signal`（换月按切换表复权）→
+        `frame_build.attach_aux`（天勤源衍生列）。这里保证拿到的「本地历史」
+        和引擎 `tqdata.load_main(qfq)` 是同一份。
+        """
         ck = (key, period)
         if ck in self._cache:
-            return self._with_live_tail(self._cache[ck], key, period)
+            return self._cache[ck]
         try:
             if tqdata.is_multiday(period):
-                # 2 日 / 周线不落盘，由日线合成。**底料按周期分**（2026-11-25）：
-                # `2d`/`1w` ← Tushare 日线；`2d_tq`/`1w_tq` ← 天勤日线。衍生列
-                # （期限结构 / 期权 IV）在日线分支里按各自的源挂好了，合成时按组内
-                # 最后一根取值，不会把后面才公布的数提前用上。
+                # 2 日 / 周线不落盘，由日线合成。底料按周期分：`2d`/`1w` ←
+                # Tushare 日线；`2d_tq`/`1w_tq` ← 天勤日线。衍生列在合并实时段
+                # 之后统一按最终周期挂（同引擎）。
                 base_period = tqdata.MULTIDAY_BASE[period]
-                base = self.get(key, base_period)
+                base = self.local(key, base_period)
                 if base is None or base.empty:
                     raise RuntimeError(
                         f"{key} 的{tqdata.PERIOD_LABEL.get(base_period, base_period)}还没有，"
@@ -936,37 +973,11 @@ class DataStore:
                 df = self._load_stock(key, period)
             elif self.market == "us" or period in (None, "", PERIOD_1D):
                 df = load_local(key, self.data_dir) if self.market == "us" \
-                    else load_futures_csv(key, self.data_dir)
+                    else load_futures_csv(key, self.data_dir, attach=False)
             else:
                 sym, _, ex = key.rpartition("_")
                 # qfq：最后一根等于真实盘面价，和日线的口径一致
                 df = tqdata.load_main(sym, ex, period, adjust="qfq")
-                # 分钟级同样要挂衍生列（期限结构 / 期权 IV），否则展期、期权那
-                # 十几个因子在 1h / 5m 上整列 NaN。日线分支在 load_futures_csv()
-                # 里做过，这里一直漏着 —— 「下载了真实合约却算不出展期因子」就是
-                # 这个原因。分钟 bar 比衍生表密得多，用 attach_intraday 按上一个
-                # 交易日对齐，避免把当天收盘才有的价差灌进上午的 bar。
-                #
-                # 天勤日线走 attach：那根 K 线和期限结构是同一天同一时刻的，
-                # 谁都不领先谁（和 Tushare 日线分支一个口径）。**选择口径的那个
-                # 判据只在 `auxdata.attach_for_period` 里有一份** —— 实盘的
-                # `_with_aux` 也走它，两边再也不会各挑一种对齐方式。
-                try:
-                    from ttrade.auxdata import attach_for_period, curve_source_of
-
-                    # 🔴 `curve_source` 必须显式传（2026-12-07）。
-                    #
-                    # 不传时 `load_curve()` 退到 `"tushare"`（`data_futures_aux/`），
-                    # 而实盘 `_with_aux()` 传的是 `"tq"`（`data_tq/curve/`）——
-                    # 同一个 1h 策略，研究页读一家、实盘读另一家，展期那十几个
-                    # 因子两边算出来的值根本不是一回事。
-                    #
-                    # 按周期推断（`curve_source_of`）本来就是「分钟周期走天勤」
-                    # 的既定口径，这里把它显式写出来，就和实盘同源了。
-                    df = attach_for_period(df, sym, ex, period, AUX_DIR,
-                                           curve_source=curve_source_of(period))
-                except Exception:
-                    pass
         except Exception as exc:  # noqa: BLE001
             # 最常见的是下载脚本正持有 DuckDB 的排他锁。把原因记下来，
             # 上层据此提示「正在下载」，而不是含糊的「数据缺失」。
@@ -976,7 +987,46 @@ class DataStore:
         while len(self._cache) >= self.CACHE_MAX:
             self._cache.pop(next(iter(self._cache)))
         self._cache[ck] = df
-        return self._with_live_tail(df, key, period)
+        return df
+
+    def get(self, key: str, period: str = PERIOD_1D) -> pd.DataFrame | None:
+        """本地历史 + 原始实时段 → 与实盘引擎同一套函数、同一顺序的帧。
+
+        顺序（和 `strategy_runner._signal_frame` + `_with_aux` 对齐）：
+        纯本地 qfq → `tqlive.live_tail`（worker 登记的**原始**实时段）或
+        `_fetch_tail` 补数段 → `frame_build.build_frame()`（换月按切换表复权
+        → 补 trading_day → `attach_for_period(..., curve_source="tq")` 挂衍生列）。
+
+        以前这里是「缓存里先挂 aux（按 curve_source_of）→ `_with_live_tail` 拿
+        **已复权合并帧**再拼一次」—— 状态反复叠加，三处信号对不上（#409/#410）。
+        """
+        local = self.local(key, period)
+        if local is None:
+            return None
+        if self.market != "cn":
+            # 非期货（美股 / A 股）没有换月复权，实时段直接 merge_live
+            try:
+                tail = tqlive.live_tail(key, period)
+                if tail is not None and len(tail) and tail.index[-1] > local.index[-1]:
+                    return tqlive.merge_live(local, tail)
+            except Exception:  # noqa: BLE001
+                pass
+            return local
+        sym, _, ex = str(key).rpartition("_")
+        if not (sym and ex):
+            return local
+        tail = None
+        try:
+            tail = tqlive.live_tail(key, period)
+            if tail is None or not len(tail) or tail.index[-1] <= local.index[-1]:
+                tail = self._fetch_tail(key, period, local)
+        except Exception:  # noqa: BLE001
+            tail = None
+        if tail is not None and len(tail) and tail.index[-1] > local.index[-1]:
+            return frame_build.build_frame(local, tail, sym, ex, period,
+                                           aux_dir=AUX_DIR)
+        # 没有实时段也要挂衍生列（口径与引擎 `_with_aux` 一样是天勤源）
+        return frame_build.attach_aux(local, sym, ex, period, aux_dir=AUX_DIR)
 
     #: 主线程是否允许阻塞式补数。默认 **False**（「没启动实时也卡」的根治）。
     #: 只有**明确知道要等**的场合才临时打开 —— 目前只有组合页「查看回测」的
@@ -1067,112 +1117,29 @@ class DataStore:
             return None
 
     def _with_live_tail(self, df, key: str, period: str):
-        """把内存里那份**实时帧**拼到回测/结果页的取数上 —— 零额外请求。
+        """把**原始实时段**按实盘引擎同一套函数拼到本地历史上（并挂衍生列）。
 
-        用户 2026-12-03：「查看回测的时候是采用实盘的同样机制（本地库 + 补数 +
-        实时），共用天勤已有的行情源会话不就可以了吗」。
-
-        数据来自 `tqlive.set_live_tail()`（worker 每帧登记的那份），所以这里
-        **不连天勤、不发请求**：有就拼，没有/不更新就原样返回。
-
-        🔴 拼的动作只在**返回时**做，缓存里始终存纯本地帧 —— 否则缓存会钉住
-        某一刻的实时尾巴，下一个 tick 到了也刷不新（又变成"回测冻结在旧数据"）。
+        2026-12-17 起：`set_live_tail()` 登记的是 worker 拿到的原始实时段
+        （`MarketFeed.bars`：纯 OHLCV、原始价、无因子列），这里不再做 `pd.concat`
+        + 二次 `attach_for_period` + 再 merge 那套叠加状态 —— 直接走
+        `frame_build.build_frame()`：合并/换月复权（`roll_merge`/`merge_live`）
+        → 补 trading_day → `attach_for_period(..., curve_source="tq")`。顺序与
+        引擎 `_signal_frame` + `_with_aux` 一致，也是「先合并后挂 aux」。
         """
         try:
             if df is None or not len(df):
                 return df
             tail = tqlive.live_tail(key, period)
             if tail is None or not len(tail) or tail.index[-1] <= df.index[-1]:
-                # 第 ① 层（内存里那份实时帧）没有/不新 ⇒ 第 ② 层：借已有会话补
                 tail = self._fetch_tail(key, period, df)
             if tail is None or not len(tail) or tail.index[-1] <= df.index[-1]:
                 return df
-            # 🔴 补数段也必须挂衍生列（2026-12-07 用户）。
-            #
-            # `_fetch_tail()` 只取 OHLCV（天勤 K 线本来就没有 `pcr` / `iv_*`），
-            # 拼上去之后新那几根**整列 NaN** ⇒ `filter_available(min_obs=60)`
-            # 把它当「这个数据上没有该因子」直接剔除 ⇒ 回测少一票，和实盘算的
-            # 不是同一条策略。用户现场：库里停在 12-04、实盘靠实时补到 12-07，
-            # 查看回测的因子表里就少了「看跌看涨持仓比」。
-            #
-            # 补数段只有库尾之后几根，挂 aux 很便宜；挂不上就原样拼（宁可少一票
-            # 也不让页面打不开），但绝不把补数段单独丢掉 —— 那样又回到「回测
-            # 停在旧库尾」的老问题。
             sym, _, ex = str(key).rpartition("_")
-            try:
-                from ttrade.auxdata import attach_for_period, curve_source_of
-
-                # 🔴 **接在库尾后面一起挂，再拆回来**（2026-12-11）。
-                #
-                # 直接把 1~6 根补数段单独丢给 `attach_for_period` 不行：
-                # `attach_intraday` 要用「前一根/前几天」做 asof 定位，样本太少时
-                # 期权 / 展期那几列**整列 NaN**（用户现场：查看回测的补数段
-                # 其余因子都有值，只有「隐含波动率(主力)」是 NaN，于是分数不同
-                # ⇒ 查看回测「当前状态：空仓」，而研究页和实盘都还持着空单）。
-                #
-                # 拼上库尾最后 300 根一起挂，挂完只取回补数段那几行 —— 行数够，
-                # asof 能对上；多算的 300 行是内存里的视图，不影响库。
-                _pre = df.tail(300) if df is not None and len(df) else None
-                if _pre is not None and len(_pre):
-                    _both = pd.concat([_pre, tail])
-                    _both = _both[~_both.index.duplicated(keep="last")]
-                    _both = _both.sort_index()
-                    _att = attach_for_period(_both, sym, ex, period, AUX_DIR,
-                                             curve_source=curve_source_of(period))
-                    _tail_idx = tail.index
-                    tail = _att[_att.index.isin(_tail_idx)]
-                else:
-                    tail = attach_for_period(tail, sym, ex, period, AUX_DIR,
-                                             curve_source=curve_source_of(period))
-            except Exception as exc:                    # noqa: BLE001
-                # 不静默：挂不上 aux 会让期权/展期因子整列 NaN，进而分数不同、
-                # 信号与实盘分叉。至少留一行日志能查。
-                try:
-                    print(f"[补数] 挂衍生列失败 {sym}_{ex} {period}："
-                          f"{type(exc).__name__}: {exc}", flush=True)
-                except Exception:                       # noqa: BLE001
-                    pass
-            # 🔴 日频快照补不上时（补数段跨了周末 / 衍生文件本身停更），
-            # **下载来算**，不是订阅现算（2026-12-11 用户定）：
-            #   「想起来了，这个补昨日数据是不需要订阅的，只需要下载来算好就行」
-            #   「实盘没跑的时候就查看回测这边自己订阅吧 …… 看信号就要看到准确信号」
-            #
-            # 分两层：
-            #   · 昨天（D-1）**有**快照 ⇒ 上面 `attach` 已经铺上了，什么都不做；
-            #   · 昨天**缺**（`aux_stale_days() >= 2`）⇒ 走 `supplement()`，
-            #     天勤会话拉真实合约 → 重算展期 CSV / 期权库。这是下载 + 落盘，
-            #     不是实时订阅，也不会碰实盘引擎的任何订阅。
-            #
-            # 🔴 这里**绝不调用** `live_aux_snapshot()`（那是给「盘中活 bar」用的，
-            # 会 request_quote 订阅合约）。用户明确：「补昨日数据不需要订阅」。
-            try:
-                from ttrade import live_data as _LD
-
-                _need = {"curve": True, "opt": True}
-                _stale = _LD.aux_stale_days(sym, ex, _need)
-                if any(v >= 2 for v in _stale.values()):
-                    # 只补真正缺的那几样；补数慢，放后台线程，不堵界面。
-                    # `source="tq"` 必传：实盘/分钟周期一律天勤源，不传会被
-                    # 当成 "both" 连带跑一遍 Tushare 全市场 update_aux。
-                    _todo = {k: True for k, v in _stale.items() if v >= 2}
-                    _todo["source"] = "tq"
-                    print(f"[补数] {sym}_{ex} 日频 aux 落后 {_stale} ⇒ 下载重算",
-                          flush=True)
-                    _LD.SupplementThread.get().submit(
-                        sym, ex, _todo,
-                        log=lambda m: print(f"[补数] {sym}_{ex} {m}", flush=True))
-            except Exception as exc:                    # noqa: BLE001
-                try:
-                    print(f"[补数] aux 补齐判定失败 {sym}_{ex} {period}："
-                          f"{type(exc).__name__}: {exc}", flush=True)
-                except Exception:                       # noqa: BLE001
-                    pass
-            if str(period or "") in ("1d", "2d", "1w"):
-                out = tqlive.merge_live(df, tail)
-            else:
-                out = tqlive.merge_live_rolled(df, tail, sym, ex, period)
-            return out if out is not None and len(out) else df
-        except Exception:                        # noqa: BLE001
+            if not (sym and ex):
+                return tqlive.merge_live(df, tail)
+            return frame_build.build_frame(df, tail, sym, ex, period,
+                                           aux_dir=AUX_DIR)
+        except Exception:  # noqa: BLE001 - 拼不上就原样返回本地帧
             return df
 
     def invalidate(self, key: str, period: str | None = None) -> None:
@@ -2138,7 +2105,9 @@ class MainWindow(QMainWindow):
         if hasattr(store, "_allow_tail_on_main"):
             store._allow_tail_on_main = True
         try:
-            return store.get(key, period or PERIOD_1D)
+            # 组合页 / 查看回测：交**纯本地历史**给 `_merge_seg`，由它按
+            # `frame_build` 合并实时段并挂 aux（不再在已合并帧上二次拼接）
+            return store.local(key, period or PERIOD_1D)
         finally:
             if hasattr(store, "_allow_tail_on_main"):
                 store._allow_tail_on_main = prev
@@ -7169,15 +7138,29 @@ class MainWindow(QMainWindow):
         裁到「近一年」的话周线只剩五十来根，252 根的窗口凑不满，因子全成 NaN。
         对齐时只用得上基准 bar 之前的那些值，多给的部分不会被看到
         （见 `align_to_base`）。
+
+        取数口径同实盘引擎 `_period_extra()`：`store.local`（纯本地前复权，
+        不拼实时尾巴）+ `frame_build.attach_aux`（天勤源衍生列）。
         """
         if not key:
             return {}
+        sym, _, ex = str(key).rpartition("_")
+
+        def _aux_only(p: str):
+            df = self.store.local(key, p)
+            if df is None or not len(df) or not (sym and ex):
+                return df
+            try:
+                return frame_build.attach_aux(df, sym, ex, p, aux_dir=AUX_DIR)
+            except Exception:  # noqa: BLE001 - 挂不上就按纯行情算
+                return df
+
         # 不能拿 `cfg.factor_periods` 当闸门：周期已经编进因子实例 id
         # （`mom_60@1d_tq`），那个映射在新配置里是空的。要哪些周期由
         # `period_frames` 从 keys 里算，没有跨周期时它自然返回空 dict
         return fstrat.period_frames(
             cfg, list(keys), base_period,
-            lambda p: self.store.get(key, p),
+            _aux_only,
             extra_keys=list(getattr(cfg, "trigger_keys", None) or []),
         )
 
@@ -8453,7 +8436,8 @@ class MainWindow(QMainWindow):
         self._live_aux_snap = {}   # 上一品种的现算值不能带进这一轮
         # 工作线程刚把缺口补进库，缓存里的旧数据要作废，否则实时段会接在旧尾巴上
         self.store.invalidate(key, self._live_period)
-        self._live_base = self.store.get(key, self._live_period)
+        # 纯本地历史（不带实时尾巴、不含 aux）—— 与引擎 `_qfq_base` 同源同口径
+        self._live_base = self.store.local(key, self._live_period)
         # 从交易页连的账户不补历史（见 `_on_trade_connect`），这时本地一根都没有。
         # 写「0 根历史」看着像出错，直接说清楚是没补。
         n_base = 0 if self._live_base is None else len(self._live_base)
@@ -8659,25 +8643,29 @@ class MainWindow(QMainWindow):
         # 本地一根都没有（这个周期还没补过历史，或者补历史失败了）时也要画：
         # 实时段自己就是全部行情，3000 根 1h 足够算指标。早先这里在
         # `_live_base is None` 上直接 return，表现是「标签写着实时中、图一动不动」
-        # 跨换月：本地历史还停在老合约、实时已是新合约原始价时按切换表复权
-        # 对齐（同策略侧 `_roll_merge`），否则接缝会跳到另一个价格空间
+        # 统一口径（2026-12-17，实盘引擎不动、研究页对齐它）：
+        #   worker 推来的 `live_df` 是原始实时段（MarketFeed.bars / 纯 OHLCV、
+        #   原始价、无因子列）。先登记给「查看回测」用（存**原始段**，不再存
+        #   已合并帧 —— 免得下游把它当原始段再合并一次），再用
+        #   `frame_build.build_frame`：纯本地 qfq + 原始实时段 → 换月按切换表
+        #   复权合并（同引擎 `_roll_merge`）→ 补 trading_day → 挂天勤源衍生列
+        #   （同引擎 `_with_aux`）。
         _period_now = self._live_period or self._period()
-        if str(_period_now or "") in ("1d", "2d", "1w"):
-            merged = tqlive.merge_live(self._live_base, live_df)
+        _sym_now, _, _ex_now = str(self._live_key).rpartition("_")
+        tqlive.set_live_tail(self._live_key, _period_now, live_df)
+        if _sym_now and _ex_now:
+            merged = frame_build.build_frame(
+                self._live_base, live_df, _sym_now, _ex_now, _period_now,
+                aux_dir=AUX_DIR)
         else:
-            _sym_now, _, _ex_now = str(self._live_key).rpartition("_")
-            merged = tqlive.merge_live_rolled(
-                self._live_base, live_df, _sym_now, _ex_now, _period_now)
-        if merged.empty:
+            merged = tqlive.merge_live(self._live_base, live_df)
+        if merged is None or merged.empty:
             return
-        # 登记一份给「查看回测」用（零请求复用这条会话已经推下来的行情）
-        tqlive.set_live_tail(self._live_key,
-                             self._live_period or self._period(), merged)
         # 日内因子：把 worker 刚算出来的 roll_intra / IV 摘要写到最后那根活 bar。
         # 历史那段仍是 attach_for_period 挂的上一交易日快照，绝不回写（前视）。
         if self._live_aux_snap:
             merged = live_data.overlay_snapshot(
-                merged, self._live_aux_snap, self._live_period or self._period())
+                merged, self._live_aux_snap, _period_now)
         prev = self._live_bar_key
         if prev is not None and key < prev:
             return          # 晚到的旧帧：拿它重算会把新 bar 顶回去
@@ -8705,7 +8693,14 @@ class MainWindow(QMainWindow):
     # 5 分钟一回），没有理由截。见 `_live_signal_only`。「补数完后重新回测一遍」。
 
     def _live_refresh(self, merged: pd.DataFrame) -> None:
-        """把实时价接到**已有那份带信号行情**上，只重算末根信号后刷画布。"""
+        """实时新 bar：按实盘引擎同一口径重建整帧、只重算信号后刷画布。
+
+        2026-12-17 起不再在 `view.df` / 已合并帧上二次 `merge_live_rolled`：
+        `calc` 直接由「纯本地历史（`store.local`）+ 原始实时段（`live_tail`）」
+        经 `frame_build.build_frame` 构造 —— 与实盘引擎 `_signal_frame` +
+        `_with_aux` 同函数同顺序，还顺带避免状态叠加（P 12-04 尖峰 / 二次复权）。
+        显示仍是用户原来的窗口（`view.df` 索引 + 新 bar），算因子用全量历史。
+        """
         base = getattr(self.view, "df", None)
         if base is None or not len(base):
             base = self.df_sig
@@ -8713,46 +8708,103 @@ class MainWindow(QMainWindow):
             # 还没跑过一次完整回测：没有信号可增量，只把 K 线画出来
             self.view.update_kline(merged)
             return
-        _period_now = self._live_period or self._period()
-        _sym_now, _, _ex_now = str(self._live_key).rpartition("_")
-
-        def _merge_now(a, b):
-            if str(_period_now or "") in ("1d", "2d", "1w") or not (_sym_now and _ex_now):
-                return tqlive.merge_live(a, b)
-            return tqlive.merge_live_rolled(a, b, _sym_now, _ex_now, _period_now)
-
-        show = _merge_now(base, merged)
-        if show is None or show.empty:
-            return
-        # 🔴 **算因子必须喂全量历史**（2026-12-11 定位到的真因）。
-        #
-        # `base = self.view.df` 是**上一次回测的结果**，可能已经被回测区间
-        # 裁过 —— 用户设「2026-12-07 ~ 2026-12-11」时它只有 216 根。
-        # 而因子标准化要 252 根窗口，216 根上 `factor_score` **整列 NaN**
-        # （实测 IF 5m：216 根 → 非空 0/216）。现象就是「启动实时后中间那段
-        # 因子全 NaN，只有最后一根有值」—— 因为最后一根是 `out.loc[last]`
-        # 强制写进去的。
-        #
-        # 现在从仓库拿全量（`store.get()` 有缓存，命中是零成本），把实时段
-        # 接在全量后面算。图上仍然只画 `base` 那一段 —— 算的范围和画的范围
-        # 本来就该分开：算要长历史预热，画要用户选的区间。
-        calc = show
+        period = self._live_period or self._period()
+        key = self._live_key
+        sym, _, ex = str(key).rpartition("_")
+        calc = merged
         try:
-            full_base = self.store.get(self._live_key,
-                                       self._live_period or self._period())
-            if full_base is not None and len(full_base) > len(base):
-                calc = _merge_now(full_base, merged)
-                if calc is None or calc.empty:
-                    calc = show
-        except Exception:                    # noqa: BLE001 - 拿不到全量就按老路走
-            calc = show
+            raw = tqlive.live_tail(key, period)
+            local = self.store.local(key, period) if (sym and ex) else None
+            if local is not None and len(local) and raw is not None and len(raw):
+                calc = frame_build.build_frame(local, raw, sym, ex, period,
+                                               aux_dir=AUX_DIR)
+                if self._live_aux_snap:
+                    calc = live_data.overlay_snapshot(
+                        calc, self._live_aux_snap, period)
+        except Exception:                    # noqa: BLE001 - 拿不到就按已建好的帧走
+            calc = merged
+        # 纯行情帧（OHLCV + 衍生列，还没接旧结果列 / signal）：给下方
+        # `_present_live_result()` 当 `raw`（换个 bar 的 IC / 买卖持有基准要用）
+        raw_all = calc
+        # 把上一次回测的结果列（signal / factor_score / f_* / s_* / entry_*）
+        # 接回历史段：`build_frame` 只产 OHLCV + 衍生列，历史 signal 按设计不
+        # 重算（见 `_live_signal_only`）。不接回去的话规则 / ML 分支会把历史
+        # signal 当成「没有」（整段变 0），画出来的持仓和上次回测对不上。
+        try:
+            if base is not None and len(base):
+                extra = [c for c in base.columns if c not in calc.columns]
+                if extra:
+                    # 必须经 `join_keep_attrs`：直接 join 会丢 `attrs["symbol"]`，
+                    # 基本面（仓单/库存/利润/现货…）因子在最新这根 bar 上全变 NaN
+                    # （2026-12-17 P 日线 12-17「仓单变化 5 日」研究页 NaN、
+                    # 查看回测有值）。
+                    calc = join_keep_attrs(calc, base[extra], how="left")
+        except Exception:                    # noqa: BLE001 - 接不上就按纯行情走
+            pass
         calc = self._live_signal_only(calc)
-        # 只把**图上要画的那几根**（`show` 的索引）取回来，历史预热段不留
+        # 只把**图上要画的那几根**（原窗口索引 + 新 bar）取回来，预热段 / 更早的
+        # 历史不留 —— 原窗口之外的行不回填，免得把「近 N 年」的视图撑成全史
+        idx = None
         try:
-            show = calc.reindex(show.index)
+            idx = base.index.union(merged.index)
+            idx = idx[idx >= base.index[0]]
+            show = calc.reindex(idx)
+            if show is None or show.empty:
+                show = calc
         except Exception:                    # noqa: BLE001
             show = calc
-        self.view.update_kline(show)
+        raw_show = None
+        try:
+            if idx is not None and raw_all is not None and len(raw_all):
+                raw_show = raw_all.reindex(idx)
+        except Exception:                    # noqa: BLE001
+            raw_show = None
+        # 新 bar 到了：整页结果（K 线 / 交易记录 / 绩效对比 / 因子分析 / 阶段
+        # 分析）一起按新帧重算展示 —— 只更 K 线会让交易记录里那笔空单一直停在
+        # 「持仓中」、绩效 / 阶段停在上次回测（2026-12-17 用户现场）。
+        self._present_live_result(show, raw_show)
+
+    def _present_live_result(self, show, raw=None) -> None:
+        """实时新 bar：用同一份 `cfg` 重跑回测，把结果页整页刷新（保留看盘窗口）。
+
+        交易记录 / 绩效对比 / 因子分析 / 阶段分析全部由 `res` / `trades` / `bh` /
+        `raw` 算出来，而它们原来停在上一次完整回测：用户 2026-12-17 现场 ——
+        K 线已经显示 12-17 平空、当前状态空仓，但「交易记录」还是「共 204 笔
+        （已平 203 笔 · 持仓中 1 笔）」、末笔止于 12-16，绩效 / 阶段也是旧的。
+        这里在「原回测区间 + 新 bar」上 `run_backtest`，再走
+        `show_result(..., keep_window=True)`（它本来就是给「同一条策略实时多了
+        几根、用户还看原来那一段」用的）：K 线窗口不动，其余几页一起对上查看
+        回测。重算失败就退回只刷 K 线，不能因为这一步把实时打断。
+        """
+        view = getattr(self, "view", None)
+        try:
+            if show is None or not len(show):
+                return
+            cfg = getattr(self, "cfg", None)
+            if cfg is None or view is None or "signal" not in show.columns:
+                # 没有 signal / 还没有回测配置：至少把新 K 线画上
+                if view is not None:
+                    view.update_kline(show)
+                return
+            label = str(getattr(self, "_strategy_label", "") or "策略")
+            res = run_backtest(show, cfg, label=label)
+            rdf = (raw if raw is not None and len(raw) == len(show)
+                   else getattr(self, "df_raw", None))
+            bh = (buy_and_hold(rdf, cfg) if rdf is not None and len(rdf)
+                  else getattr(self, "bh", None))
+            self.df_sig = show
+            if rdf is not None and len(rdf):
+                self.df_raw = rdf
+            self.res = res
+            self.bh = bh
+            view.show_result(show, rdf, res, bh, self._view_ctx(label),
+                             keep_window=True)
+        except Exception:                    # noqa: BLE001 - 失败就退回只刷 K 线
+            try:
+                if view is not None and show is not None and len(show):
+                    view.update_kline(show)
+            except Exception:                # noqa: BLE001
+                pass
 
     def _live_signal_only(self, df: pd.DataFrame) -> pd.DataFrame:
         """只给最后一根写 signal；不跑 `run_backtest`、不碰 res/trades。

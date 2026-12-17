@@ -238,41 +238,38 @@ def _blocked_by_reader(exc: BaseException) -> bool:
 def connect(read_only: bool = False):
     """打开仓库。
 
-    **DuckDB 的文件锁是排他的**：一个进程以读写方式打开后，别的进程连只读都打不开
-    （报 `Cannot open file ... 另一个程序正在使用此文件`）。所以下载脚本在跑的时候，
-    界面读不了库 —— 这不是配置问题，是单文件数据库的固有行为。
+    🔴 **同一进程内不允许同一文件 ro/rw 混开**（DuckDB 2.0 实测）：一处持着写
+    连接（补库 / refresh_all / meta_set），另一处开只读（load_bars / switch_fresh
+    / 研究页读因子），必炸
+    `ConnectionException: Can't open a connection to same database file with a
+    different configuration than existing connections`，或
+    `ResourceInUseException: Cannot attach "tq" ... already attached by database
+    "tq"`（2026-12-17 现场：数据页补数整轮失败，两条都出现过）。
 
-    因此只读打开会先重试几次（下载器是「一批一个写连接」，批次之间有空隙），
-    实在拿不到就把错误往上抛，由界面提示「正在下载」，而不是假装没数据。
+    修法和 `edb.connect` 同一条：**统一以 read_write 打开**，rw+rw 可并存（实测
+    写连接持有时再开一个 rw 不报冲突）；`read_only=True` 只保留「库不存在就报错、
+    不建库、不跑 DDL」的语义，不再真的换配置。
 
-    **写入也要重试，但只重试「被界面读连接短暂挡住」这一种**：界面是按查询
-    open/close 的，两个查询之间有几毫秒的空隙；定时补库恰好落在这个空隙里就会
-    拿到 `另一个程序正在使用此文件`（2026-11-19 现场：GUI 开着时补 5m，写到第 9
-    个品种就断了，前 8 个已入库 —— 看着像「补了一半」，实际是被一次读挡了一下）。
-    这种重试几秒就能过。真正的 `Conflicting lock`（另一个**写**连接）仍然不重试：
-    那说明确实有第二个下载器在跑，掩盖它只会让两边互相踩。
+    **跨进程**的文件锁仍然排他：另一个下载器 / 回测进程持锁时拿不到，这套重试
+    原样保留 —— 那和上面「同进程混开」是两回事，`Conflicting lock`（第二个写
+    连接）仍然不重试，掩盖它只会让两边互相踩。
     """
     import duckdb
 
     p = db_path(read_only=read_only)
     os.makedirs(os.path.dirname(p), exist_ok=True)
+    if read_only and not os.path.isfile(p):
+        raise FileNotFoundError(p)
     if not read_only and not os.environ.get("TRENDDESK_TQ_DB"):
         _seed_full_from_lite(p)
     last = None
-    tries = 3 if read_only else 12
-    for attempt in range(tries):
+    for attempt in range(12):
         try:
-            con = duckdb.connect(p, read_only=read_only)
+            con = duckdb.connect(p, read_only=False)   # 统一 rw，避免同进程 ro/rw 混开
             break
         except Exception as exc:  # noqa: BLE001
             last = exc
-            if read_only:
-                if attempt == 0:
-                    time.sleep(0.4)
-                else:
-                    raise
-                continue
-            if not _blocked_by_reader(exc) or attempt == tries - 1:
+            if not _blocked_by_reader(exc) or attempt == 11:
                 raise
             time.sleep(0.5)          # 最多等 5.5 秒，够跨过界面的查询间隙
     else:  # pragma: no cover - 循环必然 break 或 raise
