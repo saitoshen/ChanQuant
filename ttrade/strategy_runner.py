@@ -83,6 +83,7 @@ from ttrade import ml_artifact
 from ttrade import replay
 from ttrade import (barclock, daylimit, hubreg, live_data, orderbook,
                     positionbook, topup, tqdata, tqstore)
+from ttrade import strategy_filter as sfilter
 from ttrade import strategy_store as SStore
 from ttrade import specs, symbols_info
 from ttrade import uitrace
@@ -1682,6 +1683,18 @@ class PortfolioRunner:
     # 用到这几类因子的策略，启动前要把衍生快照补到最新
     _AUX_PREFIXES = ("roll_", "iv_", "near_oi", "pcr")
 
+    def _aux_keys(self, st: SlotState) -> list[str]:
+        """这条策略自己以及它引用的参考策略，一共用到哪些因子键。"""
+        keys = list(st.cfg.factor_keys or [])
+        if getattr(st.cfg, "strategy_filter_sid", ""):
+            try:
+                ref = sfilter.resolve_ref(st.cfg, st.cfg.key(), st.cfg.period)
+                if ref is not None:
+                    keys.extend(list(getattr(ref, "factor_keys", None) or []))
+            except Exception:                       # noqa: BLE001 - 启动时缺库不拦
+                pass
+        return keys
+
     def _uses_aux(self) -> bool:
         for st in self._slots.values():
             # 「规则 + 因子过滤」的因子同样要衍生列，不能只看 factor 族
@@ -1689,9 +1702,11 @@ class PortfolioRunner:
             # 「有色 / 化工截面对冲」就是），漏掉它会在衍生快照落后时照样
             # 开仓，而回测吃的是补到最新的那份
             uses = st.cfg.family in ("factor", "cross") or (
-                st.cfg.family == "rule" and bool(st.cfg.factor_mode or ""))
+                st.cfg.family == "rule" and bool(
+                    st.cfg.factor_mode or ""
+                    or getattr(st.cfg, "strategy_filter_sid", "")))
             if uses:
-                for k in (st.cfg.factor_keys or []):
+                for k in self._aux_keys(st):
                     if k.startswith(self._AUX_PREFIXES):
                         return True
         return False
@@ -1740,10 +1755,12 @@ class PortfolioRunner:
         worker = live_data.SupplementThread.get()
         for st in self._slots.values():
             uses = st.cfg.family in ("factor", "cross") or (
-                st.cfg.family == "rule" and bool(st.cfg.factor_mode or ""))
+                st.cfg.family == "rule" and bool(
+                    st.cfg.factor_mode or ""
+                    or getattr(st.cfg, "strategy_filter_sid", "")))
             if not uses:
                 continue
-            need = live_data.needed_aux(st.cfg.period, st.cfg.factor_keys or [])
+            need = live_data.needed_aux(st.cfg.period, self._aux_keys(st))
             need["price"] = True
             worker.submit(st.cfg.symbol, st.cfg.exchange, need, log=self._log)
         self._log("日线 / 展期 / 期权数据落后，已转后台补齐"
@@ -2614,6 +2631,16 @@ class PortfolioRunner:
             st.error = ("「机器学习」过滤暂不支持实盘：每根 bar 都要重训，"
                         "来不及下单。把过滤方式换成单因子 / 多因子组合再开")
             return
+        # 「规则 + 按策略过滤」：策略库里必须有同品种、周期 >= 的参考策略，
+        # 否则绝不能默默按「不过滤」的规则信号下单
+        if on and st.cfg.family == "rule" \
+                and getattr(st.cfg, "strategy_filter_sid", ""):
+            try:
+                sfilter.resolve_ref(st.cfg, st.cfg.key(), st.cfg.period)
+            except ValueError as exc:
+                st.error = str(exc)
+                self._log(f"{st.title()}：{st.error}")
+                return
         if on and st.cfg.family == "factor" and not st.cfg.factor_keys:
             st.error = "这条因子策略没有选中因子"
             return
@@ -4052,10 +4079,12 @@ class PortfolioRunner:
         """
         if st.cfg.family != "rule" or not st.cfg.rule_key:
             return False
-        # 「规则 + 因子过滤」走的是收盘定信号那条路（`run_rule_with_filter`
-        # 已经把 K 线内那几列扔了）。这里也必须退回去，否则会出现「回测按
-        # 过滤后的信号、实盘按触发价」两套口径
-        if getattr(st.cfg, "factor_mode", ""):
+        # 「规则 + 因子过滤」/「规则 + 按策略过滤」走的是收盘定信号那条路
+        # （`run_rule_with_filter` / `run_rule_with_strategy_filter` 已经把
+        # K 线内那几列扔了）。这里也必须退回去，否则会出现「回测按过滤后的
+        # 信号、实盘按触发价」两套口径
+        if getattr(st.cfg, "factor_mode", "") \
+                or getattr(st.cfg, "strategy_filter_sid", ""):
             return False
         spec = STRATEGIES.get(st.cfg.rule_key)
         return bool(spec is not None and getattr(spec, "intrabar", False))
@@ -5181,6 +5210,35 @@ class PortfolioRunner:
 
         rule = run_strategy(df, st.cfg.rule_key, st.cfg.rule_params,
                             reverse=bool(getattr(st.cfg, "rule_reverse", False)))
+
+        # 规则 + 按策略过滤：和研究页/回放走 `run_rule_with_strategy_filter`
+        # 同一个函数、同一份策略库参考策略；只在开仓那一刻按参考策略的持仓
+        # 方向放行，已有仓位的出场仍由规则自己决定。校验失败绝不静默退回
+        # 「不过滤」，而是记一句原因并空仓等数据/配置修好。
+        if getattr(st.cfg, "strategy_filter_sid", ""):
+            aux_df = self._with_aux(st, df)
+
+            def _sf_loader(p: str):
+                if p == st.cfg.period:
+                    return aux_df
+                raw = tqdata.load_main(st.cfg.symbol, st.cfg.exchange, p,
+                                       adjust="qfq")
+                return self._aux_frame(raw, st.cfg.symbol, st.cfg.exchange, p)
+
+            try:
+                sf = sfilter.prepare(
+                    st.cfg, st.cfg.key(), st.cfg.period, base_df=aux_df,
+                    frame_loader=_sf_loader)
+                out = sfilter.run_rule_with_strategy_filter(
+                    aux_df, rule["signal"].to_numpy(int), **sf)
+            except Exception as exc:  # noqa: BLE001
+                self._note_once(st, f"按策略过滤暂不可用：{exc}（暂按空仓处理）")
+                return 0
+            self._note_theo_entry(st, aux_df, out.df["signal"])
+            self._note_frame_trade(st, out.df["signal"])
+            sig = out.df["signal"].iloc[-1]
+            return 0 if pd.isna(sig) else int(sig)
+
         if not needs_factor:
             # K 线内那一族要带上策略自己给的止损距离、触发价和出场标志：
             # `risk` 口径的手数必须用**触发那一根**的止损距离算（`stop_mult × ATR`

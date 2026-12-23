@@ -7794,6 +7794,7 @@ def _run() -> tuple[bool, list[str]]:
         # _live_signal_only 规则分支要查 _filter_active / _live_base，
         # 异常兜底还要 lbl_status；少一个都会静默返回原 out，让断言假红
         win._filter_active = lambda: False
+        win._strategy_filter_active = lambda: False
         win._live_base = None
         win.lbl_status = type("_Lbl", (), {"setText": lambda self, s: None})()
         win._current_params = lambda: {}
@@ -16737,6 +16738,59 @@ def _run() -> tuple[bool, list[str]]:
             fm_info = f"{type(exc).__name__}: {exc}"
         if not fm_ok:
             raise RuntimeError(f"因子过滤模式下标准化口径不可用（{fm_info}）")
+
+        # 「按策略过滤」界面：复选框 + 参考策略下拉只列同品种且周期 >= 的库内
+        # 策略；和因子过滤严格互斥（两条通道同时亮着会让人分不清跑的是哪条）。
+        sf_ui_ok = False
+        try:
+            from ttrade import strategy_filter as _SF5
+
+            _fam0, _cf0, _cs0 = (win.cb_family.currentData(),
+                                 win.chk_filter.isChecked(),
+                                 win.chk_sfilter.isChecked())
+            _sched0 = win._schedule
+            win._schedule = lambda *a, **k: None
+            win.cb_family.setCurrentIndex(win.cb_family.findData("rule"))
+            win.chk_filter.blockSignals(True)
+            win.chk_sfilter.blockSignals(True)
+            win.chk_filter.setChecked(False)
+            win.chk_sfilter.setChecked(True)
+            win._sync_sfilter_combo()
+            win._sync_factor_panel()
+            app.processEvents()
+            _key, _per = win.cb_symbol.currentData(), win._period()
+            _want = {c.sid for c in _SF5.candidates(
+                _St4.library_view(), _key, _per)}
+            _got = {win.cb_sfilter.itemData(i)
+                    for i in range(win.cb_sfilter.count())} - {""}
+            sf_ui_ok = (
+                bool(_want) == bool(_got) and _want == _got
+                and not win.box_sfilter.isHidden()
+                and win.cb_filter_mode.isHidden()
+                and win.box_fsel.isHidden())
+            # 真正走互斥槽：勾上因子过滤要把按策略过滤放下
+            win.chk_sfilter.blockSignals(False)
+            win.chk_filter.blockSignals(False)
+            win.chk_filter.setChecked(True)
+            app.processEvents()
+            sf_ui_ok = sf_ui_ok and not win.chk_sfilter.isChecked() \
+                and win.box_sfilter.isHidden() \
+                and not win.box_fsel.isHidden()
+            win.chk_filter.blockSignals(True)
+            win.chk_sfilter.blockSignals(True)
+            win.chk_filter.setChecked(_cf0)
+            win.chk_sfilter.setChecked(_cs0)
+            win.chk_filter.blockSignals(False)
+            win.chk_sfilter.blockSignals(False)
+            if _fam0 is not None:
+                win.cb_family.setCurrentIndex(win.cb_family.findData(_fam0))
+            win._schedule = _sched0
+            app.processEvents()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"按策略过滤界面异常：{type(exc).__name__}: {exc}")
+        if not sf_ui_ok:
+            raise RuntimeError("按策略过滤界面候选 != 同品种+周期 >= 的库内策略，"
+                               "或与因子过滤没有互斥")
         try:
             side_lay = win._panel_slots[win.box_factor][0]
 
@@ -27198,6 +27252,140 @@ def _run() -> tuple[bool, list[str]]:
                 "残帧上不再播种理论仓")
 
     check("帧内部缺 bar 时不算信号（SBBox 重复开仓的根因）", _frame_gap_guard)
+
+    def _strategy_filter():
+        """规则策略「按策略过滤」：只在开仓时看参考策略持仓方向。
+
+        验收四条：①候选只列同品种且周期 >= 本策略；②开多只在参考多头时段、
+        开空只在参考空头时段，参考平仓不触发规则出场、反手也要过方向关；
+        ③跨周期对齐只用收完的大周期 bar（绝不前视）；④策略库 sid 改参数自动
+        跟随，研究页 / 回放 / 实盘 `_signal` / `_ib_on` 走同一套口径。
+        """
+        import types as _t
+
+        import numpy as _np
+        import pandas as _pd
+
+        from ttrade import replay as _RP
+        from ttrade import strategy_filter as _SF
+        from ttrade import strategy_store as _SS
+        from ttrade.strategy_runner import PortfolioRunner as _PR
+
+        # ① 周期档位与候选筛选
+        for p, want in (("5m", 1), ("15m", 2), ("1h", 4), ("4h", 6),
+                        ("1d", 7), ("1d_tq", 7), ("2d", 8), ("1w", 9)):
+            if _SF.period_rank(p) != want:
+                raise RuntimeError(f"周期 {p} 档位错了：{_SF.period_rank(p)} != {want}")
+        if not _SF.period_ge("1d", "1h") or _SF.period_ge("1h", "1d") \
+                or not _SF.period_ge("1d_tq", "1d"):
+            raise RuntimeError("周期 >= 判据不对")
+        lib = [
+            _SS.StrategyConfig(sid="ok_same", family="rule", period="1h",
+                               multi_symbols=["RB_SHFE"]),
+            _SS.StrategyConfig(sid="ok_coarse", family="factor", period="1d_tq",
+                               multi_symbols=["RB_SHFE"]),
+            _SS.StrategyConfig(sid="bad_short", family="rule", period="5m",
+                               multi_symbols=["RB_SHFE"]),
+            _SS.StrategyConfig(sid="bad_sym", family="rule", period="1d",
+                               multi_symbols=["CU_SHFE"]),
+            _SS.StrategyConfig(sid="bad_cross", family="cross", period="1d",
+                               multi_symbols=["RB_SHFE"]),
+            _SS.StrategyConfig(sid="bad_ml", family="factor", period="1d",
+                               factor_mode="ml", factor_keys=["mom_20"],
+                               multi_symbols=["RB_SHFE"]),
+        ]
+        got = {c.sid for c in _SF.candidates(lib, "RB_SHFE", "1h")}
+        if got != {"ok_same", "ok_coarse"}:
+            raise RuntimeError(f"候选筛错：{sorted(got)}")
+
+        # ② 只在开仓那一刻按方向放行；已有仓位不因参考平仓/翻向而出场
+        rule = _np.array([0, 1, 1, 0, -1, -1, 1, 0, 1], dtype=int)
+        ref = _np.array([1, 0, 1, -1, -1, 0, 1, 1, 1], dtype=int)
+        exp = _np.array([0, 0, 1, 0, -1, -1, 1, 0, 1], dtype=int)
+        got = _SF.apply_strategy_filter(rule, ref)
+        if not _np.array_equal(got, exp):
+            raise RuntimeError(f"开仓过滤语义错：{got.tolist()} != {exp.tolist()}")
+
+        # ③ 跨周期对齐只用收完的 1d bar（15:00 之后才可见），缺数按 0
+        bidx = _pd.DatetimeIndex([
+            "2026-12-01 10:00", "2026-12-01 14:00", "2026-12-01 21:00",
+            "2026-12-01 22:00", "2026-12-02 10:00", "2026-12-02 14:00",
+            "2026-12-02 21:00"])
+        rsig = _pd.Series([1.0, -1.0], index=_pd.DatetimeIndex(
+            ["2026-12-01", "2026-12-02"]))
+        al = _SF.align_ref_signal(rsig, bidx, "1h", "1d")
+        want = [0, 0, 1, 1, 1, 1, -1]
+        if al.tolist() != want:
+            raise RuntimeError(f"1d→1h 对齐前视或错位：{al.tolist()} != {want}")
+        # 2d / 1w 最后一根还没走完，整根丢掉（-1 永远不许出现）
+        r2 = _pd.Series([1.0, -1.0], index=_pd.DatetimeIndex(
+            ["2026-12-01", "2026-12-03"]))
+        al2 = _SF.align_ref_signal(r2, bidx, "1h", "2d")
+        if (al2 == -1.0).any() or not _np.allclose(al2.iloc[2:].to_numpy(), 1.0):
+            raise RuntimeError(f"2d 最后一根未收完却进了对齐结果：{al2.tolist()}")
+
+        # ④ 策略库校验 + 回放 / 实盘同口径
+        ref_cfg = _SS.StrategyConfig(
+            name="自检参考多头", symbol="RB", exchange="SHFE", period="1h",
+            multi_symbols=["RB_SHFE"], family="rule", rule_key="buy_hold")
+        _SS.add_to_library(ref_cfg, overwrite=True)
+        rule_cfg = _SS.StrategyConfig(
+            name="自检规则空头", symbol="RB", exchange="SHFE", period="1h",
+            multi_symbols=["RB_SHFE"], family="rule", rule_key="sell_hold",
+            strategy_filter_sid=ref_cfg.sid,
+            strategy_filter_name=ref_cfg.name)
+        if _SF.resolve_ref(rule_cfg, "RB_SHFE", "1h") is not ref_cfg \
+                and _SF.resolve_ref(rule_cfg, "RB_SHFE", "1h").sid != ref_cfg.sid:
+            raise RuntimeError("按 sid 没从策略库解析出参考策略")
+        bad = _SS.StrategyConfig(
+            symbol="RB", exchange="SHFE", period="1h",
+            strategy_filter_sid=ref_cfg.sid)
+        for k, p in (("CU_SHFE", "1h"), ("RB_SHFE", "4h")):
+            try:
+                _SF.resolve_ref(bad, k, p)
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError(f"品种/周期不满足约束却放行了：{k} {p}")
+
+        n = 40
+        idx = _pd.date_range("2026-12-01 09:00", periods=n, freq="1h")
+        px = _pd.Series(_np.linspace(3000, 3100, n), index=idx)
+        df = _pd.DataFrame({
+            "open": px + 1, "high": px + 3, "low": px - 3, "close": px,
+            "volume": 1000.0, "amount": 3000.0,
+            "open_oi": 10000.0, "close_oi": 10000.0,
+            "trading_day": [str(t.date()) for t in idx]}, index=idx)
+        # 参考 buy_hold(+1) ⇒ 规则 sell_hold(-1) 全被否决
+        rp = _RP.run(rule_cfg, df, with_bh=False)
+        if not rp.ok:
+            raise RuntimeError(f"按策略过滤回放失败：{rp.error}")
+        if int(_np.abs(rp.df["signal"].to_numpy(int)).sum()) != 0:
+            raise RuntimeError("参考多头时规则开空没被否决")
+        if "ref_pos" not in rp.df.columns or "rule_signal" not in rp.df.columns:
+            raise RuntimeError("回放结果缺少 rule_signal / ref_pos 诊断列")
+        # 改库里的参考策略为 sell_hold(-1) ⇒ 规则信号自动跟随、不再被否
+        lib_now = _SS.load_library()
+        for c in lib_now:
+            if c.sid == ref_cfg.sid:
+                c.rule_key = "sell_hold"
+        _SS.save_library(lib_now)
+        rp2 = _RP.run(rule_cfg, df, with_bh=False)
+        if not rp2.ok or int(rp2.df["signal"].iloc[-1]) != -1:
+            raise RuntimeError("参考策略在库里改参数后没自动跟随")
+        # 实盘 K 线内触发必须关掉，和回测都走收盘定信号
+        if _PR._ib_on(_t.SimpleNamespace(cfg=rule_cfg)):
+            raise RuntimeError("按策略过滤的策略仍开着 K 线内触发")
+        if not _PR._ib_on(_t.SimpleNamespace(cfg=_SS.StrategyConfig(
+                symbol="RB", exchange="SHFE", period="1h",
+                family="rule", rule_key="sbbox_ib"))):
+            raise RuntimeError("纯规则策略的 K 线内触发被误关")
+        return ("候选只列同品种+周期 >=；只在开仓按方向放行（参考平仓不逼出场、"
+                "反手也过方向关）；1d→1h 不前视、2d/1w 丢未收完尾根；"
+                "按 sid 跟随策略库改参；回放与实盘同关 K 线内触发")
+
+    check("规则策略按策略过滤（开仓方向 / 周期约束 / 不前视 / 三处同口径）",
+          _strategy_filter)
 
     # 跑完就把进度文件收掉：留着会让下一轮的诊断以为"上次崩过"。
     # 崩溃时走不到这里，文件正好留下最后一项的名字。

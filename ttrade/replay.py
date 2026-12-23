@@ -28,7 +28,7 @@ import pandas as pd
 
 from ttrade import costs
 from ttrade import factor_strategy as fstrat
-from ttrade import specs, symbols_info
+from ttrade import specs, strategy_filter as sfilter, symbols_info
 from ttrade.backtest import BacktestConfig, bars_per_year, buy_and_hold, run_backtest
 from ttrade.strategies import STRATEGIES, available_text, run_strategy
 
@@ -490,8 +490,25 @@ def window(df: pd.DataFrame | None, years: float = 0,
 
 
 
+def _offline_frame_loader(key: str, market: str = ""):
+    """离线回放读别的周期行情：本地主连（前复权）+ 衍生列，和研究页同口径。"""
+    sym, ex = split_key(key, market)
+
+    def _load(p: str):
+        from ttrade import frame_build, tqdata
+        d = tqdata.load_main(sym, ex, p, adjust="qfq")
+        if d is not None and len(d) and sym and ex:
+            try:
+                d = frame_build.attach_aux(d, sym, ex, p)
+            except Exception:                       # noqa: BLE001
+                pass
+        return d
+    return _load
+
+
 def run(cfg, df: pd.DataFrame | None, market: str = "",
-        with_bh: bool = True, extra: dict | None = None) -> Replay:
+        with_bh: bool = True, extra: dict | None = None,
+        strategy_filter: dict | None = None) -> Replay:
     """按 `cfg` 跑一遍回测。出错不抛异常，写进 `Replay.error`。
 
     不抛异常是有意的：调用方是「双击一行看个图」，报错该显示在页面上，而不是
@@ -535,6 +552,40 @@ def run(cfg, df: pd.DataFrame | None, market: str = "",
             return Replay(error=f"策略计算失败：{exc}")
         rule_signal = base["signal"].to_numpy(int)
         label = STRATEGIES[rule_key].label + ("（反向）" if rev else "")
+
+    # 规则策略 + 按策略过滤：sid 非空就从策略库解析参考策略并校验品种/周期。
+    # 调用方（界面 / 实盘）可以在主线程里把参考行情备好通过 `strategy_filter`
+    # 传进来；没备就直接按同口径读本地 / 主连行情，保证离线回放独立可用。
+    sf_payload = strategy_filter
+    if sf_payload is None and family == "rule" \
+            and getattr(cfg, "strategy_filter_sid", ""):
+        key = getattr(cfg, "key", lambda: "")()
+        try:
+            sf_payload = sfilter.prepare(
+                cfg, key, period, base_df=df,
+                frame_loader=_offline_frame_loader(key, mk))
+        except Exception as exc:  # noqa: BLE001
+            return Replay(error=str(exc))
+    if sf_payload is not None and rule_signal is not None:
+        if not sf_payload or sf_payload.get("ref_df") is None \
+                or sf_payload["ref_df"].empty:
+            return Replay(error="按策略过滤：没有可用的参考策略或参考行情")
+        try:
+            out = sfilter.run_rule_with_strategy_filter(
+                df, rule_signal, **dict(sf_payload))
+        except Exception as exc:  # noqa: BLE001
+            return Replay(error=f"按策略过滤计算失败：{exc}")
+        flabel = f"{label} + 策略过滤（{out.label}）"
+        try:
+            res = run_backtest(out.df, bt, label=flabel)
+        except Exception as exc:  # noqa: BLE001
+            return Replay(error=f"回测失败：{exc}")
+        bh = buy_and_hold(df, bt, short=bt.short_only) if with_bh else None
+        return Replay(
+            df=out.df, raw=df, res=res, bh=bh, label=flabel, family=family,
+            rule_key=rule_key, period=period, outcome=out,
+            filter_active=True, long_only=bt.long_only,
+            short_only=bt.short_only, bars_per_year=bpy)
 
     # 规则策略 + 因子过滤：`factor_mode` 非空就说明这份配置带着过滤条件。
     # 因子策略本身当然也走这一段。
@@ -590,7 +641,8 @@ def run(cfg, df: pd.DataFrame | None, market: str = "",
 
 def run_multi(cfg, frames: dict[str, pd.DataFrame], market: str = "",
               extras: dict[str, dict] | None = None,
-              allow_partial: bool = False) -> Replay:
+              allow_partial: bool = False,
+              strategy_filters: dict[str, dict] | None = None) -> Replay:
     """多品种等权回放的离线版本。组合页双击一条多品种策略走这里。
 
     和研究页的「多品种回测」是同一个口径：**每个品种各跑一遍**（各自的成本、
@@ -667,8 +719,17 @@ def run_multi(cfg, frames: dict[str, pd.DataFrame], market: str = "",
             one = cfg.clone(symbol=sym, exchange=ex, multi_symbols=[],
                             cross_symbols=[])
             one.principal = per_sym_principal
+            sf = (strategy_filters or {}).get(key)
+            if sf is None and getattr(cfg, "strategy_filter_sid", ""):
+                try:
+                    sf = sfilter.prepare(
+                        cfg, key, period, base_df=frames[key],
+                        frame_loader=_offline_frame_loader(key, mk))
+                except Exception as exc:  # noqa: BLE001
+                    failed.append(f"{key}：{exc}")
+                    continue
             rp = run(one, frames[key], market=market, with_bh=False,
-                     extra=(extras or {}).get(key))
+                     extra=(extras or {}).get(key), strategy_filter=sf)
             if not rp.ok:
                 failed.append(f"{key}：{rp.error}")
                 continue

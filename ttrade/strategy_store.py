@@ -216,11 +216,19 @@ class StrategyConfig:
     # 否则「研究页看到的」和「实盘跑出来的」是两条相反的曲线
     rule_reverse: bool = False
 
-    # 因子策略
+    # 因子策略 / 规则策略 + 因子过滤
     factor_mode: str = ""
     factor_keys: list = field(default_factory=list)
     factor_reverse: dict = field(default_factory=dict)
     factor_cfg: dict = field(default_factory=dict)
+
+    # 规则策略 + 按策略过滤：策略库里那条参考策略的 sid。
+    # 只在开仓时看参考策略的持仓方向（+1 才开多、-1 才开空），和
+    # `factor_mode` 互斥；参考策略必须与本策略同品种、周期 >= 本策略。
+    # 存 sid（而不是整份配置）是为了让参考策略在库里改参数后自动跟着走。
+    strategy_filter_sid: str = ""
+    # 仅作展示（列表摘要里不必为了一个名字反复读盘）；计算一律按 sid 查库
+    strategy_filter_name: str = ""
 
     # ---- 截面策略（family == "cross"）----
     # 一次拿一批品种横向比强弱，所以标的不是一个，是一组。`symbol` / `exchange`
@@ -493,6 +501,9 @@ class StrategyConfig:
                 name = f"{name}（反向）"
             # 「规则 + 因子过滤」也要标出来：库里「唐奇安」和「唐奇安 + 因子过滤」
             # 两行的参数一模一样，交易笔数却能差一半，不标就是两条重复项
+            # 手改配置同时写了两种过滤时以策略过滤为准（from_dict 也清 factor_mode）
+            if self.strategy_filter_sid:
+                return f"{name} + 策略过滤"
             if self.factor_mode and self.factor_keys:
                 return f"{name} + 因子过滤"
             return name
@@ -520,6 +531,8 @@ class StrategyConfig:
                                           _fc.get("factor_periods"))
                 if _xp:
                     bits.append("跨周期·" + "/".join(_xp))
+            elif self.strategy_filter_sid:
+                bits.append(f"策略过滤·{self.strategy_filter_name or self.strategy_filter_sid[:8]}")
             return " ".join(bits)
         if self.family == "cross":
             mode = {"single": "单因子", "multi": "多因子", "ml": "机器学习"}.get(
@@ -729,6 +742,11 @@ class StrategyConfig:
             cfg.factor_cfg = {}
         if not isinstance(cfg.factor_keys, list):
             cfg.factor_keys = []
+        cfg.strategy_filter_sid = str(cfg.strategy_filter_sid or "").strip()
+        cfg.strategy_filter_name = str(cfg.strategy_filter_name or "").strip()
+        if cfg.strategy_filter_sid and cfg.factor_mode and cfg.factor_keys:
+            # 两条过滤通道互斥：手改的配置里同时写了就按策略过滤优先
+            cfg.factor_mode = ""
         # 截面策略那组字段同样要消毒：手改 JSON 写成字符串 / 0 / 负数时不能让
         # 回测直接除零或者永远不调仓
         # ---- 多账户 ----

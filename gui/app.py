@@ -122,6 +122,7 @@ from ttrade import cross as cross_engine
 from ttrade import factor_strategy as fstrat
 from ttrade import frame_build
 from ttrade import replay
+from ttrade import strategy_filter as sfilter
 # 崩溃取证：主线程「现在在干什么」。心跳栈平时只到 `exec()`，看不出死在
 # 回测的哪一步（2026-12-07 那次 0xc0000409 就卡在这儿）。只做一次字符串赋值
 from ttrade.crashlog import stage as _stage
@@ -1272,6 +1273,7 @@ class FactorWorker(QObject):
         # 跨周期因子要用的别的周期行情：主线程里读好，线程里只算
         self.extra = dict(extra or {})
         self.base_period = base_period
+        self.strategy_filter = None
         self._cancel = False
 
     def cancel(self) -> None:
@@ -1280,7 +1282,11 @@ class FactorWorker(QObject):
     def run(self) -> None:
         cb = lambda d, t, m: self.progress.emit(d, t, m)  # noqa: E731
         try:
-            if self.rule_signal is None:
+            if self.strategy_filter is not None:
+                kw = dict(self.strategy_filter)
+                out = sfilter.run_rule_with_strategy_filter(
+                    self.df, self.rule_signal, **kw)
+            elif self.rule_signal is None:
                 out = fstrat.run_factor_strategy(
                     self.df, self.mode, self.keys, self.cfg,
                     progress=cb, cancel=lambda: self._cancel,
@@ -1377,6 +1383,9 @@ class BacktestJob:
     # 读好 —— 后台线程不许碰行情仓库
     factor_extra: dict = None
     factor_base_period: str = ""
+    # 按策略过滤的参考策略数据（纯数据：{ref_cfg, ref_df, base_period, ref_period,
+    # extra}），同样在主线程里读好，后台线程只算式
+    strategy_filter: dict = None
     # 反向交易：多品种也要按同一个方向跑。这个开关属于「策略」而不是
     # `BacktestConfig`，所以不能指望 `job.cfg.rule_reverse` —— 那个字段根本不存在
     reverse: bool = False
@@ -1480,6 +1489,14 @@ def run_backtest_job(job: BacktestJob, progress=None, cancel=None):
                             reverse=bool(job.reverse))
         rule_signal = base["signal"].to_numpy(int)
         label = STRATEGIES[job.rule_key].label + ("（反向）" if job.reverse else "")
+
+    sf = getattr(job, "strategy_filter", None)
+    if sf is not None and rule_signal is not None:
+        if not sf or sf.get("ref_df") is None or sf["ref_df"].empty:
+            return None
+        out = sfilter.run_rule_with_strategy_filter(
+            job.df, rule_signal, **dict(sf))
+        return run_backtest(out.df, job.cfg, label=f"{label} + 策略过滤")
 
     if not (job.family == FAMILY_FACTOR or job.filtered):
         return run_backtest(base, job.cfg, label=label)
@@ -2776,6 +2793,35 @@ class MainWindow(QMainWindow):
             "回撤改善最明显，但换手会大幅上升。"
         )
         fl.addWidget(self.cb_filter_when)
+
+        # -------------------------------- 按策略过滤（与因子过滤互斥）
+        # 只做减法：规则要开多时，当前时刻必须落在参考策略的多头持仓时段；
+        # 要开空时落在它的空头持仓时段。只在开仓那一刻判，不干预出场。
+        self.chk_sfilter = QCheckBox("用策略过滤规则信号")
+        self.chk_sfilter.setToolTip(
+            "规则策略要开多时，当前时刻必须落在参考策略的**多头持仓时段**；\n"
+            "要开空时落在它的**空头持仓时段**。只否决开仓，不干预出场。\n\n"
+            "候选只列策略库里与当前品种相同、且周期 ≥ 当前策略周期的策略\n"
+            "（大周期定方向、小周期找入场）。与「用因子过滤」二选一。"
+        )
+        fl.addWidget(self.chk_sfilter)
+
+        self.box_sfilter = QWidget()
+        sl = QVBoxLayout(self.box_sfilter)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(5)
+        self.lbl_sfilter_hint = QLabel(
+            "只列策略库里同品种、且周期 ≥ 本策略的策略（按持仓方向过滤开仓）")
+        self.lbl_sfilter_hint.setObjectName("Hint")
+        self.lbl_sfilter_hint.setWordWrap(True)
+        sl.addWidget(self.lbl_sfilter_hint)
+        self.cb_sfilter = QComboBox()
+        self.cb_sfilter.setToolTip(
+            "参考策略来自策略库：只列与当前规则策略品种相同、且周期不小于\n"
+            "当前策略周期的条目。选择后，只在开仓时核对参考策略的持仓方向。"
+        )
+        sl.addWidget(self.cb_sfilter)
+        fl.addWidget(self.box_sfilter)
         cl.addWidget(self.box_filter)
 
         # ---------------------------------------------- 因子选择（两处共用）
@@ -3776,6 +3822,10 @@ class MainWindow(QMainWindow):
             self.cb_fmode.currentIndexChanged.connect(self._on_fmode_changed)
             self.cb_filter_mode.currentIndexChanged.connect(self._on_fmode_changed)
             self.chk_filter.toggled.connect(self._on_filter_toggled)
+            self.chk_sfilter.toggled.connect(self._on_sfilter_toggled)
+            self.cb_sfilter.currentIndexChanged.connect(
+                lambda *_: self._schedule(immediate=True)
+            )
             self.cb_filter_when.currentIndexChanged.connect(
                 lambda *_: self._schedule(immediate=True)
             )
@@ -4568,6 +4618,7 @@ class MainWindow(QMainWindow):
     def _on_period_changed(self) -> None:
         self._stop_study_live()
         self._sync_period_hint()
+        self._sync_sfilter_combo()
         was_contract = bool(getattr(self, "contract_pick", None)
                             and self.contract_pick.contract())
         self._sync_contract_picker()
@@ -4580,6 +4631,7 @@ class MainWindow(QMainWindow):
 
     def _on_symbol_changed(self) -> None:
         self._stop_study_live()
+        self._sync_sfilter_combo()
         # 每个品种下载到的周期不一样，换品种必须重标一次下拉项；
         # 新品种没有当前周期就退到日线（同启动，别让用户面对空图）
         self._sync_period_hint(fallback=True)
@@ -4855,6 +4907,48 @@ class MainWindow(QMainWindow):
         """规则策略是否启用了因子过滤。"""
         return self.family == FAMILY_RULE and self.chk_filter.isChecked()
 
+    def _strategy_filter_active(self) -> bool:
+        """规则策略是否启用了「按策略过滤」。和因子过滤互斥。"""
+        return (self.family == FAMILY_RULE
+                and hasattr(self, "chk_sfilter")
+                and self.chk_sfilter.isChecked())
+
+    def _sync_sfilter_combo(self, want_sid: str = "") -> None:
+        """只把策略库里**同品种 + 周期 ≥ 当前**的策略填进参考策略下拉框。
+
+        `want_sid` 用于载入配置时保住原来的选择；候选变了（换品种 / 换周期）
+        就不声不响清掉旧选择，免得跑出一条跟界面完全不符的曲线。
+        """
+        cb = getattr(self, "cb_sfilter", None)
+        if cb is None:
+            return
+        key = self.cb_symbol.currentData() or ""
+        period = self._period()
+        try:
+            lib = SStore.library_view()
+        except Exception:                           # noqa: BLE001 - 库坏了不挡界面
+            lib = []
+        cands = sfilter.candidates(lib, key, period) if key else []
+        cur = str(want_sid or cb.currentData() or "")
+        cb.blockSignals(True)
+        cb.clear()
+        cb.addItem("（请先选一条参考策略）", "")
+        for c in cands:
+            cb.addItem(f"{c.title()}｜{c.period}", c.sid)
+        idx = cb.findData(cur) if cur else -1
+        cb.setCurrentIndex(idx if idx >= 0 else 0)
+        cb.blockSignals(False)
+        if hasattr(self, "lbl_sfilter_hint"):
+            self.lbl_sfilter_hint.setText(
+                f"当前 {key or '未选标的'} · {tqdata.PERIOD_LABEL.get(period, period)}："
+                f"库中匹配 {len(cands)} 条（同品种、周期 ≥ 本策略，只在开仓时核对持仓方向）")
+
+    def _strategy_filter_cfg(self):
+        """当前选中的参考策略配置；没选中返回 None。"""
+        sid = (self.cb_sfilter.currentData()
+               if hasattr(self, "cb_sfilter") else "")
+        return SStore.find_library(sid) if sid else None
+
     def _factor_mode(self) -> str:
         """当前生效的因子模式。过滤时取过滤方式，否则取因子策略模式。"""
         if self._filter_active():
@@ -4924,6 +5018,7 @@ class MainWindow(QMainWindow):
 
         self.cross_dlg.set_mode(mode, timing)
         self._sync_cross_controls()
+        self._sync_sfilter_combo()
         self._sync_factor_panel()
 
     def _timing_family(self) -> str:
@@ -5242,6 +5337,22 @@ class MainWindow(QMainWindow):
         self._schedule(immediate=True)
 
     def _on_filter_toggled(self, _checked: bool) -> None:
+        # 两条过滤通道互斥：勾上因子过滤就把策略过滤放下，免得界面显示一套、
+        # 执行层却因为两个字段打架而变成另一套
+        if self.chk_filter.isChecked() and self.chk_sfilter.isChecked():
+            self.chk_sfilter.blockSignals(True)
+            self.chk_sfilter.setChecked(False)
+            self.chk_sfilter.blockSignals(False)
+        self._sync_sfilter_combo()
+        self._sync_factor_panel()
+        self._schedule(immediate=True)
+
+    def _on_sfilter_toggled(self, _checked: bool) -> None:
+        if self.chk_sfilter.isChecked() and self.chk_filter.isChecked():
+            self.chk_filter.blockSignals(True)
+            self.chk_filter.setChecked(False)
+            self.chk_filter.blockSignals(False)
+        self._sync_sfilter_combo()
         self._sync_factor_panel()
         self._schedule(immediate=True)
 
@@ -5426,7 +5537,13 @@ class MainWindow(QMainWindow):
         if hasattr(self, "box_sparse"):
             self.box_sparse.setVisible(False)
         self.factor_mode = self._factor_mode()
+        sf_on = self._strategy_filter_active()
         show = (self.family == FAMILY_FACTOR) or self._filter_active()
+        # 因子过滤的两个下拉只在「因子过滤」露出；策略过滤的下拉只在
+        # 「按策略过滤」露出。两条通道互斥，绝不出现两套控件同时亮着
+        self.cb_filter_mode.setVisible(self._filter_active())
+        self.cb_filter_when.setVisible(self._filter_active())
+        self.box_sfilter.setVisible(sf_on)
         self.box_fsel.setVisible(show)
         if not show:
             return
@@ -5884,6 +6001,8 @@ class MainWindow(QMainWindow):
         # `factor_mode` 非空，所以只要它空着，整条过滤就凭空消失
         has_factor = is_factor or is_cross or self._filter_active()
         fc = self._factor_cfg() if has_factor else None
+        sf_on = self._strategy_filter_active()
+        ref_cfg = self._strategy_filter_cfg() if sf_on else None
         _cx = self._cross_new_params()
         _years, _bt_start, _bt_end = self.cb_range.value()
         return SStore.StrategyConfig(
@@ -5895,10 +6014,12 @@ class MainWindow(QMainWindow):
             rule_key=self.cb_strategy.currentData() or "",
             rule_params=self._current_params(),
             rule_reverse=self._rule_reverse(),
-            factor_mode=self.factor_mode if has_factor else "",
+            factor_mode=(self.factor_mode if has_factor else ""),
             factor_keys=self._selected_factor_keys() if has_factor else [],
             factor_reverse={k: True for k in self._reversed_factor_keys()},
             factor_cfg=dict(vars(fc)) if fc is not None else {},
+            strategy_filter_sid=ref_cfg.sid if sf_on and ref_cfg else "",
+            strategy_filter_name=ref_cfg.title() if sf_on and ref_cfg else "",
             sizing=self.cb_size.currentData() or "capital",
             principal=float(self.sp_principal.value()),
             capital_pct=float(self.sp_capital.value()),
@@ -6027,6 +6148,11 @@ class MainWindow(QMainWindow):
             self.chk_filter.blockSignals(True)
             self.chk_filter.setChecked(on)
             self.chk_filter.blockSignals(False)
+            sf_sid = str(getattr(cfg, "strategy_filter_sid", "") or "")
+            self.chk_sfilter.blockSignals(True)
+            self.chk_sfilter.setChecked(bool(sf_sid))
+            self.chk_sfilter.blockSignals(False)
+            self._sync_sfilter_combo(sf_sid)
             if on:
                 fm = self.cb_filter_mode.findData(cfg.factor_mode)
                 if fm >= 0:
@@ -7021,6 +7147,22 @@ class MainWindow(QMainWindow):
                 return
             rule_signal = base_df["signal"].to_numpy(int)
 
+        if self._strategy_filter_active():
+            sf = self._strategy_filter_payload(skey, period, df)
+            if not sf:
+                self.lbl_status.setText(
+                    "按策略过滤还没选到有效的参考策略：只列同品种、周期 ≥ 本策略的库内策略")
+                return
+            if sf.get("ref_df") is None or sf["ref_df"].empty:
+                self.lbl_status.setText(
+                    f"参考策略「{sf['ref_cfg'].title()}」在 {skey} "
+                    f"的 {sf['ref_period']} 周期没有行情数据")
+                return
+            self._start_factor_worker(df, [], None, rule_signal,
+                                      base_period=period,
+                                      strategy_filter=sf)
+            return
+
         need_factor = (self.family == FAMILY_FACTOR) or self._filter_active()
         if not need_factor:
             _stage(f"回测-规则策略出结果（{self.cb_strategy.currentData() or '-'}）")
@@ -7126,6 +7268,7 @@ class MainWindow(QMainWindow):
             factor_extra=self._extra_periods(fcfg, list(fkeys),
                                              self._period(), key),
             factor_base_period=self._period(),
+            strategy_filter=self._strategy_filter_payload(key, self._period(), df),
         )
 
     def _extra_periods(self, cfg, keys, base_period: str, key: str) -> dict:
@@ -7163,6 +7306,41 @@ class MainWindow(QMainWindow):
             _aux_only,
             extra_keys=list(getattr(cfg, "trigger_keys", None) or []),
         )
+
+    def _strategy_filter_payload(self, key: str, period: str,
+                                 df: pd.DataFrame) -> dict | None:
+        """主线程里把参考策略的数据备齐，进后台线程就只剩纯计算。
+
+        返回 `None` 表示没开策略过滤；开了但库里找不到参考策略时返回
+        `{}` 让调用方给出人话提示（绝不静默按「不过滤」跑）。
+        """
+        if not self._strategy_filter_active():
+            return None
+        ref = self._strategy_filter_cfg()
+        if ref is None:
+            return {}
+        ref_period = str(ref.period or period)
+
+        def _load(p: str):
+            if p == period and df is not None:
+                return df
+            d = self.store.local(key, p)
+            if d is not None and len(d) and "_" in str(key):
+                try:
+                    sym, _, ex = str(key).rpartition("_")
+                    d = frame_build.attach_aux(d, sym, ex, p, aux_dir=AUX_DIR)
+                except Exception:                   # noqa: BLE001
+                    pass
+            return d
+
+        ref_df = _load(ref_period)
+        # 参考策略本身若带跨周期因子，同样在主线程把副周期读好
+        fcfg = replay.factor_config(ref.factor_cfg or {})
+        extra = fstrat.period_frames(
+            fcfg, list(ref.factor_keys or []), ref_period, _load)
+        return {"ref_cfg": ref, "ref_df": ref_df,
+                "base_period": period, "ref_period": ref_period,
+                "extra": extra}
 
     def _run_multi(self, keys: list[str]) -> None:
         """多品种回测：同一套策略在每个品种上各跑一遍，净值等权平均。
@@ -7812,13 +7990,16 @@ class MainWindow(QMainWindow):
             self._publish(text, False)
 
     def _start_factor_worker(self, df, keys, cfg, rule_signal,
-                             extra=None, base_period="") -> None:
-        """ML 模式走后台线程。已经在跑的先取消，避免旧结果盖掉新结果。"""
+                             extra=None, base_period="",
+                             strategy_filter=None) -> None:
+        """因子 / 按策略过滤都走后台线程。已经在跑的先取消，避免旧结果盖掉新结果。"""
         self._cancel_factor_worker()
         self._f_seq += 1
         seq = self._f_seq
         # 崩在这里时能从心跳看出「在等因子计算」，而不是只看到 `exec()`
-        _stage(f"回测-因子计算中（{len(keys)} 因子 / {self.factor_mode}）")
+        _stage("回测-按策略过滤计算中"
+               if strategy_filter is not None
+               else f"回测-因子计算中（{len(keys)} 因子 / {self.factor_mode}）")
         # 排障用：喂进来的行情有多长、起止在哪。「补数段因子 NaN」那类问题
         # 先看这一行就知道是「数据没到」还是「算了但没传出去」。
         try:
@@ -7849,6 +8030,7 @@ class MainWindow(QMainWindow):
 
         worker = FactorWorker(df, self.factor_mode, keys, cfg, rule_signal,
                               extra=extra, base_period=base_period)
+        worker.strategy_filter = strategy_filter
         # 同 `_start_cross_worker`：seq 挂在 worker 上，别用 lambda 带过去 ——
         # 那种连法是直连，收尾会在工作线程里跑，一碰控件就崩
         worker.seq = seq
@@ -7865,7 +8047,10 @@ class MainWindow(QMainWindow):
         self._f_worker, self._f_thread = worker, thread
         # 状态文字要分开：单因子也走这条线程之后，非 ML 模式写着「正在训练…」
         # 会让人以为它在训模型
-        if self.factor_mode == "ml":
+        if strategy_filter is not None:
+            self.lbl_status.setText(
+                f"正在按「{strategy_filter['ref_cfg'].title()}」的持仓方向过滤开仓…")
+        elif self.factor_mode == "ml":
             self.lbl_status.setText(
                 f"正在训练 {mlmodels.MODELS.get(cfg.model, {}).get('label', cfg.model)}"
                 f"（{len(keys)} 因子，{cfg.train_window} 交易日训练窗口）…"
@@ -7957,7 +8142,9 @@ class MainWindow(QMainWindow):
                 self._selected_factor_keys()
                 if (self.family == FAMILY_FACTOR or self._filter_active())
                 else []),
-            outcome=self.factor_outcome,
+            outcome=(self.factor_outcome
+                     if getattr(self.factor_outcome, "pack", None) is not None
+                     else None),
         )
 
     def _set_status_tip(self, text: str) -> None:
@@ -8005,13 +8192,17 @@ class MainWindow(QMainWindow):
         """因子计算完成后的统一收尾。"""
         if self._closing:
             return
-        self.factor_outcome = out
+        pack = getattr(out, "pack", None)
+        self.factor_outcome = out if pack is not None else None
         self.df_sig = out.df
         if self.family == FAMILY_FACTOR:
             label = out.label
+        elif pack is None:
+            rlabel = STRATEGIES[self.cb_strategy.currentData()].label
+            label = f"{rlabel} + 策略过滤（{out.label}）"
         else:
             rlabel = STRATEGIES[self.cb_strategy.currentData()].label
-            label = f"{rlabel} + 因子过滤（{out.pack.label}）"
+            label = f"{rlabel} + 因子过滤（{pack.label}）"
         self._strategy_label = label
         _stage("回测-因子策略跑净值")
         self.res = run_backtest(out.df, self.cfg, label=label)
@@ -8815,6 +9006,26 @@ class MainWindow(QMainWindow):
         out = df.copy()
         try:
             period = self._live_period or self._period()
+            if self._strategy_filter_active():
+                rk = self.cb_strategy.currentData()
+                if not rk:
+                    return out
+                sf = self._strategy_filter_payload(
+                    self._live_key or self.cb_symbol.currentData(), period, out)
+                if not sf or sf.get("ref_df") is None or sf["ref_df"].empty:
+                    return out
+                rule = run_strategy(out, rk, self._current_params(),
+                                    reverse=self._rule_reverse())
+                res = sfilter.run_rule_with_strategy_filter(
+                    out, rule["signal"].to_numpy(int), **sf)
+                for c in ("entry_long", "entry_short", "exit_long",
+                          "exit_short", "stop_dist"):
+                    if c in out.columns:
+                        out = out.drop(columns=[c])
+                out["rule_signal"] = rule["signal"].to_numpy(int)
+                out["ref_pos"] = res.df["ref_pos"]
+                out["signal"] = res.df["signal"]
+                return out
             if not (self.family == FAMILY_FACTOR or self._filter_active()):
                 rk = self.cb_strategy.currentData()
                 if not rk:
