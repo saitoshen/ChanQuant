@@ -2812,10 +2812,11 @@ class TradePage(QWidget):
             # 同一 (合约, 交易日) 只认第一次读到的那一版。
             if prev_settle > 0:
                 pkey = (sym, day)
-                got_settle = self._prev_settle_cache.get(pkey)
-                if got_settle is None:
-                    self._prev_settle_cache[pkey] = prev_settle
-                else:
+                settle_cache = getattr(self, "_prev_settle_cache", None)
+                got_settle = settle_cache.get(pkey) if settle_cache is not None else None
+                if settle_cache is not None and got_settle is None:
+                    settle_cache[pkey] = prev_settle
+                elif got_settle is not None:
                     prev_settle = got_settle
             today_long = int(p.get("pos_long_today") or 0)
             today_short = int(p.get("pos_short_today") or 0)

@@ -19649,6 +19649,7 @@ def _run() -> tuple[bool, list[str]]:
 
         page = _t.SimpleNamespace(
             _prev_close_cache={},
+            _prev_settle_cache={},
             _prev_close_px=lambda sym, vari, day: 3028.0)
         detail = {"柜A": {"positions": [
             # 昨多 3、今多 1 ⇒ 昨日持仓 3；昨结算 3000、乘数 10
