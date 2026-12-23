@@ -9,6 +9,11 @@ from PySide6.QtWidgets import QApplication
 from gui.app import STYLE_SHEET
 from gui.live import LiveController
 from gui.trade_page import TradePage
+from ttrade import closeeq
+
+# 离线验证：别把测试桩写进真实用户目录
+closeeq.close_equity = lambda *a, **k: (0.0, "", False)
+closeeq.save = lambda *a, **k: None
 
 app = QApplication(sys.argv)
 app.setStyleSheet(STYLE_SHEET)
@@ -48,6 +53,9 @@ CASES = {
 
 for title, (acc, pos) in CASES.items():
     row = dict(acc, name="A")
+    # 每个场景独立：清掉日级定格缓存，否则后一档会沿用前一档的基准
+    page._close_eq_cache.clear()
+    page._prev_settle_cache.clear()
     page._close_eq([row], {"A": {"positions": pos}})
     base = row.get("close_equity") or 0.0
     day = row.get("day_profit")

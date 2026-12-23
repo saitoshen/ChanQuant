@@ -160,7 +160,138 @@ def fill_trading_day(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def fill_amount(df: pd.DataFrame, symbol: str, exchange: str) -> pd.DataFrame:
+    """补合并帧里 `amount` 的空值（2026-12-22 用户：补数段成交额因子 NaN）。
+
+    本地历史（Tushare 日线 / `tqdata.load_bars`）带 `amount`；但实时补数段
+    `bars_from_serial` / `MarketFeed.bars` 只有 OHLCV + 量仓，**没有这一列**。
+    合并后补数段那几行的 `amount` 是 NaN，而 `f_log_amount_20` 用
+    `rolling(20, min_periods=20).sum()` —— 窗口里一个 NaN 就把整窗带成 NaN，
+    光标停在刚补的那段就显示「成交额20(对数) NaN」，别的因子却正常。
+
+    口径和 `tqdata.load_bars` 完全一致：未复权 close × volume × 合约乘数 / 1e4
+    （万元）。补数段是原始价，正好直接能用；本地历史那份是真实成交额，
+    **只填空、不覆盖**。乘数反推不到时退 1.0，和 tqdata 的兜底一致。
+    """
+    if df is None or not len(df):
+        return df
+    if "volume" not in df.columns or "close" not in df.columns:
+        return df
+    amt = (pd.to_numeric(df["amount"], errors="coerce")
+           if "amount" in df.columns
+           else pd.Series(np.nan, index=df.index, dtype=float))
+    miss = amt.isna().to_numpy()
+    if not miss.any():
+        return df
+    try:
+        from ttrade import specs
+
+        mult = float(specs.multiplier(str(symbol or ""), str(exchange or ""))
+                     or 1.0)
+    except Exception:                              # noqa: BLE001 - 反推不到退 1
+        mult = 1.0
+    out = df.copy()
+    vol = (pd.to_numeric(out.loc[miss, "volume"], errors="coerce")
+           .fillna(0.0).to_numpy(dtype=float))
+    px = (pd.to_numeric(out.loc[miss, "close"], errors="coerce")
+          .fillna(0.0).to_numpy(dtype=float))
+    filled = vol * px * mult / 1e4
+    filled[(vol <= 0) | (px <= 0)] = np.nan      # 没成交 / 占位行不硬造数
+    if "amount" not in out.columns:
+        out["amount"] = np.nan
+    out.loc[miss, "amount"] = filled
+    return out
+
+
 # ------------------------------------------------------------------ 合并 / 复权
+
+
+def _live_roll_table(rec, live, symbol: str, exchange: str, period: str = ""):
+    """实时段自己的切换表副本：天勤实时主连可能比切换表**早一根**就换了月。
+
+    2026-12-17 现场（CS 日线 12-14 一根从 2404 掉到 2370）：本地日线（天勤
+    DataDownloader）12-14 仍是旧合约 CS2701 收 2438，切换表记 12-15 换月，
+    qfq 后 12-14 = 2438 × 0.986054 = 2404；而天勤**实时** `KQ.m@` 日线 12-14
+    已经用新合约 CS2703（收 2404）—— 实时段比表早一根。`roll_merge` 把库尾
+    那根交给 `merge_live` 用「实时价 × 本地旧因子」覆盖，于是 2404 × 0.986054
+    = 2370.5，图上 12-14 一根向下跳。
+
+    做法：拿 `contract_bars` 的日线收盘看实时段在最后一条切换记录之前的日子
+    到底属于旧合约还是新合约（实时收盘更贴近新合约、且离旧合约明显更远即为
+    新合约），若在 `D` 之前就已按新合约价走，就把最后一条切换记录的日期挪到
+    实时段最早的「新合约日」、ratio 按该日前一天两个合约的收盘重算。只用于
+    实时段；本地历史的因子仍按 `rec`。识别不出来返回 None（沿用 `rec`）。
+    """
+    if rec is None or getattr(rec, "empty", True) or live is None or live.empty:
+        return None
+    if "old_ts" not in getattr(rec, "columns", ()) or "new_ts" not in rec.columns:
+        return None
+    try:
+        from ttrade import tqfetch
+        from ttrade import tqstore as S
+
+        rec_s = rec.sort_values("switch_date").reset_index(drop=True)
+        last = rec_s.iloc[-1]
+        D = pd.Timestamp(last["switch_date"])
+        old_ts, new_ts = str(last["old_ts"] or ""), str(last["new_ts"] or "")
+        if not old_ts or not new_ts:
+            return None
+        td = pd.DatetimeIndex(td_vec(live.index))
+        cl = pd.to_numeric(live["close"], errors="coerce").to_numpy(dtype=float)
+        s = pd.Series(cl, index=td).dropna()
+        s = s[s.index < D]
+        if s.empty:
+            return None
+        day_close = s.groupby(level=0).last()
+        lo = min(D, day_close.index.max()) - pd.Timedelta(days=25)
+        with S.connect(read_only=True) as con:
+            cb = con.execute(
+                "SELECT contract, trading_day, close FROM contract_bars"
+                " WHERE symbol=? AND exchange=? AND period='1d'"
+                "   AND contract IN (?,?) AND trading_day BETWEEN ? AND ?"
+                "   AND volume > 0",
+                [str(symbol), str(exchange), old_ts, new_ts,
+                 lo.date(), D.date()],
+            ).df()
+            if cb.empty:
+                return None
+            cb["trading_day"] = pd.to_datetime(cb["trading_day"])
+            piv = cb.pivot_table(index="trading_day", columns="contract",
+                                 values="close", aggfunc="last")
+            if old_ts not in piv.columns or new_ts not in piv.columns:
+                return None
+            d_live = None
+            for d, px in day_close.items():
+                if d not in piv.index:
+                    continue
+                oc = float(piv.at[d, old_ts])
+                nc = float(piv.at[d, new_ts])
+                if not (px > 0 and oc > 0 and nc > 0):
+                    continue
+                eo = abs(math.log(px / oc))
+                en = abs(math.log(px / nc))
+                if en <= 0.006 and en < eo:
+                    d_live = pd.Timestamp(d)     # 最早的「已是新合约」日
+                    break
+            if d_live is None:
+                return None
+            ratio = tqfetch.switch_ratio_near(
+                con, str(symbol), str(exchange), old_ts, new_ts, d_live)
+        rec2 = rec_s.copy()
+        rec2.at[rec2.index[-1], "switch_date"] = d_live
+        if ratio:
+            rec2.at[rec2.index[-1], "ratio"] = ratio
+        return rec2
+    except Exception:                              # noqa: BLE001 - 识别不了沿用 rec
+        return None
+
+
+def _live_roll_series(rec, live, symbol: str, exchange: str, period: str = ""):
+    """`_live_roll_table` 对应的因子序列（None = 沿用 `rec`）。"""
+    rec2 = _live_roll_table(rec, live, symbol, exchange, period)
+    if rec2 is None:
+        return None
+    return adj_series_of(rec2)
 
 
 def roll_merge(base: pd.DataFrame, live: pd.DataFrame,
@@ -199,16 +330,24 @@ def roll_merge(base: pd.DataFrame, live: pd.DataFrame,
             return None
         from ttrade import tqfetch
 
+        # 实时段自己的因子序列：天勤实时主连可能比切换表早一根（CS 日线 12-14）。
+        rec_live = _live_roll_table(rec, live, symbol, exchange, period)
+        ser_live = adj_series_of(rec_live) if rec_live is not None else ser
+        if ser_live is None:
+            ser_live = ser
         fa_live = np.asarray(
-            tqfetch.factor_at(ser, td_vec(live.index)), dtype=float)
+            tqfetch.factor_at(ser_live, td_vec(live.index)), dtype=float)
         if not len(fa_live):
             return None
         f_anchor = float(fa_live[-1])
         if not (f_anchor > 0 and math.isfinite(f_anchor)):
             return None
         f_live = fa_live / f_anchor
+        # 历史段也用同一份 ser_live：它和 ser 只差最后一条换月记录（提前换月
+        # 时 ratio 按真实换月日前一天重算），若历史用 ser、实时用 ser_live，
+        # 接缝处会差一个 ratio 的比值（CS 约 0.18%）。
         f_base = np.asarray(
-            tqfetch.factor_at(ser, td_vec(base.index)), dtype=float) / f_anchor
+            tqfetch.factor_at(ser_live, td_vec(base.index)), dtype=float) / f_anchor
 
         base_use = base.copy()
         if "adj_factor" in base_use.columns:
@@ -232,6 +371,28 @@ def roll_merge(base: pd.DataFrame, live: pd.DataFrame,
         base_use["price_scale"] = f_base
 
         merged = merge_live(base_use, live)
+        # 库尾那根与实时段重叠时 `merge_live` 用 `base_use` 的旧因子乘实时价；
+        # 实时段若已提前换月（`_live_roll_series`），实时价本来就是新合约价，
+        # 必须按**实时段自己的因子**落锚，不能再乘旧因子（CS 日线 12-14：
+        # 2404 × 0.986054 = 2370.5 的二次缩放）。与未提前换月时 f_live == f_base，
+        # 行为不变。
+        try:
+            ov = merged.index[(merged.index <= base.index[-1])
+                              & merged.index.isin(live.index)]
+            if len(ov):
+                fl = (pd.Series(f_live, index=live.index)
+                      .reindex(ov).to_numpy(dtype=float))
+                fl = np.where(np.isfinite(fl) & (fl > 0), fl, 1.0)
+                for col in ("open", "high", "low", "close"):
+                    if col in merged.columns and col in live.columns:
+                        merged.loc[ov, col] = (
+                            pd.to_numeric(live.loc[ov, col], errors="coerce")
+                            .to_numpy(dtype=float) * fl)
+                for col in ("adj_factor", "price_scale"):
+                    if col in merged.columns:
+                        merged.loc[ov, col] = fl
+        except Exception:                          # noqa: BLE001
+            pass
         tail = np.asarray(merged.index > base.index[-1], dtype=bool)
         if tail.any():
             ft = (pd.Series(f_live, index=live.index)
@@ -246,7 +407,8 @@ def roll_merge(base: pd.DataFrame, live: pd.DataFrame,
             merged.loc[tail, "price_scale"] = ft
         try:
             d_anchor = td_vec([live.index[-1]])[0]
-            anchor = contract_on_day(rec, f"{d_anchor:%Y-%m-%d}")
+            anchor = contract_on_day(rec_live if rec_live is not None else rec,
+                                     f"{d_anchor:%Y-%m-%d}")
             if anchor:
                 merged.attrs["roll_space"] = anchor
         except Exception:                          # noqa: BLE001
@@ -311,8 +473,10 @@ def merge_for_signal(base: pd.DataFrame, live: pd.DataFrame,
         return base
     if rolled is None:
         try:
+            # 尾巴相等也要判：库尾那根可能还是旧合约（下载的日线），实时那根
+            # 已经按新合约走（天勤实时主连提前换月），此时不是「没有新段」。
             rolled = bool(
-                live.index[-1] > base.index[-1]
+                live.index[-1] >= base.index[-1]
                 and switch_between(symbol, exchange, base.index[-1]))
         except Exception:                          # noqa: BLE001
             rolled = False
@@ -392,6 +556,8 @@ def build_frame(base: pd.DataFrame, live: pd.DataFrame | None,
         except Exception:                          # noqa: BLE001
             pass
     out = fill_trading_day(out)
+    # 补数段只有 OHLCV，合并后 amount 是 NaN ⇒ 成交额类因子整窗 NaN
+    out = fill_amount(out, symbol, exchange)
     if aux:
         out = attach_aux(out, symbol, exchange, period, aux_dir=aux_dir)
     return out

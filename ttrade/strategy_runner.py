@@ -4728,16 +4728,35 @@ class PortfolioRunner:
                 return None
             from ttrade import tqfetch
 
+            # 天勤实时主连可能比切换表早一根就换月（CS 日线 12-14 实时已是
+            # CS2703，表记 12-15）：实时段若已按新合约走，因子也要按实时段
+            # 自己识别出的换月日取，否则新合约价被再乘一次旧 ratio。
+            ser_live = ser
+            rec_live = None
+            try:
+                from ttrade import frame_build as _fb
+
+                rec_live = _fb._live_roll_table(
+                    rec, live, st.cfg.symbol, st.cfg.exchange, st.cfg.period)
+                if rec_live is not None and len(rec_live):
+                    _sl = _adj_series_of(rec_live)
+                    if _sl is not None and len(_sl):
+                        ser_live = _sl
+                    else:
+                        rec_live = None
+            except Exception:                # noqa: BLE001 - 识别不了沿用 ser
+                rec_live = None
             fa_live = np.asarray(
-                tqfetch.factor_at(ser, _td_vec(live.index)), dtype=float)
+                tqfetch.factor_at(ser_live, _td_vec(live.index)), dtype=float)
             if not len(fa_live):
                 return None
             f_anchor = float(fa_live[-1])
             if not (f_anchor > 0 and math.isfinite(f_anchor)):
                 return None
             f_live = fa_live / f_anchor
+            # 历史段与实时段同一份 ser_live（只差最后一条换月记录时也必须一致）
             f_base = np.asarray(
-                tqfetch.factor_at(ser, _td_vec(base.index)), dtype=float) / f_anchor
+                tqfetch.factor_at(ser_live, _td_vec(base.index)), dtype=float) / f_anchor
 
             base_use = base.copy()
             if "adj_factor" in base.columns:
@@ -4761,6 +4780,25 @@ class PortfolioRunner:
             base_use["price_scale"] = f_base
 
             merged = merge_live(base_use, live)
+            # 与 `frame_build.roll_merge` 同一处修正：重叠段（含库尾那根）若
+            # 实时段已提前换月，要用实时段自己的因子落价，不能再乘 base 的旧因子。
+            try:
+                ov = merged.index[(merged.index <= base.index[-1])
+                                  & merged.index.isin(live.index)]
+                if len(ov):
+                    fl = (pd.Series(f_live, index=live.index)
+                          .reindex(ov).to_numpy(dtype=float))
+                    fl = np.where(np.isfinite(fl) & (fl > 0), fl, 1.0)
+                    for col in ("open", "high", "low", "close"):
+                        if col in merged.columns and col in live.columns:
+                            merged.loc[ov, col] = (
+                                pd.to_numeric(live.loc[ov, col], errors="coerce")
+                                .to_numpy(dtype=float) * fl)
+                    for col in ("adj_factor", "price_scale"):
+                        if col in merged.columns:
+                            merged.loc[ov, col] = fl
+            except Exception:                # noqa: BLE001 - 失败沿用旧结果
+                pass
             tail = np.asarray(merged.index > base.index[-1], dtype=bool)
             if tail.any():
                 ft = (pd.Series(f_live, index=live.index)
@@ -4781,7 +4819,9 @@ class PortfolioRunner:
             # 跟着帧走，切尾 / 挂衍生列都不会丢（调用方显式保留）。
             try:
                 d_anchor = _td_vec([live.index[-1]])[0]
-                anchor = _contract_on_day(rec, f"{d_anchor:%Y-%m-%d}")
+                anchor = _contract_on_day(
+                    rec_live if rec_live is not None else rec,
+                    f"{d_anchor:%Y-%m-%d}")
                 if anchor:
                     merged.attrs["roll_space"] = anchor
             except Exception:                # noqa: BLE001 - 只影响理论价显示口径
@@ -4928,6 +4968,25 @@ class PortfolioRunner:
         # `_switch_guard` 仍调用：它负责触发一次后台写库 + 重刷因子（DB 侧收盘后
         # 自愈），但**不拦这一根信号**。
         rolled = not self._switch_guard(st, base, live)
+        if not rolled and len(live) and live.index[-1] == base.index[-1]:
+            # 尾巴相等时 `_switch_guard` 放行（没有新增段）；但库尾那根可能
+            # 还是旧合约（下载的日线），天勤实时主连同一根已按新合约走
+            # （提前一根换月）—— 这种情况必须按实时段自己的因子折一遍，
+            # 否则 `merge_live` 会把新合约价乘上旧因子（2404×0.986054）。
+            try:
+                from ttrade import frame_build as _fb
+
+                _rec = self._roll_table(st)
+                if _rec is not None and not getattr(_rec, "empty", True):
+                    _rl = _fb._live_roll_table(
+                        _rec, live, st.cfg.symbol, st.cfg.exchange,
+                        st.cfg.period)
+                    if (_rl is not None and len(_rl)
+                            and pd.Timestamp(_rl["switch_date"].iloc[-1])
+                            < pd.Timestamp(_rec["switch_date"].iloc[-1])):
+                        rolled = True
+            except Exception:                # noqa: BLE001 - 认不出来按老路
+                pass
         if live.index[0] > base.index[-1] and not rolled:
             # 本地历史太旧，和实时段接不上（中间断了一截）。硬拼会在断口造一次
             # 假跳空，比用原始价更糟 —— 退回实时原始价，并记一条日志
@@ -4945,6 +5004,15 @@ class PortfolioRunner:
                 merged = merge_live(base, live)
         else:
             merged = merge_live(base, live)
+        # 🔴 实时补数段只有 OHLCV、没有 amount（2026-12-22 用户现场）：合并后
+        # 那几行是 NaN，`f_log_amount_20` 的 rolling(20) 整窗被带崩，实盘因子
+        # 跟着变 NaN。只填空、不覆盖本地真实成交额，口径同 tqdata.load_bars。
+        try:
+            from ttrade import frame_build as _fb
+
+            merged = _fb.fill_amount(merged, st.cfg.symbol, st.cfg.exchange)
+        except Exception:                          # noqa: BLE001 - 补不上不影响老流程
+            pass
         # 价格空间所属合约（给截面播种 / 理论建仓价用）：`_roll_merge` 折过的帧
         # 锚在实时段末根那个合约上；没折过的帧锚在帧末交易日的主力上。
         try:

@@ -343,30 +343,59 @@ class SymbolInfoDialog(QDialog):
             sess = (self.tbl.item(r, 8).text() or "").strip()
 
             fields: dict = {}
-            if tick > 0 and abs(tick - float(base["tick"] or 0)) > 1e-9:
-                fields["tick"] = tick
-            if mult > 0 and abs(mult - float(base["mult"] or 0)) > 1e-9:
-                fields["mult"] = mult
+            clears: list[str] = []
+            # 🔴 2026-12-18 用户现场（不锈钢 tick 从 1 改回 5 存不回去）：
+            # 判断基准必须是「界面值 vs 当前生效值」，不是 vs 默认值。
+            # 默认值本身可能正被一条旧覆盖压着（SS 默认 tick=5，symbols.json
+            # 里却有 tick=1）。拿默认值当基准，5 == 5 ⇒ 判成「没改」⇒ 旧的
+            # tick=1 覆盖留存，界面重开还是 1，怎么保存都无效。
+            # 现在：与默认值一致 ⇒ **删掉该字段的覆盖**（让它回落默认）；
+            #       不一致 ⇒ 写入覆盖。
+            if tick > 0:
+                if abs(tick - float(base["tick"] or 0)) > 1e-9:
+                    fields["tick"] = tick
+                else:
+                    clears.append("tick")
+            if mult > 0:
+                if abs(mult - float(base["mult"] or 0)) > 1e-9:
+                    fields["mult"] = mult
+                else:
+                    clears.append("mult")
             if abs(margin - float(base["margin"] or 0)) > 1e-9:
                 fields["margin"] = margin
+            else:
+                clears.append("margin")
             if fee_lot > 0:
-                if abs(fee_lot - (float(base["fee_value"]) if base["fee_mode"] == "lot" else 0)) > 1e-9:
+                want = fee_lot
+                cur = float(base["fee_value"]) if base["fee_mode"] == "lot" else 0.0
+                if abs(want - cur) > 1e-9:
                     fields["fee_mode"] = "lot"
                     fields["fee_value"] = fee_lot
+                else:
+                    clears += ["fee_mode", "fee_value"]
             elif fee_rate > 0:
                 want = fee_rate / 1e4
                 cur = float(base["fee_value"]) if base["fee_mode"] == "rate" else 0.0
                 if abs(want - cur) > 1e-9:
                     fields["fee_mode"] = "rate"
                     fields["fee_value"] = want
+                else:
+                    clears += ["fee_mode", "fee_value"]
+            else:
+                # 两列都清空 = 回落到默认手续费
+                clears += ["fee_mode", "fee_value"]
             if sess and sess != str(base["session"]):
                 fields["session"] = sess
+            elif not sess or sess == str(base["session"]):
+                clears.append("session")
 
             if fields:
                 symbols_info.set_override(sym, ex, **fields)
                 n += 1
-            elif key in symbols_info.load_overrides():
-                # 全都改回默认值了：把覆盖删掉，而不是存一份「和默认一样」的快照
+            if clears and symbols_info.clear_override_fields(sym, ex, *clears):
+                n += 1
+            if not fields and not clears and key in symbols_info.load_overrides():
+                # 全都和默认一样了：把覆盖整行删掉，而不是存一份「和默认一样」的快照
                 symbols_info.reset_override(sym, ex)
         self.lbl.setText(f"已保存 {n} 个品种的修改" if n else "没有改动")
         if n:

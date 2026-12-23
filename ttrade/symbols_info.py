@@ -416,6 +416,40 @@ def reset_override(symbol: str, exchange: str) -> None:
         save_overrides(d)
 
 
+def clear_override_fields(symbol: str, exchange: str, *fields: str) -> bool:
+    """把若干字段从覆盖里删掉，让它们回落到 `defaults()` 的值。
+
+    🔴 为什么需要这个（2026-12-18 用户现场）：界面上把「最小跳动」从 1 改回 5
+    时，`5` 恰好等于默认值，保存逻辑按「界面值 vs 默认值」判断成「没改」，
+    `set_override()` 又是合并语义 —— 旧的 `tick=1` 就一直留在 symbols.json
+    里压着默认值，界面重开还是 1，怎么存都存不回去。
+
+    所以「改回默认值」必须**删字段**而不是什么都不做。删完如果这个 key 只剩
+    `*_src` 标记，整行删掉（等价于 `reset_override`）。
+
+    返回是否真的删掉了东西。
+    """
+    key = f"{symbol}_{exchange}" if exchange else symbol
+    d = load_overrides()
+    cur = d.get(key)
+    if not cur:
+        return False
+    hit = False
+    for f in fields:
+        if f in cur:
+            cur.pop(f, None)
+            cur.pop(f"{f}_src", None)      # mult / margin 的来源标记一起清
+            hit = True
+    if not hit:
+        return False
+    if not [k for k in cur if not str(k).endswith("_src")]:
+        d.pop(key, None)
+    else:
+        d[key] = cur
+    save_overrides(d)
+    return True
+
+
 def infer_tick(prices) -> float:
     """从成交价反推最小变动价位。
 

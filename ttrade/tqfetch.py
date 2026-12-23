@@ -471,41 +471,244 @@ def aligned_switch_records(rec: pd.DataFrame, closes: pd.Series) -> pd.DataFrame
     return out
 
 
+_PSW_CACHE: dict = {}
+_PSW_TTL = 60.0
+
+
+def _main_contract_by_day(con, symbol: str, exchange: str, period: str) -> pd.DataFrame:
+    """把本周期主连 bar 归属到真实合约 → `[trading_day, contract]`（每个交易日一行）。
+
+    主连 bar 的 `(dt, close)` 与 `contract_bars` 精确匹配（同一来源导出的价格），
+    同一时刻多个合约收盘撞车时取成交量最接近的；量差明显超出（>2% 或 >2 手）的
+    不算归属 —— 宁缺勿错。过滤 `888` 伪合约（天勤主力连续，close 必然与主连相同）
+    与 TQ 导出里的非标准代码（`DCE.pp2602F` 这类），并跳过成交量为 0 的占位 bar
+    （旧年份不活跃合约天勤回填的常数 close，拿它归属会把换月日/ratio 判歪）。
+    """
+    q = """
+        SELECT b.dt, b.trading_day, b.volume AS bvol,
+               c.contract, abs(b.volume - c.volume) AS vdiff
+        FROM bars b JOIN contract_bars c
+          ON c.symbol=b.symbol AND c.exchange=b.exchange AND c.period=b.period
+         AND c.dt=b.dt AND c.close=b.close
+        WHERE b.symbol=? AND b.exchange=? AND b.period=?
+          AND b.volume > 0
+          AND c.contract LIKE '%.%'
+          AND regexp_matches(substr(c.contract, 1, instr(c.contract, '.') - 1),
+                             '^[A-Za-z]+[0-9]{3,4}$')
+          AND substr(split_part(c.contract, '.', 1), -3) <> '888'
+        ORDER BY b.dt, abs(b.volume - c.volume)
+    """
+    try:
+        df = con.execute(q, [symbol, exchange, period]).df()
+    except Exception:                              # noqa: BLE001 - 轻量库没分钟合约表
+        return pd.DataFrame(columns=["trading_day", "contract"])
+    if df.empty:
+        return pd.DataFrame(columns=["trading_day", "contract"])
+    df = df.drop_duplicates("dt", keep="first")
+    ok = (df["vdiff"] <= 2) | (df["vdiff"] <= 0.02 * df["bvol"].clip(lower=1))
+    df = df[ok]
+    if df.empty:
+        return pd.DataFrame(columns=["trading_day", "contract"])
+    top = (df.groupby(["trading_day", "contract"]).size().reset_index(name="n")
+             .sort_values(["trading_day", "n", "contract"],
+                          ascending=[True, False, True])
+             .drop_duplicates("trading_day"))
+    top["trading_day"] = pd.to_datetime(top["trading_day"])
+    return (top[["trading_day", "contract"]]
+            .sort_values("trading_day").reset_index(drop=True))
+
+
+def switch_ratio_near(con, symbol: str, exchange: str,
+                      old_ts: str, new_ts: str, day) -> float | None:
+    """`day`（交易日）之前最近一个两边都有日线的交易日：新合约/旧合约收盘之比。
+
+    换月复权要求 ratio 是**同一瞬间**两个合约的价比：旧段价格乘上它以后，换月
+    前一日的老合约价正好等于当日新合约价，再叠加新合约自己的真实波动。用换月日
+    当天或更晚的收盘算会把换月后的行情算进价差里。取不到返回 None。
+    """
+    if not old_ts or not new_ts:
+        return None
+    try:
+        d = pd.Timestamp(day).date()
+        df = con.execute(
+            "SELECT contract, trading_day, close FROM contract_bars"
+            " WHERE symbol=? AND exchange=? AND period='1d'"
+            "   AND contract IN (?,?) AND trading_day < ? AND close IS NOT NULL"
+            "   AND volume > 0"
+            " ORDER BY trading_day DESC LIMIT 60",
+            [symbol, exchange, old_ts, new_ts, d],
+        ).df()
+    except Exception:                              # noqa: BLE001
+        return None
+    if df.empty:
+        return None
+    df["trading_day"] = pd.to_datetime(df["trading_day"])
+    piv = df.pivot_table(index="trading_day", columns="contract",
+                         values="close", aggfunc="last")
+    if old_ts not in piv.columns or new_ts not in piv.columns:
+        return None
+    both = piv[[old_ts, new_ts]].dropna()
+    if both.empty:
+        return None
+    old_c = float(both[old_ts].iloc[-1])
+    new_c = float(both[new_ts].iloc[-1])
+    if not (old_c > 0 and new_c > 0):
+        return None
+    r = new_c / old_c
+    if not (0.5 < r < 2.0):
+        return None
+    return round(r, 6)
+
+
+def period_switch_records(con, symbol: str, exchange: str,
+                          period: str = "") -> pd.DataFrame:
+    """按**本周期主连的真实合约归属**对齐换月日并重算 ratio（不改库）。
+
+    切换表 `switch` 记的是天勤「主力映射」日，但天勤各周期主连 `KQ.m@` 真正跳
+    过去的日子并不总相同：实测同一品种 1h / 5m / 1d 可以互相差 1~5 个交易日
+    （CS 2026-12：1h 主连 12-14 就已是 CS2703，5m 和日线 12-15 才换；切换表记
+    12-15），且 ratio 是该日的同刻价差，换月日挪了它也得跟着按真实换月日前一天
+    重算。拿 ratio 当日涨跌指纹在 ±1 天里挪的 `aligned_switch_records` 顶不住：
+    CS 1h 那天误差只有 1.2%（阈值 2% 不挪），跨 5 天的（EC 9-24 vs 9-29）更是
+    一步也挪不了 —— 结果是换月点「真合约已经换了、因子还按旧合约乘」：CS 1h
+    12-14 日盘 2404 被乘 0.986054 变 2370.5，下一根夜盘 2410 用 1.0，凭空一个
+    −1.15% / +1.67% 的假跳空（用户 2026-12-17 研究页 1h 截图）。
+
+    做法：
+      1. 主连 bar 与 `contract_bars` 按 (dt, close) 匹配 → 每个交易日归属一个
+         真实合约；
+      2. 对每条切换记录，找「前一交易日还是 old_ts、当日变成 new_ts」的交易日，
+         作为真实换月日；
+      3. 换月日变了就用 `switch_ratio_near()` 按换月日前一天两个合约的日线收盘
+         重算 ratio（未挪的保留原 ratio，避免无谓改动历史）；
+      4. 找不到（该周期那段没有数据 / 轻量库没有分钟级真实合约）就原样保留。
+
+    返回带 `switch_date / old_tq / new_tq / old_ts / new_ts / ratio` 的副本，
+    顺序与切换表一致。
+    """
+    p = source_period(period) if period else ""
+    try:
+        rec = con.execute(
+            "SELECT switch_date, old_tq, new_tq, old_ts, new_ts, ratio FROM switch"
+            " WHERE symbol=? AND exchange=? ORDER BY switch_date",
+            [symbol, exchange],
+        ).df()
+    except Exception:                              # noqa: BLE001
+        return pd.DataFrame()
+    if rec.empty or not p:
+        return rec
+    rec["switch_date"] = pd.to_datetime(rec["switch_date"])
+
+    # 进程内缓存：键里带 bars 的 (行数, 尾时间) 和切换表条数 —— 补了新 bar / 新
+    # 换月记录就重算，否则直接用上一份（aligned_switch_table 每几秒被 GUI 调一次）。
+    try:
+        st = con.execute(
+            "SELECT (SELECT count(*) FROM bars WHERE symbol=? AND exchange=? AND period=?),"
+            "       (SELECT max(dt) FROM bars WHERE symbol=? AND exchange=? AND period=?),"
+            "       (SELECT count(*) FROM switch WHERE symbol=? AND exchange=?)",
+            [symbol, exchange, p, symbol, exchange, p, symbol, exchange],
+        ).fetchone()
+    except Exception:                              # noqa: BLE001
+        st = None
+    stamp = (symbol, exchange, p, tuple(int(x) if isinstance(x, (int, np.integer))
+                                        else str(x) for x in st)) if st else None
+    now = time.time()
+    if stamp is not None:
+        hit = _PSW_CACHE.get(stamp)
+        if hit is not None and now - hit[0] < _PSW_TTL:
+            return hit[1].copy()
+
+    top = _main_contract_by_day(con, symbol, exchange, p)
+    if top.empty:
+        # 没有分钟级真实合约（轻量库）→ 退回老的「日线涨跌指纹」对齐
+        try:
+            out = aligned_switch_records(rec, daily_close_via(con, symbol, exchange, p))
+        except Exception:                          # noqa: BLE001
+            out = rec
+        out = out.drop_duplicates("switch_date", keep="last").sort_values("switch_date")
+        if stamp is not None:
+            _remember_psw(stamp, now, out)
+        return out.copy()
+
+    days = list(top["trading_day"])
+    cons = list(top["contract"])
+    out = rec.copy()
+    for i, r in rec.iterrows():
+        old, new, d = r["old_ts"], r["new_ts"], r["switch_date"]
+        cand = None
+        for k in range(len(days)):
+            if cons[k] != new or abs((days[k] - d).days) > 60:
+                continue
+            prev = cons[k - 1] if k > 0 else None
+            if prev == old:
+                if cand is None or abs((days[k] - d).days) < abs((cand - d).days):
+                    cand = days[k]
+        if cand is None or cand == d:
+            continue                               # 没识别出来 / 本来就在这天
+        ratio = switch_ratio_near(con, symbol, exchange, old, new, cand)
+        out.at[i, "switch_date"] = cand
+        if ratio:
+            out.at[i, "ratio"] = ratio
+    out = (out.drop_duplicates("switch_date", keep="last")
+              .sort_values("switch_date").reset_index(drop=True))
+    if stamp is not None:
+        _remember_psw(stamp, now, out)
+    return out.copy()
+
+
+def _remember_psw(stamp, now: float, rec: pd.DataFrame) -> None:
+    if len(_PSW_CACHE) > 400:
+        _PSW_CACHE.clear()
+    _PSW_CACHE[stamp] = (now, rec.copy())
+
+
 def switch_series_via(con, symbol: str, exchange: str, period: str = "") -> pd.Series:
     """在**已有的连接**上读切换表并算出因子序列。
 
     不调 `S.load_switch()`：它会另开一个只读连接，而调用方这时通常正持着写连接，
     DuckDB 的排他锁会让它直接报 `Cannot open file`。
 
-    `period` 非空时按该周期自己的主连序列校正换月日（见
-    `aligned_switch_records`）；不传则沿用切换表原日期，兼容旧调用方。
+    `period` 非空时按该周期自己的主连序列校正换月日（`period_switch_records`，
+    真实合约归属 + ratio 重算；没有分钟级真实合约时退回 `aligned_switch_records`
+    的涨跌指纹）；不传则沿用切换表原日期，兼容旧调用方。
     """
-    df = con.execute(
-        "SELECT switch_date, ratio FROM switch WHERE symbol=? AND exchange=?"
-        " ORDER BY switch_date",
-        [symbol, exchange],
-    ).df()
+    df = period_switch_records(con, symbol, exchange, period) if period else \
+        con.execute(
+            "SELECT switch_date, ratio FROM switch WHERE symbol=? AND exchange=?"
+            " ORDER BY switch_date",
+            [symbol, exchange],
+        ).df()
     if df.empty:
         return pd.Series(dtype=float)
-    if period:
-        df = aligned_switch_records(df, daily_close_via(con, symbol, exchange,
-                                                        source_period(period)))
+    df = df[["switch_date", "ratio"]].copy()
     df["switch_date"] = pd.to_datetime(df["switch_date"])
     return adj_factor_series(df)
 
 
 def aligned_switch_table(symbol: str, exchange: str,
                          period: str = "") -> pd.DataFrame:
-    """读切换表并按**本周期**主连跳空日对齐（只读，不改库）。
+    """读切换表并按**本周期**主连真实换月日对齐（只读，不改库）。
 
     GUI 的实时拼接、实盘引擎的 `_roll_merge()` 都走这里，保证「库内 qfq 因子」
     和「内存里折实时段的因子」是同一份。读不到该周期序列时退回原表。
     """
+    if not period:
+        try:
+            return S.load_switch(symbol, exchange)
+        except Exception:                          # noqa: BLE001
+            return pd.DataFrame()
+    try:
+        with S.connect(read_only=True) as con:
+            rec = period_switch_records(con, symbol, exchange, period)
+        if rec is not None and len(rec):
+            return rec
+    except Exception:                              # noqa: BLE001 - 读不到用原表
+        pass
     try:
         rec = S.load_switch(symbol, exchange)
     except Exception:                              # noqa: BLE001
         return pd.DataFrame()
-    if rec is None or getattr(rec, "empty", True) or not period:
+    if rec is None or getattr(rec, "empty", True):
         return rec
     try:
         with S.connect(read_only=True) as con:

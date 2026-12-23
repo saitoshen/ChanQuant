@@ -11919,6 +11919,234 @@ def _run() -> tuple[bool, list[str]]:
 
     check("换月日按周期对齐（日线早一天）", _switch_align_per_period)
 
+    def _switch_align_contract_owner():
+        """换月日按**真实合约归属**对齐、ratio 按换月日前一天重算。
+
+        2026-12-17 现场：CS 小时主连 12-14（夜盘 12-11 21:00 起）就已经是
+        CS2703，切换表记 12-15、ratio 0.986054（CS2703/CS2701 在 12-14 的
+        收盘比）。旧 `aligned_switch_records` 的 ±1 天涨跌指纹挪不动（当天误差
+        1.2% 没到 2% 阈值），库内因子把新合约价又乘了一遍旧 ratio ⇒ 12-14
+        日盘 2404 变 2370.5、夜盘 2410 用 1.0，研究页一根假跳空。
+        这里用 `contract_bars` 把主连 bar 归属到真实合约，重定换月日并重算 ratio。
+        """
+        import duckdb
+        import pandas as pd
+
+        from ttrade import tqfetch
+
+        con = duckdb.connect(":memory:")
+        con.execute(
+            "CREATE TABLE switch (symbol VARCHAR, exchange VARCHAR,"
+            " switch_date DATE, old_tq VARCHAR, new_tq VARCHAR,"
+            " old_ts VARCHAR, new_ts VARCHAR, ratio DOUBLE)")
+        con.execute(
+            "CREATE TABLE bars (symbol VARCHAR, exchange VARCHAR, period VARCHAR,"
+            " dt TIMESTAMP, trading_day DATE, close DOUBLE, volume DOUBLE)")
+        con.execute(
+            "CREATE TABLE contract_bars (symbol VARCHAR, exchange VARCHAR,"
+            " period VARCHAR, contract VARCHAR, dt TIMESTAMP, trading_day DATE,"
+            " close DOUBLE, volume DOUBLE)")
+        con.execute(
+            "INSERT INTO switch VALUES ('ZZ','DCE','2026-12-15','DCE.zz2701',"
+            "'DCE.zz2703','ZZ2701.DCE','ZZ2703.DCE',0.99)")
+        # 主连日线：12-11~12-13 还是旧合约，12-14 起已是新合约（收盘 2404）
+        rows = [("2026-12-11", 2421.0, 2383.0),
+                ("2026-12-12", 2424.0, 2386.0),
+                ("2026-12-13", 2438.0, 2404.0),
+                ("2026-12-14", 2438.0, 2404.0)]
+        for td, old_c, new_c in rows:
+            con.execute(
+                "INSERT INTO bars VALUES ('ZZ','DCE','1d',?,?,?,?)",
+                [pd.Timestamp(td), pd.Timestamp(td).date(),
+                 old_c if td <= "2026-12-13" else new_c, 10000.0])
+            for name, c in (("ZZ2701.DCE", old_c), ("ZZ2703.DCE", new_c)):
+                con.execute(
+                    "INSERT INTO contract_bars VALUES"
+                    " ('ZZ','DCE','1d',?,?,?,?,?)",
+                    [name, pd.Timestamp(td), pd.Timestamp(td).date(), c,
+                     10000.0])
+        try:
+            rec = tqfetch.period_switch_records(con, "ZZ", "DCE", "1d")
+            if len(rec) != 1:
+                raise RuntimeError(f"换月记录条数不对：{len(rec)}")
+            d = pd.Timestamp(rec["switch_date"].iloc[0])
+            if d != pd.Timestamp("2026-12-14"):
+                raise RuntimeError(f"换月日没按真实合约归属对齐：{d.date()}")
+            want = round(2404.0 / 2438.0, 6)
+            got = float(rec["ratio"].iloc[0])
+            if abs(got - want) > 1e-6:
+                raise RuntimeError(
+                    f"ratio 没按换月日前一天重算：{got}（应 {want}）")
+            # 没有分钟级真实合约（轻量库）：不抛错、保留原表
+            con.execute("DROP TABLE contract_bars")
+            tqfetch._PSW_CACHE.clear()          # 缓存的键不含合约表，清一下
+            rec2 = tqfetch.period_switch_records(con, "ZZ", "DCE", "1d")
+            if len(rec2) != 1 or pd.Timestamp(rec2["switch_date"].iloc[0]) \
+                    != pd.Timestamp("2026-12-15"):
+                raise RuntimeError("没有真实合约表时不该改换月记录")
+        finally:
+            con.close()
+        return "换月日 12-15→12-14、ratio 0.99→0.986054（前一日收盘比）"
+
+    check("换月日按真实合约归属对齐（ratio 前一日收盘比）",
+          _switch_align_contract_owner)
+
+    def _live_early_roll_merge():
+        """实时主连比切换表早一根换月：合并时不能把新合约价再乘旧 ratio。
+
+        2026-12-17 现场（CS 日线 12-14）：本地日线 12-14 还是 CS2701（2438，
+        qfq 后 2404），天勤**实时** `KQ.m@` 12-14 已是 CS2703（收 2404）；切换表
+        记 12-15 换月（ratio 0.986054）。按表取因子 ⇒ 2404 × 0.986054 = 2370.5，
+        图上 12-14 向下跳。`_live_roll_series` 要用真实合约日线认出实时段已提前
+        换月，把最后一条换月记录挪到 12-14、ratio 按前一日收盘重算。
+        """
+        import duckdb
+        import pandas as pd
+
+        from ttrade import frame_build, tqfetch
+        from ttrade import tqstore as S
+
+        con = duckdb.connect(":memory:")
+        con.execute(
+            "CREATE TABLE contract_bars (symbol VARCHAR, exchange VARCHAR,"
+            " period VARCHAR, contract VARCHAR, dt TIMESTAMP, trading_day DATE,"
+            " close DOUBLE, volume DOUBLE)")
+        # 交易日：12-09/10/11（周五）旧合约，12-14（周一）实时已是新合约
+        rows = [("2026-12-09", 2400.0, 2362.0), ("2026-12-10", 2410.0, 2372.0),
+                ("2026-12-11", 2421.0, 2383.0), ("2026-12-14", 2438.0, 2404.0)]
+        for td, old_c, new_c in rows:
+            for name, c in (("ZZ2701.DCE", old_c), ("ZZ2703.DCE", new_c)):
+                con.execute(
+                    "INSERT INTO contract_bars VALUES"
+                    " ('ZZ','DCE','1d',?,?,?,?,?)",
+                    [name, pd.Timestamp(td), pd.Timestamp(td).date(), c,
+                     10000.0])
+
+        class _Wrap:
+            def __enter__(self):
+                return con
+
+            def __exit__(self, *a):
+                return False
+
+        days = ["2026-12-09", "2026-12-10", "2026-12-11"]
+        idx = pd.to_datetime(days)
+        base = pd.DataFrame({
+            "open": [2400.0, 2410.0, 2421.0], "high": [2400.0, 2410.0, 2421.0],
+            "low": [2400.0, 2410.0, 2421.0], "close": [2400.0, 2410.0, 2421.0],
+            "volume": [10.0, 10.0, 10.0],
+            "adj_factor": [1.0, 1.0, 1.0], "price_scale": [1.0, 1.0, 1.0],
+            "trading_day": pd.to_datetime(days)}, index=idx)
+        live = pd.DataFrame({
+            "open": [2404.0], "high": [2404.0], "low": [2404.0],
+            "close": [2404.0], "volume": [10.0]},
+            index=pd.to_datetime(["2026-12-14"]))
+        rec = pd.DataFrame({
+            "switch_date": pd.to_datetime(["2026-12-15"]),
+            "old_tq": ["DCE.zz2701"], "new_tq": ["DCE.zz2703"],
+            "old_ts": ["ZZ2701.DCE"], "new_ts": ["ZZ2703.DCE"],
+            "ratio": [0.986054]})
+        orig_connect = S.connect
+        S.connect = lambda *a, **k: _Wrap()
+        try:
+            got = frame_build.roll_merge(base, live, "ZZ", "DCE", "1d", rec=rec)
+        finally:
+            S.connect = orig_connect
+            con.close()
+        if got is None:
+            raise RuntimeError("roll_merge 应返回合并帧")
+        c11 = float(got["close"].loc["2026-12-11"])
+        c14 = float(got["close"].loc["2026-12-14"])
+        # ratio 按换月日前一天（12-11）收盘重算：2383/2421 = 0.984304
+        if abs(c11 - 2383.0) > 0.05 or abs(c14 - 2404.0) > 1e-6:
+            raise RuntimeError(
+                f"提前换月合并价不对：12-11 {c11:.2f}、12-14 {c14:.2f}"
+                "（应 2383 / 2404，12-14 不能是 2404×0.986054=2370.5）")
+        return "实时段 12-14 已换新合约 → 按 12-14 重定换月，2383→2404 连续"
+
+    check("实时主连提前换月：合并按实时段因子落价", _live_early_roll_merge)
+
+    def _live_early_roll_same_tail():
+        """实时段提前换月且**实时最后一根与库尾是同一根**时也要折。
+
+        换月当天日线库尾那根已下载为旧合约（12-14 收 2438，`load_main` 归一后
+        价格 2438、`adj_factor` 列仍是绝对值 0.986054），而天勤实时同一根已是
+        新合约 CS2703（2404）—— 两边尾根日期相同，旧判据 `live 尾 > 库尾`
+        判成「没跨换月」，走 `merge_live` 把库尾乘成 2404×0.986054=2370.5。
+        `merge_for_signal` / `_switch_guard` 必须把「尾巴相等」也交给 `roll_merge`。
+        """
+        import duckdb
+        import pandas as pd
+
+        from ttrade import frame_build
+        from ttrade import tqstore as S
+
+        con = duckdb.connect(":memory:")
+        con.execute(
+            "CREATE TABLE contract_bars (symbol VARCHAR, exchange VARCHAR,"
+            " period VARCHAR, contract VARCHAR, dt TIMESTAMP, trading_day DATE,"
+            " close DOUBLE, volume DOUBLE)")
+        rows = [("2026-12-09", 2400.0, 2362.0), ("2026-12-10", 2410.0, 2372.0),
+                ("2026-12-11", 2421.0, 2383.0), ("2026-12-14", 2438.0, 2404.0)]
+        for td, old_c, new_c in rows:
+            for name, c in (("ZZ2701.DCE", old_c), ("ZZ2703.DCE", new_c)):
+                con.execute(
+                    "INSERT INTO contract_bars VALUES"
+                    " ('ZZ','DCE','1d',?,?,?,?,?)",
+                    [name, pd.Timestamp(td), pd.Timestamp(td).date(), c,
+                     10000.0])
+
+        class _Wrap:
+            def __enter__(self):
+                return con
+
+            def __exit__(self, *a):
+                return False
+
+        days = ["2026-12-09", "2026-12-10", "2026-12-11", "2026-12-14"]
+        # load_main(qfq) 截到 12-14：价格按末根因子归一（=原始价），adj_factor 列未归一
+        base = pd.DataFrame({
+            "open": [2400.0, 2410.0, 2421.0, 2438.0],
+            "high": [2400.0, 2410.0, 2421.0, 2438.0],
+            "low": [2400.0, 2410.0, 2421.0, 2438.0],
+            "close": [2400.0, 2410.0, 2421.0, 2438.0],
+            "volume": [10.0, 10.0, 10.0, 10.0],
+            "adj_factor": [0.986054] * 4, "price_scale": [1.0] * 4,
+            "trading_day": pd.to_datetime(days)}, index=pd.to_datetime(days))
+        # 天勤实时主连：同一根 12-14 已是新合约
+        live = pd.DataFrame({
+            "open": [2404.0], "high": [2404.0], "low": [2404.0],
+            "close": [2404.0], "volume": [10.0]},
+            index=pd.to_datetime(["2026-12-14"]))
+        rec = pd.DataFrame({
+            "switch_date": pd.to_datetime(["2026-12-15"]),
+            "old_tq": ["DCE.zz2701"], "new_tq": ["DCE.zz2703"],
+            "old_ts": ["ZZ2701.DCE"], "new_ts": ["ZZ2703.DCE"],
+            "ratio": [0.986054]})
+        orig_connect = S.connect
+        orig_between = frame_build.switch_between
+        S.connect = lambda *a, **k: _Wrap()
+        frame_build.switch_between = lambda *a, **k: True
+        try:
+            got = frame_build.merge_for_signal(
+                base, live, "ZZ", "DCE", "1d", rec=rec)
+        finally:
+            S.connect = orig_connect
+            frame_build.switch_between = orig_between
+            con.close()
+        c11 = float(got["close"].loc["2026-12-11"])
+        c14 = float(got["close"].loc["2026-12-14"])
+        if abs(c11 - 2383.0) > 0.05 or abs(c14 - 2404.0) > 1e-6:
+            raise RuntimeError(
+                f"尾巴相等的提前换月合并价不对：12-11 {c11:.2f}、"
+                f"12-14 {c14:.2f}（应 2383 / 2404）")
+        if got.attrs.get("roll_space") != "DCE.zz2703":
+            raise RuntimeError(
+                f"价格空间合约应为新合约，得到 {got.attrs.get('roll_space')}")
+        return "库尾同一根旧合约 2438 / 实时新合约 2404 → 折成 2404，空间=zz2703"
+
+    check("实时主连提前换月：库尾同一根也要折", _live_early_roll_same_tail)
+
     def _dedup_switch_records():
         """重复换月记录（同合约对比率写相邻两天）必须去掉，且幂等。
 
@@ -14895,16 +15123,17 @@ def _run() -> tuple[bool, list[str]]:
                 _bad.append("17:00 那条没跑期货衍生（期限结构 / IV 会断）")
             if not _day.get("wait_today"):
                 _bad.append("17:00 那条没等 Tushare 发布当日日线（会停在 T-1）")
-            # 17:45 口径：Tushare 只补期货，美股走东方财富（`us_daily` 只有
-            # 5 次/天，17:30 那轮连续 3 个标的全挂在超频上）。
+            # 2026-12-17 口径：定时下载只保留 Tushare 期货日线 + 期货衍生，
+            # 美股更新（Tushare / 东方财富两个源）全部删除。
             if (_day.get("markets") or []) != ["cn"]:
                 _bad.append(f"17:00 那条的市场是 {_day.get('markets')}（应只有 cn）")
-            if "us_em" not in (_day.get("chain") or []):
-                _bad.append(f"17:00 那条的链是 {_day.get('chain')}（缺 us_em：美股没人补）")
-            if ((_day.get("sources") or {}).get("us")) != "eastmoney":
-                _bad.append(f"美股源不是东方财富：{_day.get('sources')}")
-            if 'if step == "us_em"' not in _insp.getsource(type(dp)._auto_advance):
-                _bad.append("`_auto_advance` 没处理 us_em")
+            if (_day.get("chain") or []):
+                _bad.append(f"17:00 那条的链不该再有美股：{_day.get('chain')}")
+            if (_day.get("sources") or {}).get("us"):
+                _bad.append(f"17:00 那条还在配美股源：{_day.get('sources')}")
+            if 'us_em' in _insp.getsource(type(dp)._auto_advance) or \
+                    'us_em' in _insp.getsource(type(dp)._auto_jobs):
+                _bad.append("定时链里还留着 us_em（美股）步骤")
             if "self._auto_src.get(mk)" not in _insp.getsource(
                     type(dp)._start_auto_next):
                 _bad.append("起市场那步没按 `_auto_src` 取源（美股会被推回 Tushare）")
@@ -16139,7 +16368,7 @@ def _run() -> tuple[bool, list[str]]:
             raise RuntimeError(
                 f"每日定时日程不对（{auto_jobs_info}）：应该是 aux / daily / macro "
                 "三条；15:30 那条只补天勤（链只有 tq），17:00 那条跑期货日线 + 衍生"
-                "（aux / wait_today），美股走东方财富（链上的 us_em）—— 少了任何一个"
+                "（aux / wait_today，Tushare 期货），不再更新美股 —— 少了任何一个"
                 "都是静默的：切换表没人刷、衍生整列无数据、库尾停在 T-1"
             )
         if not switch_src_ok:

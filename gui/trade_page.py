@@ -413,6 +413,9 @@ def _close_eq_tip(row: dict) -> str:
     base = float(row.get("close_equity") or 0.0)
     bal = float(row.get("balance") or 0.0)
     lines = [f"基准来源：{_CLOSE_SRC_LABEL.get(src, src)}"]
+    if row.get("close_frozen"):
+        lines.append("  本交易日已定格：盘中不再重算（柜台昨结算价会变，"
+                     "基准不该跟着变）。")
     adj = row.get("close_adj")
     if src == "pos_close" and adj is not None:
         lines.append(f"  昨收→昨结算的价差补偿：{float(adj):+,.2f}")
@@ -854,6 +857,17 @@ class TradePage(QWidget):
         self._conn_phase = ""
         self._conn_phase_text = ""
         self._sig: dict[str, object] = {}     # 每张表上次画的内容，没变就不重画
+        # 🔴 昨收盘权益的**日级缓存**（2026-12-22 用户）：这个数定义上就是
+        # 「上一个交易日收盘那一刻的权益」，一个交易日里必须是常量。但
+        # CTP / 融航柜台给的「昨结算价」盘中会随行情变（代码注释在
+        # _settle_eq_tip 里也记着），而账户表 0.4 秒刷一拍、每拍都重算基准，
+        # 于是它跟着权益一起跳。这里算准一次就定住，跨交易日自动失效。
+        # 结构：{账户名: {"day": 交易日, "base": 基准, "src": 来源,
+        #               "adj": 价差补偿, "px_src": 昨收来源}}
+        self._close_eq_cache: dict[str, dict] = {}
+        # 昨结算价也按 (合约, 交易日) 定住：柜台盘中回包会变，第一次读到的
+        # 才是昨天结算那一版（后面是它自己按最新价重算的动态值）。
+        self._prev_settle_cache: dict[tuple, float] = {}
         self._accounts: list[AccountSpec] = tqlive.load_accounts()
         # 下单面板要不要按「股票口径」显示（股数 / 只有买卖 / 没有平今）。
         # 判据是**勾选的账户**：全是股票账户才算，混着连的时候按期货走 ——
@@ -2690,6 +2704,13 @@ class TradePage(QWidget):
 
         一个交易日里「昨日收盘价 / 昨日结算价」是常量，所以这个基准在盘中不会
         漂 —— 它只是取代了 `pre_balance`，不引入新的日内噪声。
+
+        🔴 2026-12-22 修正：上面那句「不会漂」在 CTP / 融航上不成立 ——
+        这两家柜台盘中会把持仓的「昨结算价」换成按最新价重算的动态值，而
+        账户表 0.4 秒刷一拍、每拍都重算，于是基准真的跟着权益跳了。现在
+        基准按 (账户, 交易日) 定格：算准一次就记进 `_close_eq_cache`，同一天
+        后续只更新「最新权益 / 当日盈亏」，跨交易日自动失效。柜台今日盈亏
+        或持仓明细还没到齐时不定格，等数据齐了再算。
         """
         book = closeeq.load()
         dirty = False
@@ -2699,6 +2720,29 @@ class TradePage(QWidget):
             eq = float(r.get("balance") or 0.0)
             # ① 昨日收盘权益（= 最新权益 − 柜台今日盈亏）
             today_pnl = r.get("counter_today_pnl")
+
+            # 🔴 当日定格（2026-12-22 用户）：CTP / 融航柜台回的「昨结算价」
+            # 盘中会变，每 0.4 秒重算基准会让它跟着权益一起跳 —— 而它定义上
+            # 就是常量。命中缓存时只更新最新权益 / 当日盈亏，基准原样复用
+            # 第一次算出来的值。要求「柜台今日盈亏 + 持仓明细」都到齐才定格，
+            # 免得刚连上还没拉完持仓就把一个不完整的基准钉住一整天。
+            hit = self._close_eq_cache.get(name)
+            if (hit and hit.get("day") == today
+                    and float(hit.get("base") or 0.0) > 0
+                    and today_pnl is not None
+                    and (detail or {}).get(name) is not None):
+                base = float(hit["base"])
+                r["close_equity"] = base
+                r["close_src"] = hit.get("src") or "derive"
+                r["close_adj"] = hit.get("adj")
+                r["close_px_src"] = hit.get("px_src") or ""
+                r["close_frozen"] = True
+                r["day_profit"] = closeeq.day_profit(eq, base)
+                r["settle_equity"] = float(r.get("pre_balance_equity") or 0.0)
+                r["settle_pnl"] = (eq - r["settle_equity"]
+                                   if eq > 0 and r["settle_equity"] > 0 else None)
+                continue
+
             base = closeeq.prior_close_equity(
                 eq, today_pnl, r.get("pre_balance_equity") or 0.0)
             # 没今日盈亏时 `prior_close_equity` 退回了柜台昨结算 —— 来源要标对，
@@ -2719,6 +2763,14 @@ class TradePage(QWidget):
             # variety=品指数兜底（差一个基差），tooltip 里要说给用户听
             r["close_px_src"] = getattr(self, "_px_src", "") if adj else ""
             r["day_profit"] = closeeq.day_profit(eq, base)
+            # 定格：基准算准了、柜台今日盈亏和持仓明细都到齐，就记这一天唯一
+            # 的一份。后面每一拍都直接复用，不再被柜台变化的昨结算价带跑。
+            if (base > 0 and today_pnl is not None
+                    and (detail or {}).get(name) is not None):
+                self._close_eq_cache[name] = {
+                    "day": today, "base": base, "src": src, "adj": adj,
+                    "px_src": r.get("close_px_src") or "",
+                }
             # 🔴 参考口径（2026-12-11 用户要求）：不推导、直接用柜台昨结算。
             # 这两个字段只给界面显示 / 合计用，**不参与任何决策**（不进 `_sum`
             # 的 day_profit、不影响策略、不落盘）—— 它就是一个对账用的旁证。
@@ -2755,6 +2807,16 @@ class TradePage(QWidget):
             # 直接拿 None 去比 `not mult` 会成立，整户就被判成「算不出来」了
             mult = _num(p.get("mult"), 0.0) or 0.0
             prev_settle = _num(p.get("prev_settle"), 0.0) or 0.0
+            # 🔴 昨结算价定格（2026-12-22 用户）：CTP / 融航盘中会把这个字段
+            # 换成按最新价重算的动态值，而「昨结算」在一天里本该是常量。
+            # 同一 (合约, 交易日) 只认第一次读到的那一版。
+            if prev_settle > 0:
+                pkey = (sym, day)
+                got_settle = self._prev_settle_cache.get(pkey)
+                if got_settle is None:
+                    self._prev_settle_cache[pkey] = prev_settle
+                else:
+                    prev_settle = got_settle
             today_long = int(p.get("pos_long_today") or 0)
             today_short = int(p.get("pos_short_today") or 0)
             his = (int(p.get("pos_long") or 0) - today_long

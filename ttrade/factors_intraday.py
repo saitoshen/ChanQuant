@@ -284,6 +284,61 @@ def f_first_hour(df: pd.DataFrame) -> pd.Series:
     return _window_ret(df, "09:00", "10:00")
 
 
+# ---- 时段 · 有方向版 ----------------------------------------------------
+# 上面三个时段因子给的是「那半小时自己涨了多少」，不带方向：无论当时价格在
+# 当日开盘之上还是之下，只要窗口里涨了就是正。这里按用户要求另做一组：
+# 时段内每根 bar 拿**当前价和当日开盘价**比，高于开盘给 +1、低于给 -1，
+# 等于把「这个时段里价格站在开盘的哪一侧」直接编码成方向。时段外给 0
+# （不是 NaN）：截面打分时 0 = 这段时段没表态，不缺值也不误判方向。
+def _session_dir(df: pd.DataFrame, t0: str, t1: str) -> pd.Series:
+    """时段内实时方向：sign(当前 bar 收盘 − 当日开盘)，时段外 0。
+
+    和 `_window_ret` 的区别：那个是「窗口走完才出值、之后整段铺同一个数」，
+    这个是「时段内每根 bar 实时给方向」。两者都只用当前 bar 及之前的信息：
+    当日开盘是交易日第一根 bar 的 open，当前 close 是这根 bar 自己的收盘，
+    没有任何前视。
+
+    「当日开盘」沿用 `_day()` 的交易日口径，有夜盘的品种取夜盘 21:00 那根
+    （夜盘归次日），和 `intraday_mom` / `open_range_break` 完全一致。
+
+    时段外用 0 填（不是 NaN）：不在该时段就是「没表态」，截面打分里既不缺值
+    也不误导方向。日线上这类因子没有意义，整列仍是 NaN（`_intraday` 门禁）。
+    价格恰好等于开盘也是 0；缺价（NaN）保持 NaN，不会被当成方向。
+    """
+    if not _intraday(df):
+        return _nan(df)
+    g = _day(df)
+    idx = pd.DatetimeIndex(df.index)
+    dur = _bar_dur(df)
+    start_at = pd.Timedelta(hours=int(t0[:2]), minutes=int(t0[3:]))
+    end_at = pd.Timedelta(hours=int(t1[:2]), minutes=int(t1[3:]))
+    base = pd.DatetimeIndex(g).normalize()
+    if t0 >= "20:00":                      # 夜盘挂在交易日的前一天晚上
+        base = base - pd.Timedelta(days=1)
+    bar_end = idx + dur
+    in_window = (bar_end > base + start_at) & (bar_end <= base + end_at)
+    c = pd.to_numeric(df["close"], errors="coerce")
+    o0 = pd.to_numeric(df["open"], errors="coerce").groupby(g).transform("first")
+    direction = np.sign(c - o0)
+    # 缺价保持 NaN；有价但不在时段内给 0
+    return direction.where(c.notna() & o0.notna()).where(in_window, 0.0)
+
+
+def f_trend_window_dir(df: pd.DataFrame) -> pd.Series:
+    """活跃时段方向：09:45–10:15 内 +1/-1，其余 bar 为 0。"""
+    return _session_dir(df, "09:45", "10:15")
+
+
+def f_quiet_window_dir(df: pd.DataFrame) -> pd.Series:
+    """非活跃时段方向：13:30–14:00 内 +1/-1，其余 bar 为 0。"""
+    return _session_dir(df, "13:30", "14:00")
+
+
+def f_first_hour_dir(df: pd.DataFrame) -> pd.Series:
+    """开盘首小时方向：09:00–10:00 内 +1/-1，其余 bar 为 0。"""
+    return _session_dir(df, "09:00", "10:00")
+
+
 def f_night_ret(df: pd.DataFrame) -> pd.Series:
     """夜盘收益：21:00–23:00。外盘驱动的时段，和日盘是两拨资金。"""
     return _window_ret(df, "21:00", "23:00")
@@ -326,6 +381,15 @@ def register_into(FACTORS, FactorSpec) -> int:
          "午后最清淡的半小时，取负：清淡时段的推动多半过度反应。", -1),
         ("first_hour", "开盘首小时", f_first_hour, "时段",
          "09:00-10:00 收益，隔夜信息的消化窗口。"),
+        # 有方向版：时段内每根 bar 拿现价和当日开盘比，高于 +1、低于 -1，
+        # 时段外 0。和上面三个「时段收益」是两套东西：那三个量的是窗口涨了多少，
+        # 这三个量的是价格站在当日开盘的哪一侧，方向由比较直接给出。
+        ("trend_window_dir", "活跃时段方向", f_trend_window_dir, "时段",
+         "09:45-10:15 内 sign(现价 − 当日开盘)：高于开盘 +1、低于 -1，时段外 0。"),
+        ("quiet_window_dir", "非活跃时段方向", f_quiet_window_dir, "时段",
+         "13:30-14:00 内 sign(现价 − 当日开盘)：高于开盘 +1、低于 -1，时段外 0。"),
+        ("first_hour_dir", "开盘首小时方向", f_first_hour_dir, "时段",
+         "09:00-10:00 内 sign(现价 − 当日开盘)：高于开盘 +1、低于 -1，时段外 0。"),
         ("night_ret", "夜盘时段 21:00-23:00", f_night_ret, "时段",
          "外盘驱动的时段，与日盘是两拨资金。"),
         ("session_spread", "日夜盘强弱差", f_session_spread, "时段",
