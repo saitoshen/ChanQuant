@@ -914,6 +914,8 @@ class LivePredictor:
         # 当前这根 bar 上折好的窗口（bar 根数）。`self.cfg` 始终是**交易日**口径
         # （它要和产物摘要比、要和回测配置比），算的时候用这份，见 `_score_of`
         self._bcfg = None
+        from ttrade.factor_incremental import FeatureCache
+        self._feature_cache = FeatureCache()
 
     # ---- 状态机 ----
 
@@ -1152,8 +1154,15 @@ class LivePredictor:
         # 「同一段历史的窗口」在实盘里慢慢漂
         bcfg = _bound(self.cfg, df.index)
         self._bcfg = bcfg
-        fmat = F.factor_frame(df, self.keys, window=bcfg.window,
-                              method=self.cfg.method)
+        try:
+            fmat = self._feature_cache.compute(df, self.keys, window=bcfg.window,
+                                               method=self.cfg.method)
+        except Exception:
+            # A cache failure must not prevent the original feature calculation.
+            from ttrade.factor_incremental import FeatureCache
+            self._feature_cache = FeatureCache()
+            fmat = F.factor_frame(df, self.keys, window=bcfg.window,
+                                  method=self.cfg.method)
         if fmat.empty:
             raise ValueError("因子矩阵算不出来")
         X = fmat.to_numpy(dtype=float)

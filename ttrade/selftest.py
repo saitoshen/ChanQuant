@@ -15580,17 +15580,18 @@ def _run() -> tuple[bool, list[str]]:
                 _i_aux = -1
             # 🔴 2026-11-24：天勤那一支不再自己 `TqApi(...)`，改成到 `hubreg`
             # 借会话（一个天勤账户在整个系统只能有一条会话）。文案跟着换 ——
-            # 这里盯的是「体检在前、连账户在后、天勤分支在柜台分支之前」，
-            # 不是某个具体的构造调用
-            _i_api = _conn.find('hubreg.acquire("tq"')
+            # 策略启动只允许复用账户页 / 交易页已登录会话；显式接入也不能
+            # 由策略页偷偷登录。柜台 BrokerApi 只允许拿现有 hub。
+            _i_api = _conn.find('hubreg.peek(backend, self.spec)')
             _i_broker = _conn.find("self._broker_api(backend)")
-            # 2026-11-20 起账户只是**最后一步**：行情先起，衍生数据次之，账户最后。
-            # 顺序错了就退回「账户连不上 ⇒ 策略不跑」的老样子
+            # 行情和信号照常启动；账户连接只在有已登录 hub 时绑定。
             _i_feed = _src.find("self.feed = MarketFeed.get()")
-            _i_acct = _src.find("self._connect_account()")
+            _i_acct = _src.find("self._connect_account(existing_only=True)")
             _order = (_i_guard >= 0 and _i_aux > 0 and _i_api > 0
                       and _i_feed > 0 and _i_acct > _i_feed
-                      and _i_aux < _i_acct and _i_guard < _i_api)
+                      and _i_aux < _i_acct and _i_guard < _i_api
+                      and "hubreg.retain(hub)" in _conn
+                      and "hubreg.is_reusable(hub)" in _conn)
             acct_ok = (acct_ok
                        and require_live_account(_tq) is None
                        and require_live_account(_ctp) is None
@@ -16677,6 +16678,22 @@ def _run() -> tuple[bool, list[str]]:
             if not hasattr(fd, "cb_wunit"):
                 raise RuntimeError("组合页设置框没有「窗口单位」")
             wunit_ok = (fd.cb_wunit.currentData() == "day")
+            # 旧策略只改其他参数时，确认对话框也必须保留原来的根数口径。
+            for _family in ("factor", "cross"):
+                _legacy = _St3.StrategyConfig(
+                    symbol=sym0, exchange=ex0, period="5m", family=_family,
+                    factor_mode="single", factor_keys=["mom_60"],
+                    factor_cfg={"window": 252}, cross_mode="select",
+                    timing_family="factor", timing_factor_cfg={"window": 252})
+                _dlg = _ED(_legacy, [], universe=None)
+                _box = _dlg.cb_wunit if _family == "factor" else _dlg.cb_twunit
+                wunit_ok = wunit_ok and _box.currentData() == "bar"
+                _dlg.apply_to(_legacy)
+                _saved = (_legacy.factor_cfg if _family == "factor"
+                          else _legacy.timing_factor_cfg)
+                wunit_ok = (wunit_ok and _saved.get("window_unit") == "bar"
+                            and _saved.get("window") == 252)
+                _dlg.deleteLater()
             fdn = _ED(fpc, [], universe=None)
             fdn.cb_wunit.setCurrentIndex(fdn.cb_wunit.findData("day"))
             _w2 = _St3.StrategyConfig(

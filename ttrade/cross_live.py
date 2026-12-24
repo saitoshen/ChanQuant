@@ -316,7 +316,8 @@ class CrossLive:
     #: 截面 ML 实盘预测器（离线产物，只预测不训练）。由 `PortfolioRunner`
     #: 在启用时挂上；单因子 / 多因子策略这里是 None。
     ml: object | None = None
-    ml_note: str = ""            # 模型新鲜度提示（旧了就写进调仓日志）
+    ml_note: str = ""
+    score_cache: object = field(default=None, repr=False)            # 模型新鲜度提示（旧了就写进调仓日志）
 
     # ------------------------------------------------------------ 行情
 
@@ -399,6 +400,11 @@ class CrossLive:
         finally:
             self.cost = time.time() - t0
             self.n_calc += 1
+            from ttrade import live_profile
+            live_profile.emit("cross_run", sid=str(getattr(self.cfg, "sid", "")),
+                              total_ms=round(self.cost * 1000, 1),
+                              rebalance_row=self.row, calculations=self.n_calc,
+                              cache_stats=dict(self.score_cache.stats) if self.score_cache else {})
         self.note = note
         return w, note
 
@@ -409,6 +415,9 @@ class CrossLive:
         src = step1_frames if (ccfg.step1_period and step1_frames) else frames
         src2 = step2_frames if (ccfg.step2_period and step2_frames) else frames
         fcfg = CX._factor_cfg(ccfg)
+        if self.score_cache is None:
+            from ttrade.cross_incremental import CrossScoreCache
+            self.score_cache = CrossScoreCache()
         self.ml_note = ""
         if str(ccfg.factor_mode or "") == "ml":
             # ML 走离线产物：实盘只重算因子 + predict，绝不在调仓那一刻
@@ -416,7 +425,7 @@ class CrossLive:
             if self.ml is None:
                 return None, "截面 ML 没挂训练产物（在组合页点「训练模型」后重启）"
             try:
-                score_src = self.ml.predict(src2)
+                score_src = self.ml.predict(src2, incremental=self.score_cache)
             except Exception as exc:                  # noqa: BLE001
                 return None, f"截面 ML 预测失败：{type(exc).__name__}: {exc}"
             age = float(getattr(self.ml, "age_days", 0.0) or 0.0)
@@ -428,7 +437,8 @@ class CrossLive:
                     src2, list(ccfg.factor_keys or []), ccfg.factor_reverse,
                     mode=ccfg.factor_mode or "multi", fcfg=fcfg,
                     label_mode=ccfg.label_mode, factor_extra=factor_extra,
-                    base_period=(ccfg.step2_period or ccfg.period))
+                    base_period=(ccfg.step2_period or ccfg.period),
+                    incremental=self.score_cache)
             except Exception as exc:                  # noqa: BLE001
                 return None, f"截面分数算不出来：{exc}"
         if score_src is None or score_src.empty:
@@ -439,7 +449,8 @@ class CrossLive:
             try:
                 pool_src = CX.score_panel(src, list(ccfg.pool_keys),
                                           ccfg.pool_reverse, mode=ccfg.pool_mode,
-                                          fcfg=fcfg, label_mode=ccfg.label_mode)
+                                          fcfg=fcfg, label_mode=ccfg.label_mode,
+                                          incremental=self.score_cache, cache_key="pool")
             except Exception as exc:                  # noqa: BLE001
                 return None, f"第一步选品种失败：{exc}"
             if src2 is not src:
@@ -482,12 +493,12 @@ class CrossLive:
         # `frames` 的最后一根在 `_cross_frames` 里已经用 `tail_is_live` 剔掉活
         # bar；再明确锁到调仓行 row，保证只用「调仓日那根已收完的 K 线」，不会
         # 用到它之后的任何行情（这正是用户要的「截断到上一根，不用当根」）。
-        vol = (CX.vol_panel(frames, score.index).iloc[[row]]
+        vol = (CX.vol_panel(frames, score.index, self.score_cache).iloc[[row]]
                if str(ccfg.weight or "") == "risk" else None)
         try:
             if str(ccfg.mode or "hedge") == "select":
                 got = CX._select_weights(frames, last, ccfg, vol, step=1,
-                                         timing_extra=timing_extra)
+                                         timing_extra=timing_extra, incremental=self.score_cache)
             else:
                 got = CX._hedge_weights(last, ccfg, vol, step=1)
         except Exception as exc:                      # noqa: BLE001

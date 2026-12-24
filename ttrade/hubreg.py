@@ -206,6 +206,11 @@ def peek(kind: str, spec):
         return slot["hub"] if slot else None
 
 
+def is_reusable(hub) -> bool:
+    """公开检查已登记会话是否可复用，避免调用方启动失效会话。"""
+    return _reusable(hub)
+
+
 def refs(hub) -> int:
     with _LOCK:
         for slot in _REG.values():

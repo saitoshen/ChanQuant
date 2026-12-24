@@ -79,7 +79,7 @@ import numpy as np
 from ttrade import cross_live
 from ttrade import cross_ml
 from ttrade import factor_strategy as fstrat
-from ttrade import ml_artifact
+from ttrade import ml_artifact, live_profile, roll_cache
 from ttrade import replay
 from ttrade import (barclock, daylimit, hubreg, live_data, orderbook,
                     positionbook, topup, tqdata, tqstore)
@@ -525,7 +525,7 @@ def _contract_factors(rec) -> dict:
         return {}
 
 
-def _roll_scale_rec(rec, src, dst, ref_day=None) -> float:
+def _roll_scale_rec(rec, src, dst, ref_day=None, factors=None) -> float:
     """`src` 合约价格空间 → `dst` 合约空间的比例（乘数）。
 
     直接取 `adj_factor_series` 的累计因子作比：`factor(src) / factor(dst)`。
@@ -547,7 +547,7 @@ def _roll_scale_rec(rec, src, dst, ref_day=None) -> float:
     s, t = _contract_year_code(src, ref), _contract_year_code(dst, ref)
     if not s or not t or s == t:
         return 1.0
-    m = _contract_factors(rec)
+    m = _contract_factors(rec) if factors is None else factors
     a, b = m.get(s), m.get(t)
     if a is None:
         return 1.0
@@ -1083,6 +1083,8 @@ class SlotState:
     # `based_target` 还是老仓时**不能**把它重新捡回来：那等于把刚下的平仓
     # 单撤掉，止损白打了。平仓单发出去（`based_target` 归零）之后自动清掉
     ib_exit_pending: bool = False
+    factor_signal_cache: fstrat.FactorSignalCache | None = field(default=None, repr=False)
+    ib_rule_cache: object = field(default=None, repr=False)
     # 🔴 `theo_live_qty` 已删除（2026-11-28）：它和 `target` 在 K 线内那族上
     # 永远同时被写成同一个数（入场 ±手数、出场 0），留两份只会再一次分叉。
     # 「盘中触发后理论仓立刻变成对应方向/手数」这条口径现在直接由 target 承担。
@@ -1544,6 +1546,7 @@ class PortfolioRunner:
         self._xextra: dict[str, tuple[object, dict]] = {}
         # 机器学习实盘的信号缓存（后台线程，见 `MlSignals`）
         self._diag = LiveLog()
+        self._profile_enabled = live_profile.enabled()
         self._ml = MlSignals(log=self._log, diag=self._diag)
         # 机器学习「只预测」快路径的预测器缓存：槽位键 -> ("ok", 预测器) 或
         # ("miss", None, 试过的时刻)。见 `_predictor_for`
@@ -1615,6 +1618,7 @@ class PortfolioRunner:
         # 算信号用的前复权基准，(品种_交易所@周期) -> qfq 历史。实盘必须和回测
         # 同一份复权口径（见 `_signal_frame`）。主连换月时失效重载。
         self._qfq_base: dict[str, pd.DataFrame] = {}
+        self._live_frame_prefix = {}
         # 读 `_qfq_base` 那一刻库文件的 mtime。**库变了就整份重读** —— 用户
         # 「数据管理」补完历史，实盘不该还要重启一次才用上新数据；而补库往往
         # 只是覆盖了库尾的几根（行数不变），靠「库尾比手上这份新」是判不出来的
@@ -1818,10 +1822,15 @@ class PortfolioRunner:
         # 改后台：策略先用本地快照算信号，补齐了下一根 bar 自然用新值。
         threading.Thread(target=self._aux_bg, daemon=True,
                          name="aux-warm").start()
-        # 账户是**最后一步**：绑了才连，连不上只记一条，策略照跑
+        # 策略加载阶段绝不创建账户连接。这里只借用账户页 / 交易页已经显式
+        # 登录并登记的会话；没有现成会话就只运行信号，等待 attach_account。
         if self.spec is not None:
             try:
-                self._connect_account()
+                if not self._connect_account(existing_only=True):
+                    note = (f"账户未连接：{self.spec.label()}；策略只算信号，"
+                            "请在账户透视或交易页登录后刷新/接入")
+                    self._log(note)
+                    self._diagw("ACC", note)
             except Exception as exc:  # noqa: BLE001
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 self._log(f"账户未接入：{self.last_error}（策略继续运行，不下单）")
@@ -1847,12 +1856,19 @@ class PortfolioRunner:
         finally:
             _AUX_LOCK.release()
 
-    def _connect_account(self) -> None:
-        """连账户。**只做交易那部分** —— 行情早已由 `self.feed` 提供。"""
+    def _connect_account(self, *, existing_only: bool = False) -> bool:
+        """绑定已登录账户；策略启动只复用，显式接入可按页面操作连接。"""
         # 先体检账户：配错的（缺账号密码、柜台+A股）到下面连的时候才炸，而那时候
         # `_ensure_aux()` 已经补了几分钟数据。理由见 `require_live_account()`
         require_live_account(self.spec)
         backend = getattr(self.spec, "backend", "tq")
+
+        if existing_only:
+            hub = hubreg.peek(backend, self.spec)
+            if hub is None or not hubreg.is_reusable(hub):
+                return False
+        else:
+            hub = None
 
         if backend == "tq":
             from ttrade.tqlive import LiveHub
@@ -1867,7 +1883,8 @@ class PortfolioRunner:
             # `get_position` / `get_order` / `insert_order` / `cancel_order`
             # 这几个 `TqApi` 同名方法，所以下面的代码一行都不用改。
             # `start()` 是幂等的：借到别人已经登好的会话时立刻返回，不会二次登录。
-            hub = hubreg.acquire("tq", [self.spec], lambda: LiveHub([self.spec]))
+            if hub is None:
+                hub = hubreg.acquire("tq", [self.spec], lambda: LiveHub([self.spec]))
             try:
                 hub.start()
             except Exception:
@@ -1879,7 +1896,18 @@ class PortfolioRunner:
             self.api = hub
             self._shared_tq = hubreg.refs(hub) > 1
         else:
-            self.api = self._broker_api(backend)
+            if hub is None:
+                self.api = self._broker_api(backend)
+            else:
+                from ttrade.broker_api import BrokerApi
+                hubreg.retain(hub)
+                try:
+                    self.api = BrokerApi(self.spec, feed=backend, log=self._log, hub=hub)
+                    self.api.start()
+                except Exception:
+                    if hubreg.release(hub):
+                        hub.close()
+                    raise
         self._pos = self.api.get_position()
         self._orders = self.api.get_order()
         if backend == "tq":
@@ -1896,6 +1924,7 @@ class PortfolioRunner:
                     + (self.spec.label() if self.spec is not None else "（未命名）"))
         self._detached_by_user = False
         self._sweep_orders()
+        return True
 
     #: 并行预读历史用几条线程。DuckDB 读是并发的，但盘是单块 SSD —— 4 条足够，
     #: 再多只会互相抢页缓存（实测 8 条和 4 条几乎一样）。
@@ -2013,7 +2042,8 @@ class PortfolioRunner:
         self.limit = daylimit.DayLimit(spec.label() if spec is not None
                                        else "未接账户")
         try:
-            self._connect_account()
+            if not self._connect_account(existing_only=True):
+                raise RuntimeError("账户尚未在账户透视和交易页登录；策略保持只算信号")
             return True
         except Exception as exc:  # noqa: BLE001
             self.last_error = f"{type(exc).__name__}: {exc}"
@@ -2777,6 +2807,25 @@ class PortfolioRunner:
         """每轮 wait_update 之后调一次：刷信号、调仓、追单。"""
         if self.feed is None:
             return
+        # 同一轮里，同品种/周期的多条策略共享相同的行情帧构建结果。
+        # 缓存仅活过这一轮，避免改变数据更新与复权失效语义。
+        self._tick_frame_cache = {}
+        self._tick_aux_cache = {}
+        self._tick_filter_cache = {}
+        profile_on = getattr(self, "_profile_enabled", False)
+        if profile_on:
+            if not getattr(self, "_profile_started", False):
+                self._profile_started = True
+                live_profile.emit("session", runner=id(self), pid=os.getpid())
+            now = time.monotonic()
+            if now - getattr(self, "_profile_status_at", 0.0) >= 15:
+                self._profile_status_at = now
+                slots = [s for s in self._slots.values() if s.running]
+                feeds = [self._klines.get(self._skey(s.cfg)) for s in slots]
+                live_profile.emit("status", runner=id(self), running=len(slots),
+                                  based=sum(bool(s.based) for s in slots),
+                                  waiting=sum(bool(s.due_since) for s in slots),
+                                  no_feed=sum(k is None or len(k) == 0 for k in feeds))
         # 每轮重置补库额度：几十个槽位同时重试 DuckDB 会拖住整个 worker，
         # 而补库本身只是「锦上添花」，不该抢下单的时间（2026-11-30）
         self._topup_left = TOPUP_PER_TICK
@@ -2822,6 +2871,12 @@ class PortfolioRunner:
                 continue
             try:
                 before = st.last_bar
+                _diag_on = profile_on
+                _was_based = st.based
+                st._profile_details = {}
+                _queued_at = getattr(st, "due_since", 0.0)
+                _queue_ms = (max(0.0, time.monotonic() - _queued_at) * 1000.0
+                             if _diag_on and _queued_at else 0.0)
                 # 订阅**不受**时段限制（在 `_refresh_signal` 里先订再判）：
                 # 策略可能是在午休、收盘之后启动的，那一刻也得把 K 线订上，
                 # 否则开盘时手上没有底料
@@ -2832,7 +2887,12 @@ class PortfolioRunner:
                 # 记下算之前那个「理论仓」，算完比一次 ⇒ 今天开/平过没有
                 # （纯理论：target 只由加载数据算出来，不读任何发单流水）
                 _prev_tgt = int(getattr(st, "target", 0) or 0)
+                st._profile_frame_ms = 0.0
+                st._profile_signal_ms = 0.0
+                st._profile_post_ms = 0.0
+                _frame_t0 = time.monotonic()
                 self._refresh_signal(st)
+                _refresh_ms = (time.monotonic() - _frame_t0) * 1000.0
                 if st.based:
                     # `st.based` 为假的加载首轮跳过：那一下 target 是从 0 摆成
                     # 「回测末态」，不是今天的交易
@@ -2845,6 +2905,28 @@ class PortfolioRunner:
                     self._seed_theo(st)
                 cost = time.monotonic() - t0
                 new_bar = st.last_bar != before
+                if _diag_on and (new_bar or cost >= 0.25 or st.error):
+                    _kl = self._klines.get(self._skey(st.cfg))
+                    _bar_dt = (int(_kl["datetime"].iloc[-1])
+                               if _kl is not None and len(_kl) else 0)
+                    fc = getattr(st, "factor_signal_cache", None)
+                    from ttrade.factor_incremental import cache_stats
+                    live_profile.emit(
+                        "run", runner=id(self), sid=st.cfg.sid, strategy=st.title(),
+                        symbol=st.cfg.key(), period=st.cfg.period, bar=_bar_dt,
+                        phase="update" if _was_based else "seed",
+                        queue_ms=round(_queue_ms, 1),
+                        frame_ms=round(st._profile_frame_ms, 1),
+                        strategy_ms=round(st._profile_signal_ms, 1),
+                        refresh_other_ms=round(max(0., _refresh_ms - st._profile_frame_ms
+                                                   - st._profile_signal_ms), 1),
+                        total_ms=round(cost * 1000, 1), bars=len(_kl) if _kl is not None else 0,
+                        based=bool(st.based), frame_ok=bool(st.frame_ok),
+                        signal=st.signal, target=st.target, error=st.error,
+                        reused=getattr(fc, "reused", 0),
+                        held_bars=getattr(fc, "held_bars", 0),
+                        factor_cache=cache_stats(getattr(fc, "raw_cache", None)),
+                        details=getattr(st, "_profile_details", {}))
                 if new_bar:
                     # 只有真换了 bar 才算「重算」：同 bar 的快检只是看一眼行情，
                     # 不该让它占掉慢策略的预算（否则一堆没来行情的策略就能把
@@ -2884,6 +2966,10 @@ class PortfolioRunner:
             except Exception as exc:  # noqa: BLE001
                 st.error = f"{type(exc).__name__}: {exc}"
                 st.running = False
+                if profile_on:
+                    live_profile.emit("error", runner=id(self), sid=st.cfg.sid,
+                                      strategy=st.title(), error=st.error,
+                                      elapsed_ms=round((time.monotonic() - t0) * 1000, 1))
                 self._log(f"{st.title()} 出错停机：{st.error}")
 
         # 对齐发出的单也要追、也要撤。它不属于任何策略，单独走一遍。
@@ -3403,7 +3489,7 @@ class PortfolioRunner:
             got = x.frames.get(k)
             if got is None or got[0] != last:
                 self._sync_underlying(st, key)
-                df = self._signal_frame(st, kl)
+                df = self._signal_frame_cached(st, kl)
                 if df is None or df.empty or not st.frame_ok:
                     # 🔴 **换月不许整篮停**（2026-12-04 用户：截面策略里一个品种换月，
                     # 整条截面就不算了）。截面是一篮子同时刻的横截面，缺一条腿本来
@@ -3853,7 +3939,9 @@ class PortfolioRunner:
             return
         st.last_bar = last
 
-        df = self._signal_frame(st, kl)
+        _prof_t0 = time.monotonic()
+        df = self._signal_frame_cached(st, kl)
+        st._profile_frame_ms = (time.monotonic() - _prof_t0) * 1000.0
         if not st.frame_ok:
             # 🔴 降级帧（没有本地前复权历史 / 库没补上 / 库里有断口）：**这一轮
             # 不算信号、不动目标仓、不写理论值**，等下一轮重读成功再恢复。
@@ -3932,7 +4020,13 @@ class PortfolioRunner:
             if not self._pick_ml_signal(st):
                 return
         else:
-            st.signal = self._signal(st, df)
+            _prof_t0 = time.monotonic()
+            st._filter_frame_token = (id(full), len(df))
+            try:
+                st.signal = self._signal(st, df)
+            finally:
+                st._filter_frame_token = None
+            st._profile_signal_ms = (time.monotonic() - _prof_t0) * 1000.0
         if st.cfg.note != "short":
             st.signal = max(0, st.signal)     # 不允许做空时把空头信号裁掉
         elif getattr(st.cfg, "short_only", False):
@@ -4097,8 +4191,12 @@ class PortfolioRunner:
         「上一根 ATR」这些**已经定型**的量算出来（由 `next_levels` 保证）。
         """
         try:
+            if st.ib_rule_cache is None:
+                from ttrade.rule_incremental import RuleCache
+                st.ib_rule_cache = RuleCache()
             lv = next_levels(full, st.cfg.rule_key, st.cfg.rule_params,
-                             reverse=bool(getattr(st.cfg, "rule_reverse", False)))
+                             reverse=bool(getattr(st.cfg, "rule_reverse", False)),
+                             cache=st.ib_rule_cache)
         except Exception as exc:  # noqa: BLE001
             st.ib_armed = False
             st.last_action = f"算不出 K 线内触发价：{type(exc).__name__}: {exc}"
@@ -4386,6 +4484,7 @@ class PortfolioRunner:
             return                       # 第一次：缓存本来就是空的
         if self._qfq_base:
             self._qfq_base.clear()
+            getattr(self, "_live_frame_prefix", {}).clear()
             self._log("本地行情库有更新，已重读前复权历史（不用重启程序）")
 
     #: 基础行情补数段与库尾的价格容差（相对差）。超了就当「口径对不上」，不补。
@@ -4416,8 +4515,8 @@ class PortfolioRunner:
         （48 手 × 60 × 152 点）。库内 `adj_factor` / `_roll_merge()` / GUI 四个
         入口都按对齐日期算，这里必须同一套口径。
 
-        缓存 5 秒，避免界面每次刷新都开一次 DuckDB；用户补完切换表后 5 秒内
-        一定生效。缓存键带周期：日线和小时线的对齐日期可能不同。
+        同进程共享缓存，按库文件版本失效并定期重读。缓存键带周期，
+        日线和小时线的对齐日期可能不同。
         """
         cfg = getattr(st, "cfg", None)
         sym = str(getattr(cfg, "symbol", "") or "")
@@ -4425,32 +4524,23 @@ class PortfolioRunner:
         period = str(getattr(cfg, "period", "") or "")
         if not sym or not ex:
             return pd.DataFrame()
-        key = (sym, ex, period)
-        cache = getattr(self, "_roll_tbl", None)
-        if cache is None:
-            cache = self._roll_tbl = {}
-        now = time.time()
-        hit = cache.get(key)
-        if hit is not None and now - hit[0] < 5.0:
-            return hit[1]
-        rec = pd.DataFrame()
-        try:
-            from ttrade import tqfetch
-
-            rec = tqfetch.aligned_switch_table(sym, ex, period)
-        except Exception:                    # noqa: BLE001 - 读不到再试原表
-            pass
-        if rec is None or getattr(rec, "empty", True):
-            try:
-                from ttrade import tqstore
-
-                rec = tqstore.load_switch(sym, ex)
-            except Exception:                # noqa: BLE001 - 读不到表不影响老口径
-                rec = pd.DataFrame()
-        if rec is None:
+        key = ("aligned", sym, ex, period)
+        def load():
             rec = pd.DataFrame()
-        cache[key] = (now, rec)
-        return rec
+            try:
+                from ttrade import tqfetch
+
+                rec = tqfetch.aligned_switch_table(sym, ex, period)
+            except Exception:                # noqa: BLE001
+                pass
+            if rec is None or getattr(rec, "empty", True):
+                try:
+                    rec = tqstore.load_switch(sym, ex)
+                except Exception:            # noqa: BLE001
+                    rec = pd.DataFrame()
+            return rec if rec is not None else pd.DataFrame()
+
+        return roll_cache.table(key, load)
 
     def _roll_scale(self, st, src_contract: str, dst_contract: str,
                     day=None) -> float:
@@ -4458,9 +4548,12 @@ class PortfolioRunner:
 
         `day` 只用来把 3 位郑商所代码解析到正确年份（见 `_contract_year_code`）。
         """
+        if not src_contract or not dst_contract or src_contract == dst_contract:
+            return 1.0
         try:
-            return _roll_scale_rec(self._roll_table(st), src_contract, dst_contract,
-                                   ref_day=day)
+            rec = self._roll_table(st)
+            return _roll_scale_rec(rec, src_contract, dst_contract, ref_day=day,
+                                   factors=roll_cache.factors(rec, _contract_factors))
         except Exception:                    # noqa: BLE001 - 显示层兜底
             return 1.0
 
@@ -4491,9 +4584,8 @@ class PortfolioRunner:
     def _switch_between(self, sym: str, ex: str, after) -> bool:
         """`after` 之后（不含）有没有发生过主力换月。"""
         try:
-            from ttrade import tqstore
-
-            sw = tqstore.load_switch(sym, ex)
+            sw = roll_cache.table(("raw", sym, ex),
+                                  lambda: tqstore.load_switch(sym, ex))
         except Exception:                        # noqa: BLE001 - 读不到表就不拦
             return False
         if sw is None or not len(sw) or "switch_date" not in sw.columns:
@@ -4699,7 +4791,7 @@ class PortfolioRunner:
         cache = getattr(self, "_switch_seen", None)
         if cache is None:
             cache = self._switch_seen = {}
-        ck = (key, tail)
+        ck = (key, tail, roll_cache.version())
         now = time.time()
         hit = cache.get(ck)
         if hit is not None and now - hit[0] < 300.0:
@@ -4743,15 +4835,6 @@ class PortfolioRunner:
             # 🔴 用**本周期**对齐过的切换日：JM 日线 12-15 就切了主力，而
             # 1h/5m 到 12-16 才切。`load_main(qfq)` 的库内因子已按日线对齐，
             # 这里若再按全局表（12-16）折实时段，12-15 会被乘两次 ratio。
-            try:
-                from ttrade import tqfetch as _tq
-
-                rec_align = _tq.aligned_switch_table(
-                    st.cfg.symbol, st.cfg.exchange, st.cfg.period)
-                if rec_align is not None and not rec_align.empty:
-                    rec = rec_align
-            except Exception:                    # noqa: BLE001 - 读不到退回原表
-                pass
             ser = _adj_series_of(rec)
             if ser is None:
                 return None
@@ -4873,6 +4956,29 @@ class PortfolioRunner:
         out = merge_live(seg, live)
         out.attrs.pop("live_is_adjusted", None)
         return out
+
+    def _signal_frame_cached(self, st: SlotState, kl) -> pd.DataFrame:
+        """每轮共享同一行情快照的帧构建结果，避免同品种策略重复合并历史。"""
+        cache = getattr(self, "_tick_frame_cache", None)
+        if cache is None:
+            cache = self._tick_frame_cache = {}
+        cfg = st.cfg
+        try:
+            last = int(kl["datetime"].iloc[-1]) if kl is not None and len(kl) else 0
+        except Exception:  # noqa: BLE001
+            last = 0
+        key = (self._skey(cfg), id(kl), last,
+               float(getattr(cfg, "range_years", 0) or 0),
+               str(getattr(cfg, "bt_start", "") or ""),
+               str(getattr(cfg, "bt_end", "") or ""))
+        hit = cache.get(key)
+        if hit is not None:
+            frame, ok, note = hit
+            st.frame_ok, st.frame_note = ok, note
+            return frame
+        frame = self._signal_frame(st, kl)
+        cache[key] = (frame, bool(st.frame_ok), str(st.frame_note or ""))
+        return frame
 
     def _signal_frame(self, st: SlotState, kl) -> pd.DataFrame:
         """算信号用的行情：**本地前复权历史 + 实时 bar**。
@@ -5027,19 +5133,33 @@ class PortfolioRunner:
         # **和回测同源同长**：`replay.run` 先按 `range_years` 切一刀（还多留
         # `WARMUP_BARS` 根预热），这里切同一刀。详情页画多少根、从哪根开始算，
         # 实盘就用同样那些根 —— 所见即所得。
+        prefix_cache = None
         if rolled:
             merged = self._roll_merge(st, base, live)
             if merged is None or merged.empty:
                 merged = merge_live(base, live)
         else:
-            merged = merge_live(base, live)
+            from ttrade.tqlive import LiveFramePrefix
+
+            prefixes = getattr(self, "_live_frame_prefix", None)
+            if prefixes is None:
+                prefixes = self._live_frame_prefix = {}
+            if key not in prefixes:
+                if len(prefixes) >= 256:
+                    prefixes.pop(next(iter(prefixes)))
+                prefixes[key] = LiveFramePrefix()
+            prefix_cache = prefixes[key]
+            merged = prefix_cache.merge(base, live)
         # 🔴 实时补数段只有 OHLCV、没有 amount（2026-12-22 用户现场）：合并后
         # 那几行是 NaN，`f_log_amount_20` 的 rolling(20) 整窗被带崩，实盘因子
         # 跟着变 NaN。只填空、不覆盖本地真实成交额，口径同 tqdata.load_bars。
         try:
             from ttrade import frame_build as _fb
 
-            merged = _fb.fill_amount(merged, st.cfg.symbol, st.cfg.exchange)
+            if prefix_cache is not None:
+                merged = prefix_cache.fill_amount(merged, st.cfg.symbol, st.cfg.exchange)
+            else:
+                merged = _fb.fill_amount(merged, st.cfg.symbol, st.cfg.exchange)
         except Exception:                          # noqa: BLE001 - 补不上不影响老流程
             pass
         # 价格空间所属合约（给截面播种 / 理论建仓价用）：`_roll_merge` 折过的帧
@@ -5197,9 +5317,12 @@ class PortfolioRunner:
 
         if st.cfg.family == "factor":
             fc = replay.factor_config(st.cfg.factor_cfg or {})
+            if st.factor_signal_cache is None:
+                st.factor_signal_cache = fstrat.FactorSignalCache()
             out = fstrat.run_factor_strategy(
                 df, mode or "single", list(st.cfg.factor_keys or []),
                 fc, extra=self._period_extra(st, fc), base_period=st.cfg.period,
+                signal_cache=st.factor_signal_cache,
             )
             self._note_dropped(st, list(st.cfg.factor_keys or []), out)
             self._note_theo_entry(st, df, out.df["signal"])
@@ -5208,8 +5331,21 @@ class PortfolioRunner:
             sig = out.df["signal"].iloc[-1]
             return 0 if pd.isna(sig) else int(sig)
 
-        rule = run_strategy(df, st.cfg.rule_key, st.cfg.rule_params,
-                            reverse=bool(getattr(st.cfg, "rule_reverse", False)))
+        _rule_t0 = time.monotonic()
+        from ttrade.rule_incremental import RuleCache
+        if getattr(st, "factor_signal_cache", None) is None:
+            st.factor_signal_cache = fstrat.FactorSignalCache()
+        if st.factor_signal_cache.rule_cache is None:
+            st.factor_signal_cache.rule_cache = RuleCache()
+        rule = st.factor_signal_cache.rule_cache.compute(
+            df, st.cfg.rule_key, st.cfg.rule_params,
+            bool(getattr(st.cfg, "rule_reverse", False)))
+        from ttrade.rule_incremental import terminal_holding
+        st.factor_signal_cache.held_bars = terminal_holding(rule["signal"])
+        st.factor_signal_cache.reused = st.factor_signal_cache.rule_cache.reused
+        details = getattr(st, "_profile_details", None)
+        if details is not None:
+            details["rule_ms"] = round((time.monotonic() - _rule_t0) * 1000, 1)
 
         # 规则 + 按策略过滤：和研究页/回放走 `run_rule_with_strategy_filter`
         # 同一个函数、同一份策略库参考策略；只在开仓那一刻按参考策略的持仓
@@ -5226,11 +5362,37 @@ class PortfolioRunner:
                 return self._aux_frame(raw, st.cfg.symbol, st.cfg.exchange, p)
 
             try:
-                sf = sfilter.prepare(
-                    st.cfg, st.cfg.key(), st.cfg.period, base_df=aux_df,
-                    frame_loader=_sf_loader)
+                token = getattr(st, "_filter_frame_token", None)
+                cache = getattr(self, "_tick_filter_cache", None) if token else None
+                ck = (token, st.cfg.key(), st.cfg.period, st.cfg.strategy_filter_sid,
+                      tuple(st.cfg.factor_keys or ()))
+                hit = cache.get(ck) if cache is not None else None
+                t0 = time.monotonic()
+                if hit is None:
+                    sf = sfilter.prepare(
+                        st.cfg, st.cfg.key(), st.cfg.period, base_df=aux_df,
+                        frame_loader=_sf_loader)
+                    t1 = time.monotonic()
+                    ref_sig = sfilter.compute_signal_series(
+                        sf["ref_cfg"], sf["ref_df"], base_period=sf["ref_period"],
+                        extra=sf["extra"],
+                        signal_cache=sfilter.reference_cache(st.factor_signal_cache))
+                    t2 = time.monotonic()
+                    if cache is not None:
+                        cache[ck] = (sf, ref_sig)
+                else:
+                    sf, ref_sig = hit
+                    t1 = t2 = time.monotonic()
+                if details is not None:
+                    details.update(filter_cache_hit=hit is not None,
+                                   filter_prepare_ms=round((t1-t0)*1000, 1),
+                                   ref_signal_ms=round((t2-t1)*1000, 1))
+                t3 = time.monotonic()
                 out = sfilter.run_rule_with_strategy_filter(
-                    aux_df, rule["signal"].to_numpy(int), **sf)
+                    aux_df, rule["signal"].to_numpy(int), ref_signal=ref_sig,
+                    signal_cache=st.factor_signal_cache, **sf)
+                if details is not None:
+                    details["filter_apply_ms"] = round((time.monotonic()-t3)*1000, 1)
             except Exception as exc:  # noqa: BLE001
                 self._note_once(st, f"按策略过滤暂不可用：{exc}（暂按空仓处理）")
                 return 0
@@ -5262,6 +5424,7 @@ class PortfolioRunner:
             df, rule["signal"].to_numpy(int), mode or "single",
             list(st.cfg.factor_keys or []), fc,
             extra=self._period_extra(st, fc), base_period=st.cfg.period,
+            signal_cache=st.factor_signal_cache,
         )
         self._note_dropped(st, list(st.cfg.factor_keys or []), out)
         self._note_theo_entry(st, df, out.df["signal"])
@@ -5412,6 +5575,14 @@ class PortfolioRunner:
         回测（`DataStore` 挂过）显示空仓、实盘显示 +1 手，而日志里没有任何线索。
         现在失败会写一行原因（每槽位每周期只报一次），下次一眼能看到。
         """
+        cache = getattr(self, "_tick_aux_cache", None)
+        if cache is None:
+            cache = self._tick_aux_cache = {}
+        kcache = (id(df), self._skey(st.cfg),
+                  tuple(str(x) for x in (st.cfg.factor_keys or [])))
+        hit = cache.get(kcache)
+        if hit is not None:
+            return hit
         try:
             from ttrade.auxdata import attach_for_period
 
@@ -5421,6 +5592,7 @@ class PortfolioRunner:
             self._note_once(
                 st, f"衍生列挂不上（{type(exc).__name__}: {exc}）⇒ 展期 / 期权那几个"
                     "因子本轮没有值，信号会比回测少几票 —— 回测是挂过衍生列的")
+            cache[kcache] = df
             return df
         if len(out.columns) <= len(df.columns):
             # 不报错但也没挂上：品种没有衍生文件，或文件里没有重叠的交易日。
@@ -5430,6 +5602,7 @@ class PortfolioRunner:
                     "或文件与行情没有重叠日期）—— 展期、期权类因子本轮无值")
         self._check_aux_fresh(st, out)
         self._overlay_live_aux(st, out)
+        cache[kcache] = out
         return out
 
     def _overlay_live_aux(self, st: SlotState, df: pd.DataFrame) -> pd.DataFrame:
@@ -5601,7 +5774,8 @@ class PortfolioRunner:
             try:
                 rec = self._roll_table(st)
                 raw_space = _contract_before_day(rec, today)
-                scale = _roll_scale_rec(rec, raw_space, target, ref_day=today)
+                scale = _roll_scale_rec(rec, raw_space, target, ref_day=today,
+                                        factors=roll_cache.factors(rec, _contract_factors))
             except Exception:                  # noqa: BLE001 - 折算失败按不折（老口径）
                 scale = 1.0
         def _one(fn) -> float:
@@ -6776,7 +6950,7 @@ class PortfolioRunner:
             kl = self._klines.get(self._skey(st.cfg))
             df = None
             if kl is not None and len(kl):
-                df = self._signal_frame(st, kl)
+                df = self._signal_frame_cached(st, kl)
             if df is None or df.empty:
                 # 没订阅上 / 帧降级（库有断口、帧尾落后）⇒ 退到**库里的历史**
                 # （＝天勤补历史补进来的那份，见 `_top_up` / `SupplementThread`）

@@ -33,6 +33,7 @@ CU/RB/M 三个品种的 60 日动量 IC 分别是 -0.021 / -0.039 / 和 120 日�
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from copy import copy
 
 import numpy as np
 import pandas as pd
@@ -756,6 +757,19 @@ def hysteresis(
     return pos
 
 
+def _threshold_step(cur: int, v: float, entry: float, exit_: float) -> int:
+    if not np.isfinite(v):
+        return 0
+    if (cur == 1 and v < exit_) or (cur == -1 and v > -exit_):
+        cur = 0
+    if cur == 0:
+        if v > entry:
+            return 1
+        if v < -entry:
+            return -1
+    return cur
+
+
 def trigger_hysteresis(
     score: np.ndarray,
     plan: TriggerPlan,
@@ -885,6 +899,7 @@ class ExitTracker:
         # 没有这个值的话，no_flip 下分数一路反向、仓位会永久空着
         self.exit_dir = 0
         self.pos = 0
+        self.held_bars = 0
         self.entry = 0.0
         self.best = 0.0        # 持仓期间的最好浮盈（ATR 倍数）
         self.blocked = False   # 已被出场规则平掉，等信号归零 / 翻向再放行
@@ -900,6 +915,15 @@ class ExitTracker:
         return self.mode != "score" or self.sl > 0 or self.no_score
 
     def step(self, want: int, px: float, atr: float,
+             box_low: float = float("nan"), box_high: float = float("nan"),
+             fresh: bool = False) -> int:
+        prev = self.pos
+        result = self._step(want, px, atr, box_low, box_high, fresh)
+        self.held_bars = (0 if not result else
+                          self.held_bars + 1 if result == prev else 1)
+        return result
+
+    def _step(self, want: int, px: float, atr: float,
              box_low: float = float("nan"), box_high: float = float("nan"),
              fresh: bool = False) -> int:
         """推进一根，返回这根**实际**该持有的仓位（-1/0/1）。
@@ -1100,6 +1124,104 @@ def apply_exit_rules(
     return out, tracker.describe()
 
 
+@dataclass
+class FactorSignalCache:
+    """实盘信号检查点。保存末根之前的状态，允许同一根被修订。"""
+
+    signature: str = ""
+    length: int = 0
+    prefix_hash: bytes = b""
+    threshold: int = 0
+    tracker: ExitTracker | None = None
+    signals: np.ndarray | None = None
+    reasons: list = field(default_factory=list)
+    reused: int = 0
+    held_bars: int = 0
+    raw_cache: dict = field(default_factory=dict, repr=False)
+    rule_cache: object = field(default=None, repr=False)
+    cross_cache: object = field(default=None, repr=False)
+    filter_cache: object = field(default=None, repr=False)
+    reference_cache: object = field(default=None, repr=False)
+    strategy_filter_cache: object = field(default=None, repr=False)
+
+
+def _signal_hash(df: pd.DataFrame, score: np.ndarray, end: int) -> bytes:
+    import hashlib
+
+    cols = {c: pd.to_numeric(df[c].iloc[:end], errors="coerce").to_numpy()
+            for c in ("close", "high", "low") if c in df.columns}
+    cols["score"] = np.asarray(score[:end], dtype=float)
+    values = pd.DataFrame(cols, index=df.index[:end])
+    hashes = pd.util.hash_pandas_object(values, index=True).to_numpy()
+    return hashlib.blake2b(hashes.tobytes(), digest_size=16).digest()
+
+
+def incremental_signals(df: pd.DataFrame, score, cfg: FactorConfig,
+                        cache: FactorSignalCache) -> tuple[np.ndarray, str, list]:
+    """对已计算的分数推进阈值和出场状态。历史变动时从头重放。"""
+    cfg = cfg.normalized()
+    sc = np.asarray(score, dtype=float)
+    n = len(sc)
+    if not n:
+        return np.zeros(0, dtype=int), "", []
+    signature = repr(cfg)
+    start = 0
+    if (cache.signature == signature and 0 < cache.length <= n
+            and cache.tracker is not None and cache.signals is not None
+            and _signal_hash(df, sc, cache.length - 1) == cache.prefix_hash):
+        start = cache.length - 1
+    tracker = copy(cache.tracker) if start else ExitTracker(cfg)
+    cur = cache.threshold if start else 0
+    sig = np.zeros(n, dtype=int)
+    reasons = [""] * n
+    if start:
+        sig[:start] = cache.signals[:start]
+        reasons[:start] = cache.reasons[:start]
+    active = tracker.active()
+    close = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
+    high = (pd.to_numeric(df["high"], errors="coerce").to_numpy(dtype=float)
+            if "high" in df else close)
+    low = (pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float)
+           if "low" in df else close)
+    atr = _atr_array(df, cfg.exit_atr_n) if active else np.zeros(n)
+    for i in range(start, n):
+        if i == n - 1:
+            checkpoint = copy(tracker)
+            threshold = cur
+        cur = _threshold_step(cur, sc[i], float(cfg.entry_z), float(cfg.exit_z))
+        if not active:
+            sig[i] = tracker.step(cur, close[i], float("nan"))
+            continue
+        lo = hi = float("nan")
+        if tracker.mode == "box" and i >= tracker.bars:
+            lo = float(np.nanmin(low[i - tracker.bars:i]))
+            hi = float(np.nanmax(high[i - tracker.bars:i]))
+        fresh = bool(abs(sc[i]) > cfg.entry_z and
+                     (i == 0 or not abs(sc[i - 1]) > cfg.entry_z))
+        sig[i] = tracker.step(cur, close[i], atr[i], lo, hi, fresh)
+        reasons[i] = tracker.last
+    cache.signature = signature
+    cache.length = n
+    cache.prefix_hash = _signal_hash(df, sc, n - 1)
+    cache.threshold = threshold
+    cache.tracker = checkpoint
+    cache.signals = sig.copy()
+    cache.reasons = reasons
+    cache.reused = start
+    cache.held_bars = tracker.held_bars
+    return sig, tracker.describe() if active else "", reasons if active else []
+
+
+def holding_bars(sig) -> np.ndarray:
+    """每根信号的连续持仓根数，开仓或反向的第一根计为 1。"""
+    s = np.asarray(sig, dtype=int)
+    if not len(s):
+        return np.zeros(0, dtype=int)
+    changed = np.r_[True, s[1:] != s[:-1]]
+    i = np.arange(len(s))
+    return np.where(s != 0, i - np.maximum.accumulate(np.where(changed, i, 0)) + 1, 0)
+
+
 def _rolling_z(s: pd.Series, window: int) -> pd.Series:
     """对模型预测值再做一次 PIT 标准化，让 entry_z 在各模型间可比。"""
     return F.standardize(s, window=window, method="z")
@@ -1291,6 +1413,7 @@ def factor_matrix(
     extra: dict[str, pd.DataFrame] | None = None,
     base_period: str = "",
     min_obs: int = 60,
+    raw_cache: dict | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[str], list[str], dict[str, list[str]]]:
     """按**每个因子实例自己的周期**算因子矩阵，再对齐到 `df` 的每一根 bar 上。
 
@@ -1330,29 +1453,60 @@ def factor_matrix(
     raws: dict[str, pd.Series] = {}
     gone: list[str] = []
     missing: dict[str, list[str]] = {}
+    from ttrade.factor_incremental import RawFactorCache, standardize_cached
+
+    groups_cache = raw_cache.setdefault("groups", {}) if raw_cache is not None else {}
+    active_groups = set()
     for p, items in groups.items():
         cross = bool(p) and p != str(base_period or "")
         frame = (extra or {}).get(p) if cross else df
         if frame is None or frame.empty:
             missing[p] = [spec for spec, _b in items]
             continue
-        # 可用性按**因子键**判（同一个键的两个周期各判一次，因为行情不同）
-        use = set(F.filter_available(frame, [b for _s, b in items], min_obs=min_obs))
+        active_groups.add(p)
+        bases = list(dict.fromkeys(base for _spec, base in items))
+        group = None
+        raw_values = {}
+        if raw_cache is not None:
+            group = groups_cache.setdefault(p, {"raw": RawFactorCache(), "z": {}})
+            try:
+                raw_values = group["raw"].compute(frame, bases)
+            except Exception as exc:  # Preserve batch availability/error handling.
+                raw_cache["fallback_count"] = int(raw_cache.get("fallback_count", 0)) + 1
+                raw_cache["last_fallback"] = f"{type(exc).__name__}: {exc}"
+                groups_cache.pop(p, None)
+                group = None
+        use = set()
+        for base in bases:
+            if base in raw_values:
+                if raw_values[base].notna().sum() >= min_obs:
+                    use.add(base)
+            elif F.available(frame, base, min_obs):
+                use.add(base)
+        next_z = {}
         for spec, base in items:
             if base not in use:
                 gone.append(spec)
                 continue
-            r = F.raw(frame, base)
-            # 逐因子口径：`war_chg_5` 这类右偏重的走分位，动量/波动走 z
-            # （依据见 `FactorConfig.method_of` 的注释）。传 `spec` 而不是
-            # `base`：允许「周线那一份单独设」这种精细配置，方法内部会退回纯键。
-            z = F.standardize(r, window=cfg.window, method=cfg.method_for(spec))
+            r = raw_values[base] if base in raw_values else F.raw(frame, base)
+            method = cfg.method_for(spec)
+            if group is not None:
+                zkey = (spec, int(cfg.window), method)
+                z = standardize_cached(r, cfg.window, method, group["z"].get(zkey))
+                next_z[zkey] = (r.copy(), z.copy())
+            else:
+                z = F.standardize(r, window=cfg.window, method=method)
             if cross:
                 r = align_to_base(r, df.index, base_period, p)
                 z = align_to_base(z, df.index, base_period, p)
             cols[spec] = z
             raws[spec] = r
-
+        if group is not None:
+            group["z"] = next_z
+    if raw_cache is not None:
+        for p in list(groups_cache):
+            if p not in active_groups:
+                del groups_cache[p]
     kept = [spec for spec, _b, _p in inst if spec in cols]
     fmat = pd.DataFrame({k: cols[k] for k in kept}, index=df.index) if kept \
         else pd.DataFrame(index=df.index)
@@ -1394,6 +1548,7 @@ def build_score(
     collect_models: list | None = None,
     extra: dict[str, pd.DataFrame] | None = None,
     base_period: str = "",
+    raw_cache: dict | None = None,
 ) -> ScorePack:
     """三种模式共用的分数构建。返回的 `score` 已是 PIT 标准化值。
 
@@ -1410,7 +1565,7 @@ def build_score(
         raise ValueError("没有选中任何可用因子")
 
     fmat, rawf, keys, gone, missing = factor_matrix(
-        df, keys, cfg, extra=extra, base_period=base_period)
+        df, keys, cfg, extra=extra, base_period=base_period, raw_cache=raw_cache)
     if missing:
         # 跨周期的行情根本没读到。**必须报错**：把那个因子悄悄剔掉，用户看到
         # 的是「策略能跑、只是分数变了」，而分数变了这件事在界面上看不出来
@@ -2141,6 +2296,7 @@ def run_factor_strategy(
     collect_models: list | None = None,
     extra: dict[str, pd.DataFrame] | None = None,
     base_period: str = "",
+    signal_cache: FactorSignalCache | None = None,
 ) -> FactorOutcome:
     """因子策略：分数 → 阈值信号。
 
@@ -2158,20 +2314,26 @@ def run_factor_strategy(
     cfg = bind_window(cfg, df.index)
     pack = build_score(df, mode, keys, cfg, progress=progress, cancel=cancel,
                        collect_models=collect_models,
-                       extra=extra, base_period=base_period)
-    if mode == "ml" and pack.trigger is not None:
-        sig = trigger_hysteresis(pack.score.to_numpy(), pack.trigger,
-                                 cfg.entry_z, cfg.exit_z)
-    else:
-        sig = hysteresis(pack.score.to_numpy(), cfg.entry_z, cfg.exit_z)
-
+                       extra=extra, base_period=base_period,
+                       raw_cache=signal_cache.raw_cache if (
+                           signal_cache is not None and mode in ("single", "multi")
+                       ) else None)
     notes = list(pack.notes)
     # ATR 口径的出场规则：叠在阈值信号之上（`score` 模式 = 不叠加）。
     # 带上分数和进场阈值，出场后分数重新越过阈值就能再进（见 ExitTracker.step）
     exit_why: list[str] = []
-    sig, exit_note = apply_exit_rules(
-        sig, df, cfg, score=pack.score.to_numpy(dtype=float), entry=cfg.entry_z,
-        reasons_out=exit_why)
+    if signal_cache is not None and mode in ("single", "multi"):
+        sig, exit_note, exit_why = incremental_signals(
+            df, pack.score.to_numpy(dtype=float), cfg, signal_cache)
+    else:
+        if mode == "ml" and pack.trigger is not None:
+            sig = trigger_hysteresis(pack.score.to_numpy(), pack.trigger,
+                                     cfg.entry_z, cfg.exit_z)
+        else:
+            sig = hysteresis(pack.score.to_numpy(), cfg.entry_z, cfg.exit_z)
+        sig, exit_note = apply_exit_rules(
+            sig, df, cfg, score=pack.score.to_numpy(dtype=float), entry=cfg.entry_z,
+            reasons_out=exit_why)
     if exit_note:
         notes.append(exit_note)
 
@@ -2188,6 +2350,7 @@ def run_factor_strategy(
     for c in pack.fmat.columns:
         out[f"s_{c}"] = pack.fmat[c]
     out["signal"] = sig
+    out["holding_bars"] = holding_bars(sig)
     # 交易记录页的备注列读这两列（`run_backtest` 按决策根取值）。
     # 阈值出场没有 ATR 规则时 `exit_why` 是空的，引擎会兜底写「信号离场」
     out["entry_note"] = _entry_reasons(pack.score, sig, cfg.entry_z,
@@ -2477,7 +2640,7 @@ def run_pooled_strategy(
 def apply_factor_filter(
     rule_signal: np.ndarray,
     score: np.ndarray,
-    cfg: FactorConfig,
+    cfg: FactorConfig, cache=None,
 ) -> np.ndarray:
     """规则信号 + 因子过滤。
 
@@ -2496,17 +2659,22 @@ def apply_factor_filter(
     r = np.asarray(rule_signal, dtype=int)
     s = np.asarray(score, dtype=float)
     n = min(len(r), len(s))
-    out = np.zeros(n, dtype=int)
-    cur = 0
     mode = cfg.filter_mode
     hold = mode == "hold"
     strict = mode == "entry"
     lt, st = float(cfg.long_th), float(cfg.short_th)
 
-    skip_long = False     # 本次规则多头已被因子否决（严格模式）
-    skip_short = False
-
-    for i in range(n):
+    arrays = (r[:n], s[:n])
+    signature = (mode, lt, st)
+    if cache is not None:
+        start, out, state = cache.begin(arrays, signature, (0, False, False))
+    else:
+        start, out, state = 0, np.zeros(n, dtype=int), (0, False, False)
+    cur, skip_long, skip_short = state
+    checkpoint = state
+    for i in range(start, n):
+        if i == n - 1:
+            checkpoint = (cur, skip_long, skip_short)
         want = int(r[i])
         v = s[i]
         ok_long = np.isfinite(v) and v > lt
@@ -2535,6 +2703,8 @@ def apply_factor_filter(
                 elif strict:
                     skip_short = True
         out[i] = cur
+    if cache is not None:
+        cache.finish(arrays, signature, out, checkpoint)
     return out
 
 
@@ -2548,12 +2718,23 @@ def run_rule_with_filter(
     cancel=None,
     extra: dict[str, pd.DataFrame] | None = None,
     base_period: str = "",
+    signal_cache: FactorSignalCache | None = None,
 ) -> FactorOutcome:
     """规则策略 + 因子过滤。`rule_signal` 是原规则策略的输出。"""
     cfg = cfg.normalized()
     pack = build_score(df, mode, keys, cfg, progress=progress, cancel=cancel,
-                       extra=extra, base_period=base_period)
-    filtered = apply_factor_filter(rule_signal, pack.score.to_numpy(), cfg)
+                       extra=extra, base_period=base_period,
+                       raw_cache=signal_cache.raw_cache if (
+                           signal_cache is not None and mode in ("single", "multi")
+                       ) else None)
+    if signal_cache is not None and signal_cache.filter_cache is None:
+        from ttrade.rule_incremental import ArrayCheckpoint
+        signal_cache.filter_cache = ArrayCheckpoint()
+    filtered = apply_factor_filter(rule_signal, pack.score.to_numpy(), cfg,
+                                   signal_cache.filter_cache if signal_cache else None)
+    if signal_cache is not None:
+        from ttrade.rule_incremental import terminal_holding
+        signal_cache.held_bars = terminal_holding(filtered)
 
     out = df.copy()
     # 「规则 + 因子过滤」走的是**收盘定信号**那条老通道。K 线内那一族的

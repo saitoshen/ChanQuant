@@ -403,7 +403,8 @@ def score_panel(frames: dict[str, pd.DataFrame], keys: list[str],
                 label_mode: str = "volret",
                 factor_extra: dict[str, dict] | None = None,
                 base_period: str = "",
-                ml_collect: dict | None = None) -> pd.DataFrame:
+                ml_collect: dict | None = None, incremental=None,
+                cache_key="rank") -> pd.DataFrame:
     """截面合成分数。三种模式和时序那边对齐：单因子 / 多因子 / 机器学习。
 
     - `single`：取第一个因子，横截面 Z-score
@@ -440,9 +441,16 @@ def score_panel(frames: dict[str, pd.DataFrame], keys: list[str],
                 + "）：把周期改回「本周期」，或者用单因子 / 多因子"
             )
         return ml_score_panel(frames, keys, fcfg, progress=progress, cancel=cancel,
-                              label_mode=label_mode, collect=ml_collect)
+                              label_mode=label_mode, collect=ml_collect,
+                              incremental=incremental)
 
     parts = []
+    groups, computed = {}, {}
+    if incremental is not None and mode != "single":
+        for spec in keys:
+            base, p = factors.split_spec(spec)
+            period = p or _inst_period(spec, fcfg) or base_period
+            groups.setdefault(period, []).append(base)
     # 跨周期实例要用的行情没给全时**报缺行情**，不要退化成「这些因子都没有
     # 数据」—— 后者会让人去换因子，而真正缺的是另一档周期的行情
     lack: list[str] = []
@@ -469,7 +477,20 @@ def score_panel(frames: dict[str, pd.DataFrame], keys: list[str],
                 if src is None or src.empty:
                     continue
             try:
-                s = factors.raw(src, base)
+                period = p or base_period
+                token = (sym, period)
+                if incremental is not None and period in groups:
+                    if token not in computed:
+                        try:
+                            computed[token] = incremental.factor_group(sym, period, src, groups[period])
+                        except Exception:  # A failing factor must not hide the other factors.
+                            computed[token] = {}
+                    s = computed[token].get(base)
+                    if s is None:
+                        s = incremental.factor(sym, spec, period, src, base)
+                else:
+                    s = (incremental.factor(sym, spec, period, src, base)
+                         if incremental is not None else factors.raw(src, base))
             except Exception:  # noqa: BLE001
                 continue
             if cross:
@@ -485,7 +506,8 @@ def score_panel(frames: dict[str, pd.DataFrame], keys: list[str],
             # 留着它会**毒掉整个平均**：NaN + x 还是 NaN，十几个因子里只要有一个
             # 全空，合成分数就全空，界面上显示「截面分数全空」却查不出是谁
             continue
-        z = _cross_z(panel)
+        z = (incremental.normalize((cache_key, spec), panel, _cross_z)
+             if incremental is not None else _cross_z(panel))
         if _rev_of(spec, rev):
             z = -z
         parts.append(z)
@@ -504,7 +526,7 @@ def score_panel(frames: dict[str, pd.DataFrame], keys: list[str],
 
 def ml_score_panel(frames: dict[str, pd.DataFrame], keys: list[str], fcfg,
                    progress=None, cancel=None, label_mode: str = "volret",
-                   collect: dict | None = None) -> pd.DataFrame:
+                   collect: dict | None = None, incremental=None) -> pd.DataFrame:
     """横截面机器学习打分：把所有品种的样本堆成一张长表，滚动训练。
 
     和时序 ML 的区别在**标签**。这里预测的是「同期比别的品种强多少」：每根 bar
@@ -558,7 +580,9 @@ def ml_score_panel(frames: dict[str, pd.DataFrame], keys: list[str], fcfg,
     blocks = []
     lm = str(label_mode or "volret").lower()
     for sym, df in frames.items():
-        fm = factors.factor_frame(df, use, window=fcfg.window, method=fcfg.method)
+        fm = (incremental.feature(sym, df, use, fcfg.window, fcfg.method)
+              if incremental is not None else
+              factors.factor_frame(df, use, window=fcfg.window, method=fcfg.method))
         if fm.empty:
             continue
         d = fm.copy()
@@ -638,9 +662,13 @@ def ml_score_panel(frames: dict[str, pd.DataFrame], keys: list[str], fcfg,
             continue
         stride = max(1, len(rows) // ML_MAX_TRAIN_ROWS)
         rows = rows[::stride]
-        model = ML.build(fcfg.model)
         try:
-            model.fit(X[rows], Y[rows])
+            if incremental is not None and collect is None:
+                model = incremental.fitted_model((str(fcfg.model), tuple(use)), X[rows], Y[rows],
+                                                 lambda: ML.build(fcfg.model))
+            else:
+                model = ML.build(fcfg.model)
+                model.fit(X[rows], Y[rows])
         except Exception:  # noqa: BLE001
             continue
         if collect is not None:
@@ -663,7 +691,9 @@ def ml_score_panel(frames: dict[str, pd.DataFrame], keys: list[str], fcfg,
     panel = ser.unstack().sort_index()
     # 预测值本身已经同尺度，再做一次横截面标准化是为了和单/多因子那条路的
     # 「分数」口径一致（按分数加权时两者才可比）。排序不变
-    return _cross_z(panel).dropna(how="all")
+    z = (incremental.normalize(("ml", tuple(use)), panel, _cross_z)
+         if incremental is not None else _cross_z(panel))
+    return z.dropna(how="all")
 
 
 def leverage_vector(frames: dict[str, pd.DataFrame], bt: BacktestConfig) -> pd.Series:
@@ -1124,7 +1154,8 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
         step1_frames: dict[str, pd.DataFrame] | None = None,
         timing_extra: dict[str, dict] | None = None,
         factor_extra: dict[str, dict] | None = None,
-        step2_frames: dict[str, pd.DataFrame] | None = None) -> CrossResult:
+        step2_frames: dict[str, pd.DataFrame] | None = None,
+        incremental=None) -> CrossResult:
     """跑一遍截面策略。出错写进 `CrossResult.error`，不抛异常。
 
     `progress` / `cancel` 只给机器学习模式用：walk-forward 要跑几十折，界面
@@ -1161,7 +1192,8 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
                                 fcfg=_factor_cfg(cfg), progress=progress, cancel=cancel,
                                 label_mode=cfg.label_mode,
                                 factor_extra=factor_extra,
-                                base_period=(cfg.step2_period or cfg.period))
+                                base_period=(cfg.step2_period or cfg.period),
+                                incremental=incremental)
     except fstrat.Cancelled:
         raise                     # 用户点的「取消」，不是回测失败
     except Exception as exc:  # noqa: BLE001
@@ -1183,7 +1215,8 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
             pool_src = score_panel(src, list(cfg.pool_keys), cfg.pool_reverse,
                                    mode=cfg.pool_mode, fcfg=_factor_cfg(cfg),
                                    progress=progress, cancel=cancel,
-                                   label_mode=cfg.label_mode)
+                                   label_mode=cfg.label_mode, incremental=incremental,
+                                   cache_key="pool")
         except fstrat.Cancelled:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1242,7 +1275,7 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
 
     # 风险平价要各品种的波动率；等权 / 按分数用不上，不算它（滚动标准差在 5 分钟
     # 全历史上也要几百毫秒）
-    vol = vol_panel(frames, score.index) if cfg.weight == "risk" else None
+    vol = vol_panel(frames, score.index, incremental) if cfg.weight == "risk" else None
     _bail()
     # 调仓间隔要换算成**根数**：选品种模式按天 / 月给，得靠数据的实际密度落地。
     # 密度按分数面板的索引算（它就是回测的时钟），不能写死 48
@@ -1250,9 +1283,10 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
     step = cfg.step(bpd)
     if cfg.mode == "select":
         weights = _select_weights(frames, score, cfg, vol, step=step,
-                                  timing_extra=timing_extra)
+                                  timing_extra=timing_extra, incremental=incremental)
     else:
-        weights = _hedge_weights(score, cfg, vol, step=step)
+        weights = (incremental.hedge_weights(score, vol, cfg, step, _hedge_weights)
+                   if incremental is not None else _hedge_weights(score, cfg, vol, step=step))
 
     _bail()
 
@@ -1639,7 +1673,7 @@ def factor_report(frames: dict[str, pd.DataFrame], keys: list[str],
                        ic_series=ics)
 
 
-def vol_panel(frames: dict[str, pd.DataFrame], index) -> pd.DataFrame:
+def vol_panel(frames: dict[str, pd.DataFrame], index, incremental=None) -> pd.DataFrame:
     """各品种的滚动波动率（收益率的滚动标准差），对齐到截面面板的索引上。
 
     用**收益率**而不是价格：铜一手 7 万、玉米一手 3 千，价格量级差 20 倍，拿价格
@@ -1650,6 +1684,8 @@ def vol_panel(frames: dict[str, pd.DataFrame], index) -> pd.DataFrame:
     既决定波动率又决定仓位，回测会比实盘乐观。
     """
     close = close_panel(frames).reindex(index).ffill()
+    if incremental is not None:
+        return incremental.volatility(close, VOL_WINDOW, VOL_MIN_OBS)
     rets = close.pct_change()
     vol = rets.rolling(VOL_WINDOW, min_periods=VOL_MIN_OBS).std()
     return vol.reindex(index).ffill()
@@ -2008,7 +2044,8 @@ def _place(score: pd.DataFrame, rows, w: np.ndarray, ok) -> pd.DataFrame:
 def _select_weights(frames: dict[str, pd.DataFrame], score: pd.DataFrame,
                     cfg: CrossConfig, vol: pd.DataFrame | None = None,
                     step: int | None = None,
-                    timing_extra: dict[str, dict] | None = None) -> pd.DataFrame:
+                    timing_extra: dict[str, dict] | None = None,
+                    incremental=None) -> pd.DataFrame:
     """选品种 + 时序：**池内每个品种**各拿一份钱，由自己的时序信号决定方向。
 
     时序信号在**各自的行情表**上算（`strategies.run_strategy` / 因子策略），算完
@@ -2029,7 +2066,9 @@ def _select_weights(frames: dict[str, pd.DataFrame], score: pd.DataFrame,
     """
     sigs: dict[str, pd.Series] = {}
     for sym, df in frames.items():
-        sigs[sym] = _timing_signal(df, cfg, (timing_extra or {}).get(sym))
+        extra = (timing_extra or {}).get(sym)
+        sigs[sym] = (incremental.timing_signal(sym, df, cfg, extra, _timing_signal)
+                     if incremental is not None else _timing_signal(df, cfg, extra))
     sig_panel = pd.concat(sigs, axis=1).sort_index().reindex(score.index).ffill().fillna(0.0)
 
     rows, top, _bot, k_long, _k_short, ok = _rank(score, cfg, all_in=True,
@@ -2077,15 +2116,29 @@ def _select_weights(frames: dict[str, pd.DataFrame], score: pd.DataFrame,
     return held * pd.DataFrame(sig, index=held.index, columns=held.columns)
 
 
+def _timing_factor_cache(state):
+    if state is None:
+        return None
+    from ttrade.factor_strategy import FactorSignalCache
+    if "factor" not in state:
+        state["factor"] = FactorSignalCache()
+    return state["factor"]
+
+
 def _timing_signal(df: pd.DataFrame, cfg: CrossConfig,
-                   extra: dict | None = None) -> pd.Series:
+                   extra: dict | None = None, state=None) -> pd.Series:
     """单个品种的时序信号（-1/0/1）。`extra` 是它的跨周期因子行情。"""
     if cfg.timing_family == "rule":
         key = cfg.timing_rule_key
         if key not in STRATEGIES:
             return pd.Series(0.0, index=df.index)
         try:
-            out = run_strategy(df, key, dict(cfg.timing_rule_params or {}))
+            params = dict(cfg.timing_rule_params or {})
+            if state is not None:
+                from ttrade.rule_incremental import RuleCache
+                out = state.setdefault("rule", RuleCache()).compute(df, key, params)
+            else:
+                out = run_strategy(df, key, params)
             return pd.Series(out["signal"], index=df.index).astype(float).fillna(0.0)
         except Exception:  # noqa: BLE001
             return pd.Series(0.0, index=df.index)
@@ -2103,7 +2156,8 @@ def _timing_signal(df: pd.DataFrame, cfg: CrossConfig,
         fc.reverse = dict(cfg.timing_factor_reverse or {})
         out = fstrat.run_factor_strategy(
             df, cfg.timing_factor_mode or "single", keys, fc,
-            extra=extra, base_period=cfg.period or "")
+            extra=extra, base_period=cfg.period or "",
+            signal_cache=_timing_factor_cache(state))
         return pd.Series(out.df["signal"], index=out.df.index).astype(float).fillna(0.0)
     except Exception:  # noqa: BLE001
         return pd.Series(0.0, index=df.index)

@@ -451,7 +451,8 @@ def live_since_last(base: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
 def merge_for_signal(base: pd.DataFrame, live: pd.DataFrame,
                      symbol: str, exchange: str, period: str = "",
                      *, rolled: bool | None = None,
-                     rec: pd.DataFrame | None = None) -> pd.DataFrame:
+                     rec: pd.DataFrame | None = None,
+                     prefix_cache=None) -> pd.DataFrame:
     """按引擎 `_signal_frame` 的顺序把实时段接到本地前复权历史上。
 
     `rolled=True`（库尾之后跨换月）→ `roll_merge`，折不出来退回 `merge_live`；
@@ -481,11 +482,14 @@ def merge_for_signal(base: pd.DataFrame, live: pd.DataFrame,
         except Exception:                          # noqa: BLE001
             rolled = False
     if rolled:
+        if prefix_cache is not None:
+            prefix_cache.reset()
         merged = roll_merge(base, live, symbol, exchange, period, rec=rec)
         if merged is None or merged.empty:
             merged = merge_live(base, live)
     else:
-        merged = merge_live(base, live)
+        merged = (prefix_cache.merge(base, live) if prefix_cache is not None
+                  else merge_live(base, live))
     try:
         if not getattr(merged, "attrs", {}).get("roll_space"):
             rec_sp = (rec if rec is not None
@@ -535,7 +539,8 @@ def attach_aux(df: pd.DataFrame, symbol: str, exchange: str, period: str,
 def build_frame(base: pd.DataFrame, live: pd.DataFrame | None,
                 symbol: str, exchange: str, period: str = "", *,
                 cfg=None, live_window: bool = False,
-                aux_dir: str | None = None, aux: bool = True) -> pd.DataFrame:
+                aux_dir: str | None = None, aux: bool = True,
+                prefix_cache=None) -> pd.DataFrame:
     """完整构造一帧：合并/复权 → [按配置切片] → 补 trading_day → 挂衍生列。
 
     和实盘引擎 `_signal_frame` + `_signal` 里的 `_with_aux` 同顺序。`live` 可以是
@@ -546,7 +551,8 @@ def build_frame(base: pd.DataFrame, live: pd.DataFrame | None,
         if live is None or getattr(live, "empty", True):
             return pd.DataFrame() if base is None else base
         base = live.iloc[0:0]
-    out = merge_for_signal(base, live, symbol, exchange, period) \
+    out = merge_for_signal(base, live, symbol, exchange, period,
+                           prefix_cache=prefix_cache) \
         if live is not None and len(live) else base
     if cfg is not None:
         try:

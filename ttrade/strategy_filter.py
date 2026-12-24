@@ -186,10 +186,19 @@ def load_ref_frame(ref_cfg, key: str, base_period: str = "",
     return df
 
 
+def reference_cache(signal_cache):
+    if signal_cache is None:
+        return None
+    if signal_cache.reference_cache is None:
+        signal_cache.reference_cache = fstrat.FactorSignalCache()
+    return signal_cache.reference_cache
+
+
 def compute_signal_series(ref_cfg, df: pd.DataFrame,
                           base_period: str = "",
                           frame_loader=None,
-                          extra: dict[str, pd.DataFrame] | None = None) -> pd.Series:
+                          extra: dict[str, pd.DataFrame] | None = None,
+                          signal_cache=None) -> pd.Series:
     """算参考策略在 `df`（它自己周期）上的持仓方向序列（+1 / 0 / -1）。
 
     和策略库里那条策略的回测口径一致：规则策略就跑 `run_strategy`，带因子
@@ -205,9 +214,16 @@ def compute_signal_series(ref_cfg, df: pd.DataFrame,
     p = str(base_period or getattr(ref_cfg, "period", "") or "1d")
     family = str(getattr(ref_cfg, "family", "rule") or "rule")
     if family == "rule":
-        base = run_strategy(df, getattr(ref_cfg, "rule_key", ""),
-                            dict(getattr(ref_cfg, "rule_params", {}) or {}),
-                            reverse=bool(getattr(ref_cfg, "rule_reverse", False)))
+        key = getattr(ref_cfg, "rule_key", "")
+        params = dict(getattr(ref_cfg, "rule_params", {}) or {})
+        reverse = bool(getattr(ref_cfg, "rule_reverse", False))
+        if signal_cache is not None:
+            from ttrade.rule_incremental import RuleCache
+            if signal_cache.rule_cache is None:
+                signal_cache.rule_cache = RuleCache()
+            base = signal_cache.rule_cache.compute(df, key, params, reverse)
+        else:
+            base = run_strategy(df, key, params, reverse=reverse)
         sig = base["signal"]
         mode = str(getattr(ref_cfg, "factor_mode", "") or "")
         keys = list(getattr(ref_cfg, "factor_keys", None) or [])
@@ -219,7 +235,7 @@ def compute_signal_series(ref_cfg, df: pd.DataFrame,
                     extra.setdefault(_p, _f)
             out = fstrat.run_rule_with_filter(
                 df, np.asarray(sig, dtype=int), mode, keys, fc,
-                extra=extra, base_period=p)
+                extra=extra, base_period=p, signal_cache=signal_cache)
             sig = out.df["signal"]
     elif family == "factor":
         mode = str(getattr(ref_cfg, "factor_mode", "") or "single")
@@ -232,7 +248,7 @@ def compute_signal_series(ref_cfg, df: pd.DataFrame,
             for _p, _f in fstrat.period_frames(fc, keys, p, frame_loader).items():
                 extra.setdefault(_p, _f)
         out = fstrat.run_factor_strategy(
-            df, mode, keys, fc, extra=extra, base_period=p)
+            df, mode, keys, fc, extra=extra, base_period=p, signal_cache=signal_cache)
         sig = out.df["signal"]
     else:
         return pd.Series(0.0, index=df.index, dtype=float)
@@ -269,7 +285,7 @@ def align_ref_signal(ref_signal: pd.Series, base_index,
                      index=idx, dtype=float)
 
 
-def apply_strategy_filter(rule_signal, ref_pos) -> np.ndarray:
+def apply_strategy_filter(rule_signal, ref_pos, cache=None) -> np.ndarray:
     """只在开仓那一刻按参考策略的持仓方向过滤（-1 / 0 / 1）。
 
     规则要开多 ⇒ `ref_pos == +1` 才放行；要开空 ⇒ `ref_pos == -1` 才放行。
@@ -280,9 +296,15 @@ def apply_strategy_filter(rule_signal, ref_pos) -> np.ndarray:
     r = np.asarray(rule_signal, dtype=float)
     p = np.asarray(ref_pos, dtype=float)
     n = min(len(r), len(p))
-    out = np.zeros(n, dtype=int)
-    cur = 0
-    for i in range(n):
+    arrays = (r[:n], p[:n])
+    if cache is not None:
+        start, out, cur = cache.begin(arrays, "strategy", 0)
+    else:
+        start, out, cur = 0, np.zeros(n, dtype=int), 0
+    checkpoint = cur
+    for i in range(start, n):
+        if i == n-1:
+            checkpoint = cur
         v = r[i]
         want = 1 if v > 0 else (-1 if v < 0 else 0)
         ref = p[i]
@@ -293,6 +315,8 @@ def apply_strategy_filter(rule_signal, ref_pos) -> np.ndarray:
         if cur == 0 and want in (1, -1) and ref_dir == want:
             cur = want
         out[i] = cur
+    if cache is not None:
+        cache.finish(arrays, "strategy", out, checkpoint)
     return out
 
 
@@ -305,6 +329,8 @@ def run_rule_with_strategy_filter(
     ref_period: str = "",
     frame_loader=None,
     extra: dict[str, pd.DataFrame] | None = None,
+    ref_signal: pd.Series | None = None,
+    signal_cache=None,
 ) -> fstrat.FactorOutcome:
     """规则策略 + 按策略过滤（与 `run_rule_with_filter` 同一返回类型）。
 
@@ -317,10 +343,20 @@ def run_rule_with_strategy_filter(
     if ref_df is None:
         ref_df = load_ref_frame(ref_cfg, "", bp, base_df=df,
                                 frame_loader=frame_loader)
-    ref_sig = compute_signal_series(ref_cfg, ref_df, base_period=rp,
-                                    frame_loader=frame_loader, extra=extra)
+    ref_cache = reference_cache(signal_cache)
+    ref_sig = (ref_signal if ref_signal is not None else
+               compute_signal_series(ref_cfg, ref_df, base_period=rp,
+                                     frame_loader=frame_loader, extra=extra,
+                                     signal_cache=ref_cache))
     ref_aligned = align_ref_signal(ref_sig, df.index, bp, rp)
-    filtered = apply_strategy_filter(rule_signal, ref_aligned.to_numpy())
+    if signal_cache is not None and signal_cache.strategy_filter_cache is None:
+        from ttrade.rule_incremental import ArrayCheckpoint
+        signal_cache.strategy_filter_cache = ArrayCheckpoint()
+    filtered = apply_strategy_filter(rule_signal, ref_aligned.to_numpy(),
+                                     signal_cache.strategy_filter_cache if signal_cache else None)
+    if signal_cache is not None:
+        from ttrade.rule_incremental import terminal_holding
+        signal_cache.held_bars = terminal_holding(filtered)
 
     out = df.copy()
     _drop = [c for c in ("entry_long", "entry_short", "exit_long", "exit_short",

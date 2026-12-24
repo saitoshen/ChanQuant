@@ -1831,6 +1831,12 @@ class MainWindow(QMainWindow):
         # 把「账户透视和交易」页的持仓/委托一起断掉；而研究页要的是纯行情，不带
         # 账户也能连（见 `LiveHub.start` 的空账户分支）。
         self.study_live = LiveController(self)
+        from gui.cross_refresh import CrossRefresh
+        self._study_cross_refresh = CrossRefresh(self)
+        self._study_cross_refresh.ready.connect(self._study_cross_ready)
+        self._study_cross_refresh.failed.connect(
+            lambda msg: self._log_live(f"截面实时刷新失败：{msg}"))
+        self._study_cross_plan = None
         self.trade_page = TradePage(self.live)
         self.pages.addWidget(self.trade_page)
         self.portfolio_page = PortfolioPage(
@@ -7806,7 +7812,7 @@ class MainWindow(QMainWindow):
     def _finish_cross(self, out, label: str, ccfg, frames: dict, period: str,
                       bt: BacktestConfig, missing: list[str],
                       step1_frames: dict | None = None,
-                      step2_frames: dict | None = None) -> None:
+                      step2_frames: dict | None = None, live=False) -> None:
         """截面回测收尾：包成 `Result` 挂到组合视图上。同步和线程两条路共用。"""
         if not out.ok:
             self._show_single_view()
@@ -7831,13 +7837,14 @@ class MainWindow(QMainWindow):
                    (out.score_step1 if getattr(out, "score_step1", None)
                     is not None else out.score)),
         )
-        self._show_port_view()
+        if not live:
+            self._show_port_view()
         self._set_cross_factor_tab_visible(True)
         # 交易记录按「品种」分：截面的每一笔只属于一个品种，名字写策略名会让
         # 几百行看起来像同一笔重复了
         self.view_port.show_result(
             None, None, res, None, ctx,
-            trades=[(t.symbol or label, t) for t in res.trades],
+            trades=[(t.symbol or label, t) for t in res.trades], keep_window=live,
         )
         self.res, self.bh, self.df_raw, self.df_sig = res, None, None, None
         self.factor_outcome = None
@@ -7860,7 +7867,31 @@ class MainWindow(QMainWindow):
             + miss_txt
         )
         self._set_status_tip("\n".join(str(x) for x in missing))
-        self._publish_port(res, label, period, bt.bars_per_year)
+        if not live:
+            self._publish_port(res, label, period, bt.bars_per_year)
+
+    def _start_study_cross_refresh(self):
+        plan = self._study_cross_plan
+        if not plan or self.family != FAMILY_CROSS:
+            return
+        ccfg, bt, frames, market, label, missing, s1, s2, fe, te = plan
+        if market != self.market:
+            return
+        try:
+            self._study_cross_refresh.start(
+                ccfg, bt, frames, lambda key, period: self.store.local(key, period),
+                market, AUX_DIR, s1, s2, fe, te)
+        except Exception as exc:
+            self._log_live(f"截面实时准备失败：{exc}")
+
+    def _study_cross_ready(self, value):
+        if not self.study_live.running or self.family != FAMILY_CROSS:
+            return
+        out, frames, s1, s2 = value
+        ccfg, bt, _, market, label, missing, *_ = self._study_cross_plan
+        if market == self.market:
+            self._finish_cross(out, label, ccfg, frames, ccfg.period, bt, missing,
+                               step1_frames=s1, step2_frames=s2, live=True)
 
     def _start_cross_worker(self, frames, ccfg, bt, label: str, period: str,
                             missing: list[str] | None = None,
@@ -7952,6 +7983,13 @@ class MainWindow(QMainWindow):
         if self._closing or seq != self._c_seq or seq == self._c_applied:
             return
         self._c_applied = seq
+        if out.ok:
+            self._study_cross_plan = (ccfg, bt, frames, self.market, out.label, missing,
+                                      step1_frames, step2_frames,
+                                      getattr(w, "factor_extra", None),
+                                      getattr(w, "timing_extra", None))
+            if self.study_live.running and self.family == FAMILY_CROSS:
+                self._start_study_cross_refresh()
         self._finish_cross(out, out.label, ccfg, frames, period, bt, missing,
                            step1_frames=step1_frames,
                            step2_frames=step2_frames)
@@ -8578,6 +8616,8 @@ class MainWindow(QMainWindow):
         研究页是调参的地方。每换一次就重连天勤、重补一遍历史，边拖滑杆边登录
         既慢又占连接 —— 要实时得自己再点一次。
         """
+        self._study_analysis_cache = None
+        self._study_cross_refresh.stop()
         if hasattr(self, "study_live") and self.study_live.running:
             self.study_live.stop(wait=False)
         if self._live_src == "study":
@@ -8608,9 +8648,12 @@ class MainWindow(QMainWindow):
 
     def _on_study_live_started(self, key: str) -> None:
         self._live_started_from(key, "study")
+        if self.family == FAMILY_CROSS:
+            self._start_study_cross_refresh()
 
     def _live_started_from(self, key: str, src: str) -> None:
         sym, _ex = split_key(key)
+        self._study_analysis_cache = None
         self._live_pending = False
         self._live_key = key
         # 图归最后启动的那条会话。两条同时跑时（研究页点了实时、交易页也连着），
@@ -8668,6 +8711,7 @@ class MainWindow(QMainWindow):
         self.lbl_live_msg.setText("实时已停止（只显示本地历史；连接在「账户透视和交易」页）")
 
     def _on_study_live_stopped(self) -> None:
+        self._study_cross_refresh.stop()
         if self.study_live.running:
             return
         self._sync_live_btn(False)
@@ -8787,6 +8831,13 @@ class MainWindow(QMainWindow):
             except Exception:                          # noqa: BLE001
                 pass
 
+    def _study_cache(self):
+        cache = getattr(self, "_study_analysis_cache", None)
+        if cache is None:
+            from ttrade.live_analysis_cache import LiveAnalysisCache
+            cache = self._study_analysis_cache = LiveAnalysisCache()
+        return cache
+
     def _apply_live_bars_impl(self, live_df, src: str) -> None:
         """实时 K 线到了：新 bar 就整体重算，同一根内只刷价格。"""
         if src != self._live_src:
@@ -8847,7 +8898,8 @@ class MainWindow(QMainWindow):
         if _sym_now and _ex_now:
             merged = frame_build.build_frame(
                 self._live_base, live_df, _sym_now, _ex_now, _period_now,
-                aux_dir=AUX_DIR)
+                aux_dir=AUX_DIR,
+                prefix_cache=self._study_cache().frame(self._live_key, _period_now))
         else:
             merged = tqlive.merge_live(self._live_base, live_df)
         if merged is None or merged.empty:
@@ -8900,19 +8952,22 @@ class MainWindow(QMainWindow):
             self.view.update_kline(merged)
             return
         period = self._live_period or self._period()
+        calc = merged
         key = self._live_key
         sym, _, ex = str(key).rpartition("_")
-        calc = merged
         try:
             raw = tqlive.live_tail(key, period)
             local = self.store.local(key, period) if (sym and ex) else None
-            if local is not None and len(local) and raw is not None and len(raw):
-                calc = frame_build.build_frame(local, raw, sym, ex, period,
-                                               aux_dir=AUX_DIR)
+            # The incoming frame already uses _live_base. Rebuild only if
+            # the store has replaced that base after a history refresh.
+            if (local is not None and local is not self._live_base and len(local)
+                    and raw is not None and len(raw)):
+                calc = frame_build.build_frame(
+                    local, raw, sym, ex, period, aux_dir=AUX_DIR,
+                    prefix_cache=self._study_cache().frame(key, period))
                 if self._live_aux_snap:
-                    calc = live_data.overlay_snapshot(
-                        calc, self._live_aux_snap, period)
-        except Exception:                    # noqa: BLE001 - 拿不到就按已建好的帧走
+                    calc = live_data.overlay_snapshot(calc, self._live_aux_snap, period)
+        except Exception:                    # noqa: BLE001
             calc = merged
         # 纯行情帧（OHLCV + 衍生列，还没接旧结果列 / signal）：给下方
         # `_present_live_result()` 当 `raw`（换个 bar 的 IC / 买卖持有基准要用）
@@ -8997,6 +9052,19 @@ class MainWindow(QMainWindow):
             except Exception:                # noqa: BLE001
                 pass
 
+    def _live_rule_state(self, key):
+        cache = self._study_cache().signal(
+            self._live_key, self._live_period or self._period(),
+            ("rule", self._live_seq, key, self._current_params(), self._rule_reverse()))
+        return cache
+
+    def _live_rule(self, df, key):
+        cache = self._live_rule_state(key)
+        from ttrade.rule_incremental import RuleCache
+        if cache.rule_cache is None:
+            cache.rule_cache = RuleCache()
+        return cache.rule_cache.compute(df, key, self._current_params(), self._rule_reverse())
+
     def _live_signal_only(self, df: pd.DataFrame) -> pd.DataFrame:
         """只给最后一根写 signal；不跑 `run_backtest`、不碰 res/trades。
 
@@ -9014,10 +9082,10 @@ class MainWindow(QMainWindow):
                     self._live_key or self.cb_symbol.currentData(), period, out)
                 if not sf or sf.get("ref_df") is None or sf["ref_df"].empty:
                     return out
-                rule = run_strategy(out, rk, self._current_params(),
-                                    reverse=self._rule_reverse())
+                rule = self._live_rule(out, rk)
                 res = sfilter.run_rule_with_strategy_filter(
-                    out, rule["signal"].to_numpy(int), **sf)
+                    out, rule["signal"].to_numpy(int),
+                    signal_cache=self._live_rule_state(rk), **sf)
                 for c in ("entry_long", "entry_short", "exit_long",
                           "exit_short", "stop_dist"):
                     if c in out.columns:
@@ -9034,8 +9102,7 @@ class MainWindow(QMainWindow):
                 # `pos` / `epx` / `entry_bar` 要一路带到今天，实测 sbbox_mini LC 5m
                 # 一笔持仓 4316 根 > 尾窗 600 根，从空仓起步会直接算错。
                 # 用户 2026-12-11：「其实应该是补数完后，重新回测一遍」。
-                sig = run_strategy(out, rk, self._current_params(),
-                                   reverse=self._rule_reverse())
+                sig = self._live_rule(out, rk)
                 # 补数段整段回填（同因子分支）：只写最后一根会让中间几根
                 # 留着完整回测时的旧值，和补进来的行情对不上。
                 # 只有**确知库尾**时才回填补数段；不知道库尾（还没取过本地帧）
@@ -9093,19 +9160,20 @@ class MainWindow(QMainWindow):
             # 不是每 tick，87ms 完全跟得上。
             tail = out
             extra = self._extra_periods(cfg, keys, period, self._live_key)
+            signal_cache = self._study_cache().signal(
+                self._live_key, period, (self._live_seq, self.factor_mode, keys, cfg))
             # 副周期（周线等）同样整段，理由同上：截了会和主周期口径不一致
             if self._filter_active():
                 rk = self.cb_strategy.currentData()
-                rule = run_strategy(tail, rk, self._current_params(),
-                                    reverse=self._rule_reverse())
+                rule = self._live_rule(tail, rk)
                 res = fstrat.run_rule_with_filter(
                     tail, rule["signal"].to_numpy(int),
                     self.factor_mode or "single", keys, cfg,
-                    extra=extra, base_period=period)
+                    extra=extra, base_period=period, signal_cache=signal_cache)
             else:
                 res = fstrat.run_factor_strategy(
                     tail, self.factor_mode or "single", keys, cfg,
-                    extra=extra, base_period=period)
+                    extra=extra, base_period=period, signal_cache=signal_cache)
             last = out.index[-1]
             if res.df is None or res.df.empty:
                 return out

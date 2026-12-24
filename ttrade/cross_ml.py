@@ -354,7 +354,7 @@ class CrossMlPredictor:
         panel = pd.DataFrame(parts).sort_index()
         return CX._cross_z(panel).dropna(how="all")
 
-    def predict(self, frames: dict) -> pd.DataFrame:
+    def predict(self, frames: dict, incremental=None) -> pd.DataFrame:
         """给出这一根 bar 上的横截面 z-score（和回测分数同口径）。"""
         # 🔴 幂等：同一根 bar（帧尾相同、品种集合相同）第二次调用直接复用
         # 上一次的面板。理由见 `__init__` 里 `last_id` 的注释 —— 调仓重试
@@ -366,16 +366,19 @@ class CrossMlPredictor:
         if idx_all:
             tail = max(p[-1] for p in idx_all if len(p))
         ident = (str(tail), tuple(sorted(str(k) for k in (frames or {}))))
-        if self.last_id == ident and self.last_panel is not None:
+        if (incremental is None and self.last_id == ident and self.last_panel is not None
+                and all(k in self._last_frames and self._last_frames[k].equals(v)
+                        for k, v in frames.items() if v is not None)):
             return self.last_panel.copy()
 
         parts: dict[str, float] = {}
         for key, df in (frames or {}).items():
             if df is None or df.empty:
                 continue
-            fm = F.factor_frame(df, self.keys,
-                                window=int(getattr(self.fcfg, "window", 252) or 252),
-                                method=str(getattr(self.fcfg, "method", "z") or "z"))
+            window = int(getattr(self.fcfg, "window", 252) or 252)
+            method = str(getattr(self.fcfg, "method", "z") or "z")
+            fm = (incremental.feature(key, df, self.keys, window, method)
+                  if incremental is not None else F.factor_frame(df, self.keys, window, method))
             if fm.empty:
                 continue
             row = fm.iloc[-1][self.keys].to_numpy(dtype=float).reshape(1, -1)
@@ -401,6 +404,7 @@ class CrossMlPredictor:
         panel = pd.Series(parts, name="pred").to_frame().T
         panel.index = pd.Index([ts])
         out = CX._cross_z(panel).dropna(how="all")
+        self._last_frames = {k: v.copy() for k, v in frames.items() if v is not None}
         self.last_id = ident
         self.last_panel = out
         return out.copy()

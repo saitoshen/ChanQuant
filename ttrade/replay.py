@@ -508,7 +508,7 @@ def _offline_frame_loader(key: str, market: str = ""):
 
 def run(cfg, df: pd.DataFrame | None, market: str = "",
         with_bh: bool = True, extra: dict | None = None,
-        strategy_filter: dict | None = None) -> Replay:
+        strategy_filter: dict | None = None, signal_cache=None) -> Replay:
     """按 `cfg` 跑一遍回测。出错不抛异常，写进 `Replay.error`。
 
     不抛异常是有意的：调用方是「双击一行看个图」，报错该显示在页面上，而不是
@@ -545,9 +545,14 @@ def run(cfg, df: pd.DataFrame | None, market: str = "",
                                  f"可用的代号有：{available_text()}"))
         rev = bool(getattr(cfg, "rule_reverse", False))
         try:
-            base = run_strategy(df, rule_key,
-                                dict(getattr(cfg, "rule_params", {}) or {}),
-                                reverse=rev)
+            params = dict(getattr(cfg, "rule_params", {}) or {})
+            if signal_cache is not None:
+                from ttrade.rule_incremental import RuleCache
+                if signal_cache.rule_cache is None:
+                    signal_cache.rule_cache = RuleCache()
+                base = signal_cache.rule_cache.compute(df, rule_key, params, rev)
+            else:
+                base = run_strategy(df, rule_key, params, reverse=rev)
         except Exception as exc:  # noqa: BLE001
             return Replay(error=f"策略计算失败：{exc}")
         rule_signal = base["signal"].to_numpy(int)
@@ -572,7 +577,7 @@ def run(cfg, df: pd.DataFrame | None, market: str = "",
             return Replay(error="按策略过滤：没有可用的参考策略或参考行情")
         try:
             out = sfilter.run_rule_with_strategy_filter(
-                df, rule_signal, **dict(sf_payload))
+                df, rule_signal, signal_cache=signal_cache, **dict(sf_payload))
         except Exception as exc:  # noqa: BLE001
             return Replay(error=f"按策略过滤计算失败：{exc}")
         flabel = f"{label} + 策略过滤（{out.label}）"
@@ -614,11 +619,13 @@ def run(cfg, df: pd.DataFrame | None, market: str = "",
     try:
         if rule_signal is None:
             out = fstrat.run_factor_strategy(df, mode or "single", keys, fc,
-                                             extra=_extra, base_period=period)
+                                             extra=_extra, base_period=period,
+                                             signal_cache=signal_cache)
         else:
             out = fstrat.run_rule_with_filter(df, rule_signal, mode or "single",
                                               keys, fc,
-                                              extra=_extra, base_period=period)
+                                              extra=_extra, base_period=period,
+                                              signal_cache=signal_cache)
     except Exception as exc:  # noqa: BLE001
         return Replay(error=f"因子计算失败：{exc}")
 
@@ -906,7 +913,8 @@ def run_cross(cfg, frames: dict[str, pd.DataFrame], market: str = "",
               timing_extra: dict[str, dict] | None = None,
               factor_extra: dict[str, dict] | None = None,
               step1_frames: dict[str, pd.DataFrame] | None = None,
-              step2_frames: dict[str, pd.DataFrame] | None = None) -> Replay:
+              step2_frames: dict[str, pd.DataFrame] | None = None,
+              signal_cache=None) -> Replay:
     """截面策略的离线回放。组合页双击一条截面策略走这里。
 
     截面要的是**一批**品种的行情，调用方按 `cfg.cross_symbols` 各自取好再递进来
@@ -976,7 +984,11 @@ def run_cross(cfg, frames: dict[str, pd.DataFrame], market: str = "",
         _lev = 1.0
     if abs(_lev - 1.0) > 1e-9:
         label += f" · ×{_lev:.1f} 杠杆"
+    if signal_cache is not None and signal_cache.cross_cache is None:
+        from ttrade.cross_incremental import CrossScoreCache
+        signal_cache.cross_cache = CrossScoreCache()
     out = cross_engine.run(frames, ccfg, bt,
+                           incremental=signal_cache.cross_cache if signal_cache else None,
                            profile=getattr(cfg, "cost_profile", "") or None,
                            label=label, timing_extra=timing_extra,
                            factor_extra=factor_extra,

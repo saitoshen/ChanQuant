@@ -498,7 +498,11 @@ def f_ch_slope_atr(df: pd.DataFrame) -> pd.Series:
 # 四、关键位（6）
 # ══════════════════════════════════════════════════════════════════════════
 def _level_block(df: pd.DataFrame, a: pd.Series):
-    last_ph, last_pl, PH, PL = _pivot_frame(df, RECENT_M)
+    return _level_from_pivots(df, a, _pivot_frame(df, RECENT_M))
+
+
+def _level_from_pivots(df: pd.DataFrame, a: pd.Series, pivots):
+    last_ph, last_pl, PH, PL = pivots
     high = df["high"].astype(float).values
     low = df["low"].astype(float).values
     av = a.values

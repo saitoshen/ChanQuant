@@ -320,6 +320,63 @@ def _is_rolled_live(live) -> bool:
     return True
 
 
+class LiveFramePrefix:
+    """复用未复权实时段不会改写的本地历史前缀。"""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.base = None
+        self.prefix = None
+        self.amount_prefix = None
+        self.amount_key = None
+
+    def merge(self, local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
+        # 已复权实时段可以覆盖整个重叠区，必须使用完整合并。
+        attrs = getattr(live, "attrs", {}) or {}
+        if (local is None or len(local) < 2 or live is None or live.empty
+                or attrs.get("live_is_adjusted") or _is_rolled_live(live)
+                or not local.index.is_monotonic_increasing
+                or not local.index.is_unique
+                or not live.index.is_monotonic_increasing
+                or not live.index.is_unique):
+            self.base = self.prefix = self.amount_prefix = None
+            self.amount_key = None
+            return merge_live(local, live)
+        # 本地历史缓存由调用方按库版本替换，不能就地修改。
+        if self.base is not local:
+            self.base = local
+            self.prefix = local.iloc[:-1]
+            self.amount_prefix = None
+            self.amount_key = None
+        tail = merge_live(local.iloc[-1:], live)
+        out = pd.concat([self.prefix, tail])
+        try:
+            if out.index.dtype != local.index.dtype:
+                out.index = out.index.astype(local.index.dtype)
+        except (AttributeError, TypeError):
+            pass
+        out.attrs = dict(local.attrs)
+        if tail.attrs.get("roll_merged") or local.attrs.get("roll_merged"):
+            out.attrs["roll_merged"] = True
+        return out
+
+    def fill_amount(self, merged, symbol, exchange):
+        from ttrade.frame_build import fill_amount
+
+        if self.base is None or self.prefix is None or len(merged) < len(self.prefix):
+            return fill_amount(merged, symbol, exchange)
+        key = (symbol, exchange)
+        if self.amount_prefix is None or self.amount_key != key:
+            self.amount_prefix = fill_amount(self.prefix, symbol, exchange)
+            self.amount_key = key
+        tail = fill_amount(merged.iloc[len(self.prefix):], symbol, exchange)
+        out = pd.concat([self.amount_prefix, tail])
+        out.attrs = dict(merged.attrs)
+        return out
+
+
 def merge_live(local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
     """把实时 K 线接到本地历史后面。
 

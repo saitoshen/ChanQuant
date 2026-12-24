@@ -22,6 +22,8 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
+from ttrade import rule_incremental as ri
+
 
 # ---------------------------------------------------------------- 基础指标
 def sma(s: pd.Series, n: int) -> pd.Series:
@@ -31,7 +33,7 @@ def sma(s: pd.Series, n: int) -> pd.Series:
 
 def ema(s: pd.Series, n: int) -> pd.Series:
     n = int(n)
-    return s.ewm(span=n, adjust=False, min_periods=n).mean()
+    return ri.ewm(s, 2.0 / (n + 1), n, ("ema", n))
 
 
 def true_range(df: pd.DataFrame) -> pd.Series:
@@ -51,7 +53,7 @@ def atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
     """Wilder 平滑 ATR。"""
     n = int(n)
     tr = true_range(df)
-    return tr.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
+    return ri.ewm(tr, 1.0 / n, n, ("atr", n))
 
 
 def _position_state(
@@ -77,9 +79,9 @@ def _position_state(
     else:
         so = short_out.fillna(False).to_numpy(dtype=bool)
 
-    pos = np.zeros(n, dtype=int)
-    cur = 0
-    for i in range(n):
+    start, pos, (cur,) = ri.loop(n, (0,))
+    for i in range(start, n):
+        ri.mark(i, n, (cur,))
         if cur == 1 and (lo[i] or si[i]):
             cur = 0
         elif cur == -1 and (so[i] or li[i]):
@@ -230,12 +232,9 @@ def strat_turtle(
     av = a.to_numpy()
 
     n = len(out)
-    sig = np.zeros(n, dtype=int)
-    pos = 0
-    extreme = np.nan   # 多头记最高价，空头记最低价
-    stop = np.nan
-
-    for i in range(n):
+    start, sig, (pos, extreme, stop) = ri.loop(n, (0, np.nan, np.nan))
+    for i in range(start, n):
+        ri.mark(i, n, (pos, extreme, stop))
         if np.isnan(av[i]):
             sig[i] = 0
             continue
@@ -313,10 +312,9 @@ def strat_sbbox_mini(
     xu, xd = (c < lo_x).to_numpy(), (c > hi_x).to_numpy()
 
     n = len(out)
-    sig = np.zeros(n, dtype=int)
-    pos = 0
-    epx = np.nan
-    for i in range(n):
+    start, sig, (pos, epx) = ri.loop(n, (0, np.nan))
+    for i in range(start, n):
+        ri.mark(i, n, (pos, epx))
         new_pos = pos
         if pos == 1:
             if cu[i] < epx - stop_mult * au[i] or xu[i]:
@@ -473,10 +471,9 @@ def strat_sbbox_ib(
     o_a = o.to_numpy(dtype=float)
     h_a = h.to_numpy(dtype=float)
     l_a = l.to_numpy(dtype=float)
-    sig = np.zeros(n, dtype=int)
-    pos = 0
-    stop = np.nan
-    for i in range(n):
+    start, sig, (pos, stop) = ri.loop(n, (0, np.nan))
+    for i in range(start, n):
+        ri.mark(i, n, (pos, stop))
         closed = False
         if pos == 1 and i > 0 and xl[i - 1]:
             pos, stop, closed = 0, np.nan, True
@@ -562,12 +559,8 @@ def strat_im_orb(
     np.maximum.at(day_hi, dd, h)
     np.minimum.at(day_lo, dd, l)
     day_open = np.full(nd, np.nan)
-    seen = np.zeros(nd, dtype=bool)
-    for i in range(n):
-        k = dd[i]
-        if not seen[k]:
-            seen[k] = True
-            day_open[k] = o[i]
+    _, first = np.unique(dd, return_index=True)
+    day_open[dd[first]] = o[first]
 
     # 参考振幅取**前** range_n 个交易日的全天振幅，绝不能用当天的 —— 当天的
     # 高低点是收盘后才知道的，拿它当门槛就是未来函数
@@ -580,15 +573,11 @@ def strat_im_orb(
     lower = day_open[dd] - vol_ratio * prev_rng[dd]
     atr_v = atr(out, atr_n).to_numpy(dtype=float)
 
-    sig = np.zeros(n, dtype=int)
-
     if intraday:
-        pos = 0
-        entry_px = np.nan
-        entry_atr = np.nan
-        entry_day = -1
-        last = -1
-        for i in range(n):
+        start, sig, (pos, entry_px, entry_atr, entry_day, last) = ri.loop(
+            n, (0, np.nan, np.nan, -1, -1), mode="intraday")
+        for i in range(start, n):
+            ri.mark(i, n, (pos, entry_px, entry_atr, entry_day, last))
             if pos != 0:
                 hit = False
                 if entry_atr == entry_atr:
@@ -618,9 +607,9 @@ def strat_im_orb(
             sig[i] = pos
     else:
         # 日线：一天一根，开盘价就是全天第一个价，突破后只能等收盘或次日平
-        pos = 0
-        entry_day = -1
-        for i in range(n):
+        start, sig, (pos, entry_day) = ri.loop(n, (0, -1), mode="daily")
+        for i in range(start, n):
+            ri.mark(i, n, (pos, entry_day))
             k = dd[i]
             if pos != 0 and k > entry_day:
                 pos = 0
@@ -708,12 +697,8 @@ def _day_blocks(day_key: np.ndarray, high: np.ndarray, low: np.ndarray,
     np.minimum.at(day_lo, dd, low)
 
     daily_open = np.full(nd, np.nan)
-    seen = np.zeros(nd, dtype=bool)
-    for i in range(len(dd)):
-        k = dd[i]
-        if not seen[k]:
-            seen[k] = True
-            daily_open[k] = open_[i]
+    _, first = np.unique(dd, return_index=True)
+    daily_open[dd[first]] = open_[first]
 
     prev_range = np.full(nd, np.nan)
     if nd > 1:
@@ -737,12 +722,8 @@ def _is_fin_futures(day_key: np.ndarray, ms: np.ndarray, has_night: bool) -> boo
     uday, inv = np.unique(day_key, return_inverse=True)
     inv = np.asarray(inv).reshape(-1)
     first = np.full(len(uday), np.nan)
-    seen = np.zeros(len(uday), dtype=bool)
-    for i in range(len(inv)):
-        k = inv[i]
-        if not seen[k]:
-            seen[k] = True
-            first[k] = ms[i]
+    _, indices = np.unique(inv, return_index=True)
+    first[inv[indices]] = ms[indices]
     if len(first) == 0:
         return False
     return bool(np.nanmedian(first) >= 555)
@@ -817,15 +798,10 @@ def _ria_break_core(df: pd.DataFrame, *, ratio: float, atr_n: int,
     stop_mult = float(stop_mult)
     hold_days = max(int(hold_days), 1)
 
-    sig = np.zeros(n, dtype=int)
-    pos = 0
-    entry_px = np.nan
-    entry_atr = np.nan
-    entry_day = -1
-    entry_cal = None
-    last_entry = -1             # 已开过仓的交易日序号：一天最多一笔
-
-    for i in range(n):
+    start, sig, (pos, entry_px, entry_atr, entry_day, entry_cal, last_entry) = ri.loop(
+        n, (0, np.nan, np.nan, -1, None, -1), mode=(fin, has_night))
+    for i in range(start, n):
+        ri.mark(i, n, (pos, entry_px, entry_atr, entry_day, entry_cal, last_entry))
         cur_day = dd[i]
         if pos != 0:
             hit = False
@@ -1041,15 +1017,10 @@ def strat_cta_break(
     day_ck = ck < 1200            # 12:00 之前算日盘检查点（日盘 09:00~15:15）
     day_end = 960                 # 16:00，留足国债 15:15 收盘
 
-    sig = np.zeros(n, dtype=int)
-    pos = 0
-    entry_px = np.nan
-    entry_atr = np.nan
-    entry_day = -1
-    entry_i = -1
-    checked = -1                # 已经看过检查点的交易日序号
-
-    for i in range(n):
+    start, sig, (pos, entry_px, entry_atr, entry_day, entry_i, checked) = ri.loop(
+        n, (0, np.nan, np.nan, -1, -1, -1))
+    for i in range(start, n):
+        ri.mark(i, n, (pos, entry_px, entry_atr, entry_day, entry_i, checked))
         cur_day = dd[i]
         if pos != 0:
             hit = False
@@ -1229,9 +1200,9 @@ def strat_a_vol_breakout(df: pd.DataFrame, max_price: float = 80.0,
 
     # 持仓状态机：满足条件当根出信号，引擎在**下一根开盘**成交；连持 hold_days 根
     hold = max(int(hold_days), 1)
-    sig = np.zeros(n, dtype=int)
-    left = 0
-    for i in range(n):
+    start, sig, (left,) = ri.loop(n, (0,))
+    for i in range(start, n):
+        ri.mark(i, n, (left,))
         if left > 0:
             sig[i] = 1
             left -= 1
@@ -2046,7 +2017,7 @@ def run_strategy(df: pd.DataFrame, key: str, params: dict | None = None,
 
 
 def next_levels(df: pd.DataFrame, key: str, params: dict | None = None,
-                reverse: bool = False) -> dict:
+                reverse: bool = False, cache=None) -> dict:
     """**正在走的这根** K 线的 K 线内参数：触发价 / 止损距离 / 出场标志。
 
     实盘只能拿已收盘的 bar 算指标，却要在还没走完的这根里判断价格有没有碰到
@@ -2069,11 +2040,14 @@ def next_levels(df: pd.DataFrame, key: str, params: dict | None = None,
         return {}
     if df is None or len(df) < 2:
         return {}
-    p = dict(spec.params)
-    if params:
-        p.update({k: v for k, v in params.items() if k in p})
-    out = spec.func(df, **p)
-    if reverse:
+    if cache is not None:
+        out = cache.compute(df, key, params, reverse)
+    else:
+        p = dict(spec.params)
+        if params:
+            p.update({k: v for k, v in params.items() if k in p})
+        out = spec.func(df, **p)
+    if reverse and cache is None:
         for a, b in (("entry_long", "entry_short"), ("exit_long", "exit_short")):
             va = out[a].to_numpy(dtype=float).copy()
             vb = out[b].to_numpy(dtype=float).copy()

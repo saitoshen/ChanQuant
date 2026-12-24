@@ -26,6 +26,8 @@ set "PY="
 set "PYW="
 set "PRELOG=%ROOT%output\launch_error.log"
 set "MPLCONFIGDIR=%ROOT%.mplcache"
+rem Enable per-strategy live queue / signal timing diagnostics for this launch.
+set "CHANQUANT_LIVE_PROFILE=1"
 if not defined LOCALAPPDATA set "LOCALAPPDATA=%USERPROFILE%\AppData\Local"
 set "ERRLOG=%LOCALAPPDATA%\ChanQuant\logs\error.log"
 

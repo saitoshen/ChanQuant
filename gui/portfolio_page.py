@@ -2594,7 +2594,9 @@ class EditDialog(QDialog):
         wu.setToolTip(
             "「标准化窗口」那个数的单位 —— 实盘信号按它折算，改了下一根就生效。\n"
             "和研究页是同一个字段（`factor_cfg.window_unit`），存库 / 导入导出都跟着走。")
-        j = wu.findData("bar" if str(fc.get("window_unit") or "day") == "bar" else "day")
+        # 与回放和实盘共用旧存档的读取规则，避免确认参数时把根数写成交易日。
+        unit = str(replay.factor_config(fc).window_unit or "bar").strip().lower()
+        j = wu.findData("bar" if unit == "bar" else "day")
         wu.setCurrentIndex(max(0, j))
         setattr(self, f"cb_{p}wunit", wu)
         form.addRow("窗口单位", wu)
@@ -4286,7 +4288,7 @@ class PortfolioPage(QWidget):
                                             str(period or ""))
 
     def _merge_seg(self, base, live, title: str = "", key: str = "",
-                   period: str = ""):
+                   period: str = "", prefix_cache=None):
         """把实时段拼到本地历史上，再挂衍生列（和实盘引擎同函数同顺序）。
 
         顺序固定为（同 `strategy_runner._signal_frame` + `_with_aux`）：
@@ -4316,7 +4318,8 @@ class PortfolioPage(QWidget):
         if live is None or not len(live):
             return _aux_only(base)
         try:
-            merged = frame_build.merge_for_signal(base, live, sym, ex, _per)
+            merged = frame_build.merge_for_signal(
+                base, live, sym, ex, _per, prefix_cache=prefix_cache)
         except Exception as exc:      # noqa: BLE001
             self._on_log(f"{title}：实时段拼不上（{type(exc).__name__}: {exc}），"
                          "回测只用本地历史")
@@ -4748,8 +4751,15 @@ class PortfolioPage(QWidget):
                 trades=[(t.symbol or rp.label, t) for t in rp.res.trades],
             )
             # 默认就接实时：历史底 + 逐品种实时 K 线（用户 2026-11-25）
+            live_payload = frames
+            if is_cross and isinstance(raw, tuple):
+                live_payload = (frames, raw[1])
+                if len(raw) == 3:
+                    stages = tuple({k: replay.window_of(v, cfg) for k, v in stage.items()}
+                                   if stage else None for stage in raw[2])
+                    live_payload = (frames, raw[1], stages)
             self._start_live(cfg, "cross" if is_cross else "multi",
-                             None, payload=frames)
+                             None, payload=live_payload)
             self._show_view("portfolio", f"{cfg.title()}｜{period}"
                                          + (f"｜{note}" if note else ""))
             if is_multi:
@@ -4884,6 +4894,10 @@ class PortfolioPage(QWidget):
         self._render()
 
     def _stop_live(self) -> None:
+        refresh = getattr(self, "_cross_refresh", None)
+        if refresh is not None:
+            refresh.stop()
+        self._view_analysis_cache = None
         self._live_timer.stop()
         # 作废还没跑完的「逐腿补数」时间片：换了策略 / 关了页面还接着跑旧的那份，
         # 会往新视图里塞旧品种的 K 线
@@ -4896,6 +4910,17 @@ class PortfolioPage(QWidget):
         self._live_syms = {}
         self._live_sid_sym = {}
         self._live_last_bar = None
+
+    def _view_cache(self):
+        cache = getattr(self, "_view_analysis_cache", None)
+        if cache is None:
+            from ttrade.live_analysis_cache import LiveAnalysisCache
+            cache = self._view_analysis_cache = LiveAnalysisCache()
+        return cache
+
+    def _view_replay(self, cfg, frame, key, period):
+        cache = self._view_cache().signal(key, period, cfg)
+        return replay.run(cfg, frame, with_bh=False, signal_cache=cache)
 
     def _start_live(self, cfg, kind: str, base, payload=None) -> None:
         """给「查看回测」的结果页挂上实时数据。
@@ -4913,6 +4938,10 @@ class PortfolioPage(QWidget):
         上周」，看起来就像 K 线页坏了。所以启动计时器前先主动补一次；补不到
         （没登录 / 没库尾）就安静留着，和以前一样。
         """
+        old = getattr(self, "_cross_refresh", None)
+        if old is not None:
+            old.stop()
+        self._view_analysis_cache = None
         self._live_timer.stop()
         self._live_cfg = cfg
         self._live_kind = kind
@@ -4939,6 +4968,50 @@ class PortfolioPage(QWidget):
             self._live_sid = parent
             self._catch_up_frames()
         self._live_timer.start()
+        if kind == "cross":
+            self._start_cross_refresh(cfg, payload)
+
+    def _start_cross_refresh(self, cfg, payload):
+        from gui.cross_refresh import CrossRefresh
+        if getattr(self, "_cross_refresh", None) is None:
+            self._cross_refresh = CrossRefresh(self)
+            self._cross_refresh.ready.connect(self._cross_view_ready)
+            self._cross_refresh.failed.connect(
+                lambda msg: self._on_log(f"截面实时刷新失败：{msg}"))
+        extra = None
+        s1 = s2 = None
+        frames = payload
+        if isinstance(payload, tuple):
+            frames, extra = payload[:2]
+            if len(payload) == 3:
+                s1, s2 = payload[2]
+        try:
+            market = replay.market_of(cfg)
+            bt = replay.make_bt(market, replay.resolve_allow_short(cfg), cfg)
+            bt.bars_per_year = replay.bars_per_year(cross_engine.close_panel(frames).index)
+            ccfg = replay.cross_config(cfg, bt, period=cfg.period,
+                                       step1_frames=s1, step2_frames=s2)
+            self._view_cross_context = (ccfg, bt)
+            self._cross_refresh.start(
+                ccfg, bt, frames, lambda key, period: self._loader(market, key, period),
+                market, step1=s1, step2=s2, factor_extra=extra, timing_extra=extra)
+        except Exception as exc:
+            self._on_log(f"截面实时准备失败：{exc}")
+
+    def _cross_view_ready(self, value):
+        if self._live_kind != "cross" or self._live_cfg is None:
+            return
+        out, frames, s1, s2 = value
+        ccfg, bt = self._view_cross_context
+        _, view = self._ensure_view("portfolio")
+        res = cross_engine.to_result(out, label=view.ctx.label, step=out.step,
+                                     bpy=bt.bars_per_year, initial_cash=bt.initial_cash)
+        ctx = copy.copy(view.ctx)
+        ctx.cross = (s2 or frames, ccfg, out.score_step1
+                     if out.score_step1 is not None else out.score)
+        ctx.leg_frames = frames
+        view.show_result(None, None, res, None, ctx, keep_window=True,
+                         trades=[(t.symbol or ctx.label, t) for t in res.trades])
 
     #: 逐腿补数 / 重算的**时间片**（秒）。见 `_catch_up_frames` 的注释：
     #: 几十条腿一口气跑完，主线程会僵住几十秒（2026-12-08 用户「点查看回测像卡死」）。
@@ -5015,7 +5088,8 @@ class PortfolioPage(QWidget):
             if live is None or not len(live):
                 live = self._live_seg((self._live_syms or {}).get(key, ""))
             merged = self._merge_seg(base, live, f"{cfg.title()} {key}",
-                                     key=key, period=job["period"])
+                                     key=key, period=job["period"],
+                                     prefix_cache=self._view_cache().frame(key, job["period"]))
             if merged is not base and len(merged) > len(base):
                 self._live_base[key] = merged
                 job["moved"] += 1
@@ -5026,7 +5100,7 @@ class PortfolioPage(QWidget):
                 if self._live_kind == "cross":
                     df_show = merged
                 else:
-                    rp = replay.run(self._leg_cfg(cfg, key), merged, with_bh=False)
+                    rp = self._view_replay(self._leg_cfg(cfg, key), merged, key, job["period"])
                     df_show = rp.df if rp.ok else merged
                     if rp.ok:
                         job["fresh"][key] = rp
@@ -5128,7 +5202,8 @@ class PortfolioPage(QWidget):
             if local is None or not len(local):
                 local = self._live_base
             df = self._merge_seg(local, live, cfg.title(), key=kk,
-                                 period=period)
+                                 period=period,
+                                 prefix_cache=self._view_cache().frame(kk, period))
             if df is None or df.empty:
                 return
             # 图上不能把「中间缺了几天」画成连续走势：本地历史停在 11-10、实时段
@@ -5143,7 +5218,8 @@ class PortfolioPage(QWidget):
                         f"K 线缺 {len(miss)} 个交易日（{miss[0]:%m-%d}~{miss[-1]:%m-%d}）："
                         "本地历史没补齐，实时段直接贴在旧数据后面。"
                         "策略此时不会交易，请先在「数据管理」补该品种历史")
-            rp = replay.run(cfg, df, extra=self._extra_periods(cfg))
+            rp = replay.run(cfg, df, extra=self._extra_periods(cfg),
+                            signal_cache=self._view_cache().signal(kk, period, cfg))
         except Exception as exc:  # noqa: BLE001
             # 红字只显示一行、几秒后就被别的消息盖掉；堆栈同时写进错误日志
             # （`logs/error_*.log`），下次报「实时 K 线刷新失败」能直接查
@@ -5218,7 +5294,8 @@ class PortfolioPage(QWidget):
                 if local is None or not len(local):
                     local = base[key]
                 merged = self._merge_seg(local, live, f"{cfg.title()} {key}",
-                                         key=key, period=period)
+                                         key=key, period=period,
+                                         prefix_cache=self._view_cache().frame(key, period))
                 if merged is None or merged.empty:
                     continue
                 base[key] = merged
@@ -5228,7 +5305,7 @@ class PortfolioPage(QWidget):
                     df_show = merged
                 else:
                     one = self._leg_cfg(cfg, key)
-                    rp = replay.run(one, merged, with_bh=False)
+                    rp = self._view_replay(one, merged, key, period)
                     df_show = rp.df if rp.ok else merged
                 view.update_leg_kline(key, df_show)
             except Exception as exc:  # noqa: BLE001
