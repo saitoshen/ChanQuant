@@ -5914,9 +5914,12 @@ def _run() -> tuple[bool, list[str]]:
                 r._live_prev_close = lambda st_, _td, v=lv: v
                 r._db_prev_close = lambda st_, _td, v=dv: v
             tqfetch.aligned_switch_table = lambda s, e, p="": table
-            r._roll_tbl = {}
+            # 三组模拟表共用同一品种和周期，分别隔离进程级缓存。
+            from collections import OrderedDict
+            from unittest.mock import patch
             r._pc_cache = {}
-            return r._day_base(st, td)[0]
+            with patch.object(R.roll_cache, "_tables", OrderedDict()):
+                return r._day_base(st, td)[0]
 
         old = tqfetch.aligned_switch_table
         try:
@@ -7789,6 +7792,10 @@ def _run() -> tuple[bool, list[str]]:
         win = Dummy()
         win._live_signal_only = GA.MainWindow._live_signal_only.__get__(
             win, Dummy)
+        for method in ("_study_cache", "_live_rule_state", "_live_rule"):
+            setattr(win, method, getattr(GA.MainWindow, method).__get__(win, Dummy))
+        win._live_key = "LC_GFEX"
+        win._live_seq = 1
         win.family = "rule"
         win._live_period = "1d_tq"
         # _live_signal_only 规则分支要查 _filter_active / _live_base，
