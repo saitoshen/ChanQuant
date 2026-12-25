@@ -404,6 +404,35 @@ class CtpError(RuntimeError):
 _GUARD_LOCK = threading.Lock()
 
 
+def _bind_api_proxy(api, expected):
+    """把工厂返回的 SWIG 代理限定在创建原生指针的通道。
+
+    多套 openctp 共用 SWIG 类型表，后加载的模块会覆盖同名指针的 Python
+    代理类。即使调用标准 CTP 工厂，返回的代理也可能指向融航的方法表。
+    仅修正这一实例，不改全局 swigregister，不复制指针或转移所有权。
+    必须在 RegisterFront / Init / Release 等任何实例调用前完成。
+    """
+    if api is None:
+        raise CtpError("CTP 未能创建 API 句柄")
+    if not isinstance(expected, type) or type(api) is expected:
+        return api
+    actual = type(api)
+    try:
+        if actual.__name__ != expected.__name__ or not hasattr(api, "this"):
+            raise TypeError("不是同名 SWIG 代理")
+        api.__class__ = expected
+        if type(api) is not expected:
+            raise TypeError("代理类型未生效")
+    except Exception as exc:
+        # 不能用错绑的 api.Release()，明确调用原工厂所属的包装函数。
+        expected.Release(api)
+        raise CtpError(f"CTP API 通道绑定失败：{actual} → {expected}") from exc
+    from ttrade import eventlog
+    eventlog.emit("monitor", f"CTP 已校正 {expected.__name__} 通道绑定"
+                  f" · {actual.__module__} → {expected.__module__}")
+    return api
+
+
 class _ChannelApi:
     """按 `self.cfg.channel` 拿**自己那套** CTP 模块（实例级，不是模块全局）。
 
@@ -533,13 +562,14 @@ class MdClient(_ChannelApi):
         spi = self._make_spi()
         self._spi = spi
         flow = _new_flow_dir("md")
-        # 建 → Init → 挂句柄整段持锁，理由同 `TraderClient.start()`
+        # 建 → 挂句柄 → Init整段持锁，理由同 `TraderClient.start()`
         with self._guard():
-            api = self._md.CThostFtdcMdApi.CreateFtdcMdApi(flow)
+            factory = self._md.CThostFtdcMdApi
+            api = _bind_api_proxy(factory.CreateFtdcMdApi(flow), factory)
+            self.api = api  # 注册或 Init 异常时，外层 stop 也能释放新句柄
             api.RegisterFront(self.cfg.md_front)
             api.RegisterSpi(spi)
             api.Init()
-            self.api = api
             self._instruments = list(instruments)
 
     def stop(self) -> None:
@@ -549,8 +579,10 @@ class MdClient(_ChannelApi):
             api, self.api = self.api, None
             self.ready.clear()
         if api is not None:
-            _release_api(api)
-            _retire_spi(getattr(self, "_spi", None))   # 同交易侧
+            try:
+                _release_api(api)
+            finally:
+                _retire_spi(getattr(self, "_spi", None))
 
     def wait_ready(self, timeout: float = 10.0) -> bool:
         return self.ready.wait(timeout)
@@ -740,7 +772,7 @@ def _new_flow_dir(kind: str) -> str:
     d = os.path.join(_flow_dir(),
                      f"{kind}_{os.getpid()}_{int(time.time())}_{next(_FLOW_SEQ)}")
     os.makedirs(d, exist_ok=True)
-    return d
+    return os.path.join(d, "")  # CTP 直接把文件名拼接到路径后
 
 
 # ------------------------------------------------------------------ 交易
@@ -831,8 +863,10 @@ def _release_api(api) -> None:
         return
     try:
         api.Release()
-    except Exception:                    # noqa: BLE001
-        pass
+    except Exception as exc:
+        from ttrade import eventlog
+        eventlog.emit("error", f"CTP Release 失败：{exc}")
+        raise
 
 
 def _crumb(text: str) -> None:
@@ -874,6 +908,9 @@ class TraderClient(_ChannelApi):
     def __init__(self, cfg: CtpConfig) -> None:
         self.cfg = cfg.fill_preset()
         self.api = None
+        self.front_seen = False
+        self._logging_out = False
+        self._logout_done = threading.Event()
         self.connected = threading.Event()      # 前置连上
         self.logged_in = threading.Event()      # 登录成功
         self.settled = threading.Event()        # 结算已确认（可以下单）
@@ -968,21 +1005,49 @@ class TraderClient(_ChannelApi):
         _retire_spi(getattr(self, "_spi", None))
         spi = self._make_spi()
         self._spi = spi
+        self.front_seen = self._logging_out = False
         flow = _new_flow_dir("td")
-        # 🔴 建 → Init → 挂句柄，整段必须在锁里。`Init()` 是异步的：它一返回
+        # 🔴 建 → 挂句柄 → Init，整段必须在锁里。`Init()` 是异步的：它一返回
         # 就可能已经连上前置，`OnFrontConnected` 在另一条线程上跑，而那个回调
         # 要 `self.api.ReqAuthenticate(...)`。不持锁的话这儿有个真实的空窗：
         # 回调先到 ⇒ `self.api` 还是 None ⇒ `None.ReqAuthenticate` /
         # `AttributeError` 被 SPI 自己的 except 吞成「认证请求失败」。
         with self._guard():
-            api = self._td.CThostFtdcTraderApi.CreateFtdcTraderApi(flow)
+            factory = self._td.CThostFtdcTraderApi
+            api = _bind_api_proxy(factory.CreateFtdcTraderApi(flow), factory)
+            self.api = api  # 注册或 Init 异常时，外层 stop 也能释放新句柄
             api.RegisterFront(self.cfg.td_front)
             api.RegisterSpi(spi)
             # 私有流用 QUICK：成交 / 委托回报尽快到，实盘下单后等一秒就能看到状态
             api.SubscribePrivateTopic(self._td.THOST_TERT_QUICK)
             api.SubscribePublicTopic(self._td.THOST_TERT_QUICK)
             api.Init()
-            self.api = api
+
+    def logout(self) -> None:
+        """最后一个持有者关闭时请求交易登出。等待回报时不能持有 API 锁。"""
+        from ttrade import eventlog
+        with self._guard():
+            if APP_EXITING or self.api is None or not self.logged_in.is_set() or self._logging_out:
+                return
+            self._logging_out = True
+            self.settled.clear()
+            self.logged_in.clear()
+            self._logout_done.clear()
+            self._logout_error = ""
+        try:
+            req = self._td.CThostFtdcUserLogoutField()
+            req.BrokerID = self.cfg.broker_id
+            req.UserID = self.cfg.user_id
+            rc = self._send("登出", lambda api: api.ReqUserLogout(req, self._next_req()))
+            if rc:
+                result = f"请求未受理（{rc}）"
+            elif not self._logout_done.wait(1.0):
+                result = "1 秒内未收到回执，继续释放连接"
+            else:
+                result = f"失败：{self._logout_error}" if self._logout_error else "柜台已确认"
+        except Exception as exc:
+            result = f"请求异常：{exc}"
+        eventlog.emit("monitor", f"CTP 交易登出 · 账户={self.cfg.name} · {result}")
 
     def stop(self) -> None:
         # 🔴 锁内只做「摘句柄」，`_release_api` 必须放到锁外：
@@ -996,10 +1061,10 @@ class TraderClient(_ChannelApi):
             for ev in (self.connected, self.logged_in, self.settled):
                 ev.clear()
         if api is not None:
-            _release_api(api)
-            # `Release()` 回来之后回调线程可能还没离开 Python 帧，别急着让
-            # GC 回收这个 director（见 `_RETIRED_SPI`）
-            _retire_spi(getattr(self, "_spi", None))
+            try:
+                _release_api(api)
+            finally:
+                _retire_spi(getattr(self, "_spi", None))
 
     def wait_ready(self, timeout: float = 15.0) -> bool:
         """等到「能下单」为止：登录 + 结算确认都完成。"""
@@ -1443,6 +1508,9 @@ class TraderClient(_ChannelApi):
             # ---- 连接 / 登录 ----
 
             def OnFrontConnected(self):  # noqa: N802
+                outer.front_seen = True
+                if getattr(outer, "_logging_out", False):
+                    return
                 outer.connected.set()
                 try:
                     req = outer._td.CThostFtdcReqAuthenticateField()
@@ -1473,6 +1541,8 @@ class TraderClient(_ChannelApi):
                     outer.last_error = f"认证请求失败：{exc}"
 
             def OnFrontDisconnected(self, nReason):  # noqa: N802
+                if getattr(outer, "_logging_out", False):
+                    return
                 outer.last_error = f"交易前置断开（{nReason}）"
                 outer.connected.clear()
                 outer.logged_in.clear()
@@ -1492,7 +1562,13 @@ class TraderClient(_ChannelApi):
                 except Exception:        # noqa: BLE001
                     pass
 
+            def OnRspUserLogout(self, pUserLogout, pRspInfo, nRequestID, bIsLast):
+                outer._logout_error = _err(pRspInfo)
+                outer._logout_done.set()
+
             def OnRspAuthenticate(self, pRspAuthenticateField, pRspInfo, nRequestID, bIsLast):  # noqa: N802
+                if getattr(outer, "_logging_out", False):
+                    return
                 err = _err(pRspInfo)
                 if err:
                     outer.last_error = f"认证失败：{err}"
@@ -1532,6 +1608,8 @@ class TraderClient(_ChannelApi):
                     outer.last_error = f"登录请求失败：{exc}"
 
             def OnRspUserLogin(self, pRspUserLogin, pRspInfo, nRequestID, bIsLast):  # noqa: N802
+                if getattr(outer, "_logging_out", False):
+                    return
                 err = _err(pRspInfo)
                 if err:
                     outer.last_error = f"登录失败：{err}"
@@ -1576,6 +1654,8 @@ class TraderClient(_ChannelApi):
                 outer.confirm_settlement(force=True)
 
             def OnRspSettlementInfoConfirm(self, pSettlementInfoConfirm, pRspInfo, nRequestID, bIsLast):  # noqa: N802
+                if getattr(outer, "_logging_out", False):
+                    return
                 err = _err(pRspInfo)
                 if err:
                     # 结算窗口里回「[26] 结算结果未就绪」是常态，隔几秒重发就好

@@ -4881,6 +4881,11 @@ class PortfolioPage(QWidget):
     @uitrace.timed(name="_on_snapshot")
     def _on_snapshot(self, key: str, snap: dict) -> None:
         self._snaps[key] = snap
+        plan = getattr(self, "_scheduled_plan", None)
+        if plan and key in plan:
+            active = {str(s.get("sid") or "").split(GROUP_SEP, 1)[0]
+                      for s in snap.get("slots", []) if s.get("running")}
+            self._scheduled_counts[key] = len(active & plan[key])
         for slot in snap.get("slots", []):
             sid = str(slot.get("sid") or "")
             self._slot_view[sid] = slot
@@ -6307,7 +6312,7 @@ class PortfolioPage(QWidget):
         return True
 
     @uitrace.timed(name="_start_all")
-    def _start_all(self) -> None:
+    def _start_all(self) -> dict | None:
         if not self._pool:
             self._on_failed("还没有策略，先在某个工作区里「从策略库添加」")
             return
@@ -6317,6 +6322,30 @@ class PortfolioPage(QWidget):
         # 当天还没更新过宏观 / 基本面就顺手补一次（不挡启动）
         self._ensure_macro_fresh_hook()
         self._apply_plan(groups)
+        return groups
+
+    def _track_scheduled_start(self, groups):
+        """按账户和父策略计数，实际运行状态只认本次启动后的新快照。"""
+        from ttrade import eventlog
+        plan = {key: {str(c.sid) for c in cfgs} for key, cfgs in groups.items()}
+        self._scheduled_plan = plan
+        self._scheduled_counts = {}
+        total = sum(map(len, plan.values()))
+        eventlog.emit("system", f"账户定时：已提交 {len(plan)} 组，共 {total} 条策略")
+
+        def report(final=False):
+            if self._scheduled_plan is not plan:
+                return
+            counts = self._scheduled_counts
+            running = sum(counts.values())
+            missing = len(plan) - len(counts)
+            eventlog.emit("system", f"账户定时：快照确认运行 {running}/{total} 条策略，"
+                          f"{missing} 组尚未返回快照")
+            if final or running == total:
+                self._scheduled_plan = None
+
+        for delay in (10_000, 60_000, 300_000):
+            QTimer.singleShot(delay, lambda last=delay == 300_000: report(last))
 
     @uitrace.timed(name="_start_workspace")
     def _start_workspace(self) -> None:
@@ -6507,6 +6536,7 @@ class PortfolioPage(QWidget):
         self._on_log(f"正在接入 {n} 个账户（登录成功后即开始按理论仓位下单）")
 
     def _stop_all(self) -> None:
+        self._scheduled_plan = None
         if not self.ctl.running:
             return
         self.ctl.stop()
@@ -7317,6 +7347,9 @@ class PortfolioPage(QWidget):
         self.btn_train.setEnabled(True)
 
     def _on_failed(self, msg: str) -> None:
+        if getattr(self, "_scheduled_plan", None):
+            from ttrade import eventlog
+            eventlog.emit("error", f"账户定时：策略运行异常，{msg}")
         self.lbl_msg.setText(msg)
         self.lbl_msg.setStyleSheet(f"color: {C_BAD}; font-size: 11px;")
 

@@ -774,7 +774,11 @@ class CtpHub:
 
     # ---- 生命周期 ----
 
-    def start(self) -> None:
+    def start_account(self, cancelled) -> None:
+        """仅账户页主动发起的请求允许重试未连上前置的会话。"""
+        self.start(cancelled=cancelled)
+
+    def start(self, cancelled=None) -> None:
         """登录。**幂等**：已经登上的直接返回（一条会话两个页面共用，见 hubreg）。
 
         串行化用的是 `_start_lock` 而不是可重入锁：第二个调用方会在这里等到
@@ -816,7 +820,10 @@ class CtpHub:
                     "实在不动就重启程序")
             try:
                 try:
-                    self._start_locked()
+                    if cancelled is None:
+                        self._start_locked()
+                    else:
+                        self._start_locked(cancelled)
                 except Exception as exc:
                     self._fail_at = time.monotonic()
                     self._fail_msg = str(exc)
@@ -856,7 +863,9 @@ class CtpHub:
             return True
         return (time.monotonic() - self._fail_at) < self.FAIL_COOLDOWN
 
-    def _start_locked(self) -> None:
+    def _start_locked(self, cancelled=None) -> None:
+        if cancelled is not None and (cancelled() or ctp_client_mod.APP_EXITING):
+            raise CtpError("登录已取消")
         self.check_deps()
         if not self.specs:
             raise CtpError(f"{self.PLATFORM} 会话至少要有一个账户")
@@ -877,38 +886,50 @@ class CtpHub:
         self.md = None
         self.trader = None
 
-        trader = self.make_trader(cfg)
-        # 🔴 `start()` 半路抛错（dll 没绑上 / Init 失败 / 参数被 SWIG 拒）时也要
-        # 把这条客户端收掉（2026-12-09 用户：「登录不上后，手动点登录也登不上，
-        # 但别的软件能登」）。原来只有「等超时」那条路会 `trader.stop()`，其余
-        # 异常路径下这条会话既没挂到 `self.trader` 上、也没人 Release ⇒ CTP 那边
-        # 残留一条 TCP 会话占着这个账户。之后无论点多少次登录，柜台看到的都是
-        # 「这户还在另一条流上」，而别的软件同时能登 —— 那是我们自己的障碍。
-        try:
-            trader.start()
-        except Exception:
-            try:
-                trader.stop()
-            except Exception:      # noqa: BLE001 - 收尾失败不能盖住原始错误
-                pass
-            raise
-        # 🔴 等的是「登录 + 结算确认」，不是「登录」。结算确认在收盘后的结算窗口里
-        # 常回「[26] 结算结果未就绪」，等几秒再发就好 —— 所以这里**边等边重发**，
-        # 而不是干等然后把整条会话判死。
-        # 🔴 2026-11-27：等待走 LOGIN_WAIT_SEC（默认 20，环境变量可调，用户
-        # 定 —— 并发撞前置已由 `_CONNECT_GATE` 解决，等待不必再放宽）；报错必须**说清卡在
-        # 哪一步** —— 原来只说「登录超时」、last_error 又是空的，用户完全没法
-        # 判断是前置没连上、认证没回还是结算没确认（当天快期能登、ChanQuant
-        # 不能，就是这种「无错误回包」的超时）。
+        from ttrade import eventlog
+
+        def check_cancel():
+            if cancelled is not None and (cancelled() or ctp_client_mod.APP_EXITING):
+                raise CtpError("登录已取消")
+
+        # 只有标准 CTP 从未收到前置回调时才重建一次。认证、密码和结算失败均不重试。
         wait_sec = self.login_wait_sec()
-        end = time.monotonic() + wait_sec
-        while not trader.wait_ready(1.0):
-            trader.confirm_settlement()
-            if time.monotonic() >= end:
-                err = trader.last_error or f"登录超时（{wait_sec:.0f} 秒）"
-                err += self._login_stage(trader) + self.login_hint(cfg)
-                trader.stop()
-                raise CtpError(err)
+        for attempt in (1, 2):
+            check_cancel()
+            trader = self.make_trader(cfg)
+            try:
+                trader.start()
+                end = time.monotonic() + wait_sec
+                while not trader.wait_ready(1.0):
+                    check_cancel()
+                    trader.confirm_settlement()
+                    if time.monotonic() >= end:
+                        err = trader.last_error or f"登录超时（{wait_sec:.0f} 秒）"
+                        err += self._login_stage(trader) + self.login_hint(cfg)
+                        retry = (attempt == 1 and cancelled is not None
+                                 and getattr(cfg, "channel", "") == "ctp"
+                                 and self.PLATFORM == "CTP" and not trader.last_error
+                                 and getattr(trader, "front_seen", True) is False
+                                 and not trader.connected.is_set()
+                                 and not trader.logged_in.is_set())
+                        if not retry:
+                            raise CtpError(err)
+                        break
+                else:
+                    check_cancel()
+                    trader.query_positions()
+                    break
+            except Exception:
+                try:
+                    trader.stop()
+                except Exception as exc:
+                    eventlog.emit("error", f"CTP 登录清理失败 · 账户={cfg.name} · {exc}")
+                raise
+            trader.stop()
+            check_cancel()
+            if trader.front_seen or trader.last_error:
+                raise CtpError(trader.last_error or err)
+            eventlog.emit("monitor", f"CTP 账户={cfg.name} · {err} · 已释放旧连接，重试一次")
         # 🔴 登录后的**第一拍只能发一个查询**（2026-11-23 融航 SA701）：
         # CTP 同一会话每秒最多一个查询请求，这里原来连着 `query_account()` +
         # `query_positions()`，柜台只受理第一个，第二个直接被流控丢掉 ——
@@ -917,7 +938,6 @@ class CtpHub:
         #
         # 现在只抢发**持仓**（它最要紧，界面一进来就要），资金交给
         # `pump_queries()` 的下一拍（`_query_turn=0` 就是「该发资金了」）。
-        trader.query_positions()
         self._query_turn = 0
         # 撤单要交易所代码，但**不查全量合约表**：SimNow 上是 1.6 万条、80 秒，
         # 而 CTP 一个会话是串行的 —— 流没结束之前报单会一直排队，界面表现就是
@@ -953,6 +973,7 @@ class CtpHub:
         # 对象时，谁先收尾都不该在表里留一条「refs>0 但 trader 已空」的僵尸。
         hubreg.forget(self)
         self._started = False
+        _nm = getattr(getattr(self, "spec", None), "name", "")
         try:
             from ttrade import crashlog
 
@@ -962,12 +983,22 @@ class CtpHub:
             pass
         md, self.md = self.md, None
         trader, self.trader = self.trader, None
-        for cli in (md, trader):
-            if cli is not None:
-                try:
-                    cli.stop()
-                except Exception:  # noqa: BLE001
-                    pass
+        from ttrade import eventlog
+        for kind, cli in (("行情", md), ("交易", trader)):
+            if cli is None:
+                continue
+            try:
+                if cli is trader and hasattr(cli, "logout"):
+                    cli.logout()
+            except Exception as exc:
+                eventlog.emit("error", f"{self.PLATFORM} 登出异常 · {_nm} · {exc}")
+            try:
+                cli.stop()
+            except Exception as exc:
+                eventlog.emit("error", f"{self.PLATFORM} {kind}释放失败 · {_nm} · {exc}")
+            else:
+                if not ctp_client_mod.APP_EXITING:
+                    eventlog.emit("monitor", f"{self.PLATFORM} {kind}连接已释放 · 账户={_nm}")
 
     def subscribe(self, symbol: str, exchange: str, period: str) -> None:
         """订阅一个合约的 tick。`symbol` 可以是品种（自动查主力）或具体合约。"""

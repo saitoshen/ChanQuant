@@ -36,7 +36,7 @@ from __future__ import annotations
 import queue
 import time
 
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
 from ttrade import hubreg
 from ttrade.tqlive import BACKENDS, BACKEND_LABELS, LiveHub, LiveState, merge_states
@@ -101,6 +101,13 @@ def _hub_online(hub) -> bool:
     except Exception:                                    # noqa: BLE001
         return False
     return bool(getattr(hub, "_started", False))
+
+
+def _account_log(name, message):
+    if not name or name == MARKET_KEY:
+        return
+    from ttrade import eventlog
+    eventlog.emit("system", f"账户「{name}」{message}")
 
 
 class HubSet:
@@ -272,11 +279,15 @@ class HubSet:
         `release()` 还对天勤的 hub 返回 True（它不进注册表），行为不变。
         """
         for hub in self._opened:
+            name = getattr(self, "account_name", "")
             try:
                 if hubreg.release(hub):
                     hub.close()
-            except Exception:  # noqa: BLE001
-                pass
+                    _account_log(name, "已执行连接关闭")
+                else:
+                    _account_log(name, f"账户页已断开，共享连接仍保留（剩余引用 {hubreg.refs(hub)}）")
+            except Exception as exc:
+                _account_log(name, f"关闭连接失败：{exc}")
         self._opened = []
         self.hubs.clear()
 
@@ -562,7 +573,10 @@ class LiveWorker(QObject):
                     self.log.emit(f"{label} 建立行情连接（全局唯一，之后共用）…")
                 else:
                     self.log.emit(f"正在连接{label}…")
-                hub.start()          # 幂等：复用已有会话时立刻返回
+                if not pure and hasattr(type(hub), "start_account"):
+                    hub.start_account(lambda: self._stop)
+                else:
+                    hub.start()
             except Exception as exc:  # noqa: BLE001
                 errors[name] = f"{type(exc).__name__}: {exc}"
                 self.log.emit(f"{label} 连接失败：{errors[name]}")
@@ -584,6 +598,10 @@ class LiveWorker(QObject):
             return
 
         hs = HubSet(hubs, self.feed)
+        hs.account_name = getattr(self.spec, "name", "")
+        if self._stop:
+            hs.close()
+            return
         bad = hs.subscribe(self.symbol, self.exchange, self.period)
         for name in bad:
             label = BACKEND_LABELS.get(name, name)
@@ -675,7 +693,7 @@ class LiveWorker(QObject):
                             self.log.emit(f"{label}连接中断：{exc}，已从本次会话摘除")
                             hs.hubs.pop(name, None)
                             if not hs.hubs:
-                                self.failed.emit("所有柜台都已断开")
+                                self.failed.emit(f"所有柜台都已断开，{label}：{exc}")
                                 self._stop = True
                         break
                 if self._stop:
@@ -842,6 +860,49 @@ def _merge_pend(cur: list, new: list, busy: set) -> list:
     return out
 
 
+class _SessionEvents(QObject):
+    """在控制器线程接收回调，旧会话迟到的通知不能影响同名新会话。"""
+    def __init__(self, controller, session):
+        super().__init__(controller)
+        self.ctl, self.session = controller, session
+
+    def current(self):
+        return self.ctl._sessions.get(self.session.name) is self.session
+
+    @Slot(str)
+    def ready(self, key):
+        if self.current():
+            self.ctl._on_ready(self.session.name, key, self.session.worker)
+
+    @Slot(str)
+    def failed(self, msg):
+        if self.current():
+            self.ctl._on_failed(self.session.name, msg, self.session.worker)
+
+    @Slot(object)
+    def bars(self, df):
+        if self.current():
+            self.ctl._on_bars(self.session.name, df)
+
+    @Slot(object)
+    def aux(self, snap):
+        if self.current():
+            self.ctl._on_aux(self.session.name, snap)
+
+    @Slot(object)
+    def state(self, state):
+        if self.current():
+            self.ctl._on_state(self.session.name, state)
+
+    @Slot()
+    def finished(self):
+        if self.current():
+            self.ctl._on_thread_finished(self.session.name, self.session.thread)
+        else:
+            self.ctl._finish_close(self.session.name, self.session.thread)
+        self.deleteLater()
+
+
 class LiveController(QObject):
     """主线程这一侧：起停线程、转发信号、排队界面操作。
 
@@ -884,6 +945,7 @@ class LiveController(QObject):
         self._emitted_key = ""
         self._stop_notified = False
         # 串行登录：待登队列（每项带自己的品种/周期参数）、正在登的那个
+        self._closing_threads = {}
         self._login_pend: list = []
         self._login_one = ""
         self._login_active = False
@@ -939,6 +1001,14 @@ class LiveController(QObject):
         """真连上的账户名（纯行情会话不算账户）。"""
         return {n for n, s in self._sessions.items()
                 if s.ready and n != MARKET_KEY}
+
+    @property
+    def login_busy(self):
+        return self._login_active or bool(self._login_pend)
+
+    @property
+    def ready_tq_names(self):
+        return {name for name in self.ready_names if self._sessions[name].backend == "tq"}
 
     def _primary(self) -> _Session | None:
         """K 线与盘口的来源。多柜台时认 `feed` 指定的那家，否则取第一条。"""
@@ -1019,6 +1089,8 @@ class LiveController(QObject):
                 else:
                     self.log.emit("这些账户已经连着、或者在排队 / 正在登录，不重复登录")
                 return
+            self._all_ready_timer.stop()
+            self._feed_ready_sent = False
             self._login_active = True
             self._start_next_login()
             return
@@ -1027,6 +1099,10 @@ class LiveController(QObject):
     def _start_next_login(self) -> None:
         """起待登队列里的下一个账户；队列空了就宣布这一批结束。"""
         while self._login_pend:
+            name = self._login_pend[0][1]
+            if name in self._closing_threads:
+                _account_log(name, "等待上一条会话退出后再登录")
+                return
             spec, name, ctx = self._login_pend.pop(0)
             if name in self._sessions:
                 continue            # 排队期间被别的路径连上了，跳过
@@ -1073,12 +1149,13 @@ class LiveController(QObject):
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.ready.connect(lambda key, n=name, w=worker: self._on_ready(n, key, w))
-        worker.bars.connect(lambda df, n=name: self._on_bars(n, df))
-        worker.aux_snapshot.connect(lambda snap, n=name: self._on_aux(n, snap))
-        worker.state.connect(lambda st, n=name: self._on_state(n, st))
+        events = _SessionEvents(self, sess)
+        worker.ready.connect(events.ready)
+        worker.bars.connect(events.bars)
+        worker.aux_snapshot.connect(events.aux)
+        worker.state.connect(events.state)
         worker.log.connect(self.log)
-        worker.failed.connect(lambda msg, n=name, w=worker: self._on_failed(n, msg, w))
+        worker.failed.connect(events.failed)
         worker.order_sent.connect(self.order_sent)
         # `run()` 有两种提前返回：连接失败、行情中断。两种都不会回到 while 循环，
         # 而线程的事件循环还开着 —— 不显式 quit 的话 `finished` 永不发，
@@ -1086,8 +1163,8 @@ class LiveController(QObject):
         worker.failed.connect(thread.quit)
         # worker 循环结束就退线程，再让 Qt 回收
         thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(events.finished)
         thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(lambda n=name, t=thread: self._on_thread_finished(n, t))
         sess.worker, sess.thread = worker, thread
         self._sessions[name] = sess
         self._stop_notified = False
@@ -1096,25 +1173,58 @@ class LiveController(QObject):
 
     def stop(self, wait: bool = False) -> None:
         """断开**全部**账户。"""
+        was_running = bool(self._sessions)
+        self._login_pend.clear()
+        self._login_active = False
+        self._login_one = ""
+        self._all_ready_timer.stop()
         for name in list(self._sessions):
             self.stop_one(name, wait=wait)
+        if was_running and not self._stop_notified:
+            self._stop_notified = True
+            self._emitted_key = ""
+            self.stopped.emit()
+
+    @property
+    def login_result_pending(self):
+        return self._all_ready_timer.isActive()
+
+    def _finish_close(self, name, thread):
+        if self._closing_threads.get(name) is not thread:
+            return
+        del self._closing_threads[name]
+        _account_log(name, "账户会话线程已退出")
+        if self._login_active and not self._login_one:
+            self._start_next_login()
 
     def stop_one(self, name: str, wait: bool = False) -> bool:
         """只断开这一个账户，其余会话照跑。返回是否真停了一条。"""
+        queued = any(item[1] == name for item in self._login_pend)
+        self._login_pend = [item for item in self._login_pend if item[1] != name]
+        if queued and self._login_active and not self._login_one:
+            self._start_next_login()
         sess = self._sessions.pop(str(name or ""), None)
         if sess is None or sess.worker is None:
             return False
+        self._closing_threads[name] = sess.thread
+        _account_log(name, "请求登出并断开连接" if sess.ready else "取消登录")
         sess.worker.stop()
         if wait:
             # 最多等 5 秒：worker 里可能正卡在 wait_update(0.8) 或一次下载里
             sess.thread.quit()
-            sess.thread.wait(5000)
+            if sess.thread.wait(5000):
+                self._finish_close(name, sess.thread)
         else:
             sess.thread.quit()
+        self._login_step_done(name)
         # 这一路的账户快照要立刻扔掉，不然界面上它还挂在那儿（数字不再更新，
         # 看着像「连着的账户不动了」）
         self._emit_state()
         self._emit_sessions()
+        if not self._sessions and not self._stop_notified:
+            self._stop_notified = True
+            self._emitted_key = ""
+            self.stopped.emit()
         return True
 
     # ---- worker 回传 ----
@@ -1175,6 +1285,7 @@ class LiveController(QObject):
             # 老线程迟到的失败：同名账户已经重登过一条新会话，别用它的错误去
             # 拆掉新会话（否则用户会看到「刚连上又显示未连接」）
             return
+        _account_log(name, ("连接中断：" if sess and sess.ready else "登录失败：") + msg)
         # 只有一个账户时别加前缀（「天勤：还没连上柜台」读着别扭），多账户才加
         if len(self._sessions) > 1:
             msg = f"{name}：{msg}"
@@ -1216,6 +1327,8 @@ class LiveController(QObject):
             # 老线程退出时不能把新的那条从表里删掉 —— 删了界面上就变成
             # 「明明连上了却显示未连接、下单说还没连柜台」
             return
+        if cur is not None:
+            _account_log(name, "账户会话已断开" if cur.ready else "登录线程已退出")
         # 先轮到下一户（串行登录）。`_start_one` 在返回前就把新会话登记进
         # `_sessions`，这样下面那句「全都断了」不会在「上一户刚退、下一户还没
         # 起来」的空档里误报一次 `stopped` —— `_on_stopped` 会清掉定时登录的

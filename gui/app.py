@@ -1945,6 +1945,8 @@ class MainWindow(QMainWindow):
         # 其余场次和手动点击仍直接启动，不被网络请求拖住。
         self.trade_page.start_all_requested.connect(self._on_scheduled_start_all)
         self.trade_page.stop_all_requested.connect(self.portfolio_page._stop_all)
+        self.portfolio_page.btn_stop.clicked.connect(
+            lambda: self.trade_page._cancel_scheduled_start("手动停止全部"))
         self._wire_live()
         self._wire_study_live()
         # 行情源：**程序打开就连上默认源**（天勤），不等用户点。
@@ -8309,8 +8311,11 @@ class MainWindow(QMainWindow):
             self._start_all_now()
             return
         th = getattr(self, "_switch_thread", None)
-        if th is not None and th.isRunning():
-            return                          # 这一批已经发起过（feed_ready + all_ready）
+        if th is not None:
+            if self._switch_ticket is not self.trade_page._acc_ticket:
+                self.trade_page.on_log("夜盘启动前：上一批仍在预刷，按现有切换表启动")
+                self._start_all_now()
+            return
         api = None
         try:
             api = (self.trade_page.live.live_api()
@@ -8334,6 +8339,7 @@ class MainWindow(QMainWindow):
             self._start_all_now()
             return
         self._switch_prefetch_done = False
+        self._switch_ticket = ticket = self.trade_page._acc_ticket
         worker = SwitchFetchWorker(api, pairs)
         thread = QThread(self)
         worker.moveToThread(thread)
@@ -8342,10 +8348,11 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._on_switch_fetch_failed)
         worker.done.connect(thread.quit)
         worker.failed.connect(thread.quit)
+        thread.finished.connect(self._switch_finished)
         thread.finished.connect(thread.deleteLater)
         self._switch_worker, self._switch_thread = worker, thread
         # 看门狗：网络慢 / 天勤不回也不能拖到开盘之后
-        QTimer.singleShot(45_000, self._on_switch_fetch_timeout)
+        QTimer.singleShot(45_000, lambda: self._on_switch_fetch_timeout(ticket))
         self.trade_page.on_log(
             f"夜盘启动前：先从已有天勤会话刷一次主力切换表（{len(pairs)} 个品种）")
         thread.start()
@@ -8369,26 +8376,40 @@ class MainWindow(QMainWindow):
         self._finish_switch_prefetch(
             f"夜盘启动前：切换表刷新失败（{msg}），按旧表启动全部策略")
 
-    def _on_switch_fetch_timeout(self) -> None:
-        th = getattr(self, "_switch_thread", None)
-        if th is not None and th.isRunning() and not self._switch_prefetch_done:
+    def _switch_finished(self):
+        self._switch_worker = self._switch_thread = None
+
+    def _on_switch_fetch_timeout(self, ticket) -> None:
+        if ticket is self._switch_ticket and not self._switch_prefetch_done:
             self._finish_switch_prefetch(
                 "夜盘启动前：切换表刷新超时（45 秒），按旧表启动全部策略")
 
     def _finish_switch_prefetch(self, note: str) -> None:
-        if getattr(self, "_switch_prefetch_done", False):
-            return                          # worker 成功和看门狗可能同时到
+        if self._switch_prefetch_done:
+            return
         self._switch_prefetch_done = True
+        if self._switch_ticket is not self.trade_page._acc_ticket:
+            self.trade_page.on_log("夜盘启动前：原场次已取消，忽略预刷结果")
+            return
         self.trade_page.on_log(note)
         self._start_all_now()
 
     def _start_all_now(self) -> None:
-        """真正进入组合页「启动全部」（夜盘预刷完成后走这里）。"""
+        page = self.trade_page
+        if self._closing or not page._start_authorized():
+            page._cancel_scheduled_start("启动前复核未通过")
+            return
+        # 先消费再调用，避免重入或迟到事件重复启动。
+        page._acc_ticket = None
+        page._acc_start_session = ""
         try:
-            self.trade_page._acc_start_session = ""
-        except Exception:                   # noqa: BLE001
-            pass
-        self.portfolio_page._start_all()
+            groups = self.portfolio_page._start_all()
+            if groups:
+                self.portfolio_page._track_scheduled_start(groups)
+            else:
+                page.on_log("账户定时：启动全部未通过检查，" + self.portfolio_page.lbl_msg.text())
+        except Exception as exc:
+            page.on_log(f"账户定时：启动全部失败，{type(exc).__name__} {exc}")
 
     def _on_trade_connect(self, payload) -> None:
         """从「账户透视和交易」页点「连接」：这是**唯一**会去连柜台的入口。

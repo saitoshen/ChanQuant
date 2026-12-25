@@ -879,15 +879,14 @@ class TradePage(QWidget):
         # 就什么都不做）。
         self._acc_cfg = load_acc_timer()
         self._acc_last = ""
-        # 定时登录是异步的：发出 connect_requested 时账户还没连上。等 `started`
-        # 真的到了再启策略，这个标志就是「这一场登录之后要补一次启动全部」。
+        self._acc_targets = set()
+        self._acc_ticket = None
+        # 就绪时只发一次请求。夜盘预刷期间保留场次凭据，取消时立即失效。
         self._acc_start_all_pending = False
         #: 这一批定时登录属于哪个场次（"夜盘" / "日盘" / ""）。夜盘启动时
         #: 主窗口会先刷一次主力切换表再「启动全部」（夜盘 21:00 才生效的换月
         #: 进不了 15:30 那份盘后表，见 `MainWindow._on_scheduled_start_all`）。
         self._acc_start_session = ""
-        #: 这一批的「启动全部」是否已经由 `feed_ready`（天勤就绪）触发过
-        self._started_by_feed_ready = False
         self._build()
         # 默认全勾：以前是「下拉框选中谁就连谁」，现在多个账户并存，全勾等于
         # 保持原来的行为；用户想只连一个，取消其余勾选即可
@@ -2212,6 +2211,7 @@ class TradePage(QWidget):
         if dlg.exec() != QDialog.Accepted:
             return
         self._acc_cfg = dlg.result_cfg()
+        self._cancel_scheduled_start("定时配置已修改")
         save_acc_timer(self._acc_cfg)
         self._sync_acc_btn()
         self.on_log(
@@ -2236,10 +2236,28 @@ class TradePage(QWidget):
                f"登出 → 停止全部策略：{'开' if cfg.get('stop_all_on_logout') else '关'}")
             + ("" if on else "\n\n当前：**未启用**（点开勾上「启用」）"))
 
+    def _cancel_scheduled_start(self, reason):
+        if self._acc_ticket is not None:
+            self.on_log(f"账户定时：取消待启动请求（{reason}）")
+        self._acc_ticket = None
+        self._acc_targets.clear()
+        self._acc_start_all_pending = False
+        self._acc_start_session = ""
+
+    def _start_authorized(self):
+        return (self._acc_ticket is not None and self._acc_cfg.get("enabled")
+                and self._acc_cfg.get("start_all_on_login")
+                and bool(self.live.ready_names & self._acc_targets))
+
     def _acc_tick(self) -> None:
         due = acc_due(self._acc_cfg, datetime.now(), self._acc_last)
         if due is None:
+            # 独立于 all_ready 的兜底。仅在本批确实就绪且登录队列已排空时补发。
+            if self._acc_start_all_pending and not self.live.login_busy:
+                self.on_log("账户定时：心跳复核登录结果")
+                self._on_all_ready()
             return
+        self._cancel_scheduled_start("场次切换")
         kind, label, token = due
         self._acc_last = token
         hhmm = token[-5:]
@@ -2259,14 +2277,18 @@ class TradePage(QWidget):
                 self.on_log(f"账户定时：{label} {hhmm} 到点，勾选的账户都连着，不重复登录")
                 return
             self._batch_names = {s.name for s in todo}
-            self.connect_requested.emit((todo, self.cb_feed.currentData() or ""))
             start_all = bool(self._acc_cfg.get("start_all_on_login"))
+            if start_all:
+                self._acc_targets = set(self._batch_names)
+                self._acc_ticket = object()
             self._acc_start_all_pending = start_all
             # 只有夜盘这一场才需要先刷切换表；日盘（08:55）走原来的直接启动
             self._acc_start_session = (label if (start_all and label == "夜盘") else "")
-            self._started_by_feed_ready = False     # 新一批，重新计
             self.on_log(f"账户定时：{label} {hhmm} 自动登录（{len(todo)} 个账户）"
                         + ("，连接成功后启动全部策略" if start_all else ""))
+            self.connect_requested.emit((todo, self.cb_feed.currentData() or ""))
+            if self._acc_start_all_pending and not self.live.login_busy:
+                self._on_all_ready()
         else:
             self._acc_start_session = ""        # 这一场结束了，别留给下一场
             if not self.live.running:
@@ -2288,61 +2310,27 @@ class TradePage(QWidget):
         # 还没连上的柜台下单。改成等 `all_ready`（队列排空那一刻），见下。
 
     def _on_feed_ready(self) -> None:
-        """天勤那一户就绪：立刻启动全部策略（2026-12-10 用户）。
-
-        「只要天勤行情源的账户登录成功，就可以启动全部策略了，因为策略可能要
-        用到天勤的行情源来补数据」。
-
-        为什么以前不行：等的是 `all_ready` = **整批串行登录排完**。CTP 三户串行
-        每户十几秒到几十秒，加起来能拖几分钟；而那几分钟里策略一条都没起，
-        界面上一片「未连接」—— 用户看到的就是「账户都登录好了，策略没自动启动」。
-
-        策略启动**不依赖 CTP**：它先连行情源、补历史、算信号，下单是之后的事
-        （`_start_all` 内部自己按账户起会话）。所以天勤一到就能起。
-
-        只在这一批勾了「登录后启动全部」时才动（`_acc_start_all_pending`）；
-        手动点「连接」不触发 —— 那个语义是「就连账户」，不是「顺便跑策略」。
-        """
-        if not self._acc_start_all_pending or self._started_by_feed_ready:
+        """只有本批定时登录的天勤账户就绪才提前启动。"""
+        if not self._acc_start_all_pending or not self._start_authorized():
             return
-        self._started_by_feed_ready = True
-        self.on_log("账户定时：天勤行情源已就绪，先启动全部策略"
-                    "（CTP 等柜台继续在后台登录）")
+        if not (self.live.ready_tq_names & self._acc_targets):
+            return
+        self._acc_start_all_pending = False
+        self.on_log("账户定时：本批天勤账户就绪，发出启动全部请求")
         self.start_all_requested.emit()
 
     def _on_all_ready(self) -> None:
-        """串行登录全部排完：这一刻才启动全部策略。
-
-        以前是「第一个连上就启」—— 那时多账户是一批同时连的，没有可靠的
-        「全部完成」信号，早一点比晚一点安全。现在串行之后这个时刻是确定的。
-        一个都没连上就不启（`running` 为假），`_on_stopped` 也会清掉这个标记。
-
-        🔴 每一步都写日志（2026-12-10 用户报「账户自动登录了，策略没自动启动」）：
-        原来三个 `return` 分支里有**两个是静默的**（`not pending` 直接返回、
-        `not running` 只写一句），出了事只能靠猜「信号没发到」还是「标记不对」。
-        这个函数一天只在定时那一刻跑一次，多写一行日志的成本可以忽略。
-        """
-        self.on_log(
-            f"账户定时：串行登录排完（待启动标记={self._acc_start_all_pending}，"
-            f"running={bool(self.live.running)}）")
-        if self._started_by_feed_ready:
-            # 天勤那一户先就绪时已经启动过了（见 `_on_feed_ready`），
-            # 这里不能再启一遍 —— 重复 `_start_all` 会把已在跑的槽位重建，
-            # 首屏白白卡一次
-            self.on_log("账户定时：策略已在天勤就绪时启动，跳过")
-            self._acc_start_all_pending = False
-            return
+        """排空后只消费一次，手动登录和无关账户不能触发定时任务。"""
+        self._log_batch_result()
         if not self._acc_start_all_pending:
-            # 手动点「连接」也要有收尾结算：漏了谁、谁没连上，必须在日志里
-            # 说清楚 —— 用户 2026-12-09 的原话是「界面上看不出少了谁」
-            self._log_batch_result()
+            return
+        if not self._start_authorized():
+            self._cancel_scheduled_start("本批没有成功登录的账户或联动已关闭")
             return
         self._acc_start_all_pending = False
-        if not self.live.running:
-            self.on_log("账户定时：这一批一个账户都没连上，不启动策略")
-            return
+        n = len(self.live.ready_names & self._acc_targets)
+        self.on_log(f"账户定时：本批已就绪 {n}/{len(self._acc_targets)} 户，发出启动全部请求")
         self.start_all_requested.emit()
-        self.on_log("账户定时：账户已全部连上，启动全部策略")
 
     def _log_batch_result(self) -> None:
         """这一批串行登录排完：把「连上几户 / 谁没连上」写一行。
@@ -2351,8 +2339,6 @@ class TradePage(QWidget):
         1 户却说「未连上 4 户」只会让人以为又漏登了。
         """
         want = set(getattr(self, "_batch_names", ()) or ())
-        if not want:
-            want = {s.name for s in self._accounts}
         self._batch_names = set()
         if not want:
             return
@@ -2368,11 +2354,13 @@ class TradePage(QWidget):
 
     def _on_stopped(self) -> None:
         self._sync_conn_buttons()
-        self._sync_conn_label()        # 这次登录没连成就别把「启动全部」留到下一次手动连接时才补 ——
+        self._sync_conn_label()
+        # 这次登录没连成就别把「启动全部」留到下一次手动连接时才补 ——
         # 那是几小时后完全另外一个场景，突然把策略开起来最危险
-        self._acc_start_all_pending = False
-        # 断开之后这一轮的结算名单作废，别带到下一次连接
-        self._batch_names = set()
+        self._cancel_scheduled_start("账户已全部断开")
+        # 最后一户失败时 stopped 先于延迟一拍的 all_ready，保留本轮名单供汇总。
+        if not self.live.login_result_pending:
+            self._batch_names = set()
         # 断开后把数字清掉：留着上一次的权益和持仓，看着像还连着
         self._sig.clear()
         self._reload_accounts()
@@ -3469,6 +3457,8 @@ class TradePage(QWidget):
         self.lbl_order_msg.setText(f"下单成功，委托号 {order_id}")
 
     def on_failed(self, msg: str) -> None:
+        if self._acc_ticket is not None:
+            self.on_log(f"账户定时：登录异常，{msg}")
         self.lbl_order_msg.setText(msg)
         self.lbl_order_msg.setStyleSheet(f"color: {C_BAD}; font-size: 11px;")
         # 🔴 失败原因也要压在**顶部连接状态**那一行（2026-12-02，macOS 用户报
@@ -3494,4 +3484,7 @@ class TradePage(QWidget):
         「已连接 · 2 个账户」整句盖掉，用户看着就像状态丢了。顶部只反映**连接
         状态**（`_sync_conn_label` / `on_failed`），日志走下面的日志面板。
         """
+        if msg.startswith(("账户定时：", "夜盘启动前：", "本轮登录结束：")):
+            from ttrade import eventlog
+            eventlog.emit("system", msg)
         self.log_line.emit(msg)
