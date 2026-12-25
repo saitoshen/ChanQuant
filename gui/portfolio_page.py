@@ -6560,6 +6560,9 @@ class PortfolioPage(QWidget):
         self.lbl_dot.setStyleSheet(f"color: {C_IDLE}; font-size: 15px;")
         self.lbl_conn.setText("已停止")
         self.lbl_conn.setStyleSheet(f"color: {C_MUTED}; font-size: 11px;")
+        # 顶栏右侧那行日志要一起收尾：`_stop_all` 写的「正在停止…」不覆盖的话，
+        # 线程退干净了它也一直挂在那儿，看着像永远没停完。
+        self._on_log("已停止")
         self._slot_view.clear()
         self._slot_multi.clear()
         self._snaps.clear()
