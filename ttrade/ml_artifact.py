@@ -367,6 +367,7 @@ class MlArtifact:
     symbol: str = ""
     exchange: str = ""
     period: str = ""
+    density: float = 0.0
 
     model: object = None
     model_key: str = ""
@@ -474,6 +475,14 @@ class MlArtifact:
         # 两边都归一化再比 —— 见上面 docstring
         h = _hash_obj(_cfg_digest(_normalized(cfg)))
         if self.cfg_hash and h != self.cfg_hash:
+            if "density_version" not in self.cfg:
+                # Older daily models already used one bar per day.
+                if self.period in ("1d", "1d_tq", "2d", "2d_tq", "1w", "1w_tq"):
+                    legacy = _cfg_digest(_normalized(cfg))
+                    legacy.pop("density_version")
+                    if self.cfg_hash == _hash_obj(legacy):
+                        return ""
+                return "模型使用旧版交易日换算，请按当前交易时段重新训练"
             return ("配置对不上（阈值 / 训练窗口 / 触发设置改过了）—— "
                     "改了就该重训，旧模型不再对得上")
         return ""
@@ -558,6 +567,7 @@ def _cfg_digest(cfg: "fstrat.FactorConfig") -> dict:
     所以也算。保守一点：凡是影响**输出信号**的都算进去。
     """
     return {
+        "density_version": 1,
         "model": cfg.model,
         "window": int(cfg.window),
         # 窗口单位也算进去：老存档是根、新配置是交易日，`window=252` 在两者
@@ -651,7 +661,8 @@ def train_artifact(
     _no_cross_periods(cfg, keys)
     # `cfg` 本体留着**交易日**口径（摘要 / 产物元信息都按它比，实盘那边拿到的
     # 也是交易日）。算因子矩阵、触发计划这些要根数的地方一律用 `bcfg`
-    bcfg = _bound(cfg, df.index)
+    df = fstrat.with_period(df, period, symbol, exchange)
+    bcfg = _bound(cfg, df)
 
     # ---- 因子矩阵 + 标签（和 build_score 里一样）----
     use = F.filter_available(df, keys)
@@ -705,6 +716,7 @@ def train_artifact(
     state = _extract_state(out, pack, bcfg, plan)
 
     art = MlArtifact(
+        density=bcfg._density,
         sid=sid or "",
         name=name or "",
         symbol=symbol or "",
@@ -746,7 +758,7 @@ def _fit_last_fold(fmat: pd.DataFrame, fwd: pd.Series, cfg, sample_mask, cancel=
     X = fmat.to_numpy(dtype=float)
     Y = fwd.to_numpy(dtype=float)
     n = len(fmat)
-    bpd = fstrat._bars_per_day(fmat.index)
+    bpd = cfg._density or fstrat._bars_per_day(fmat.index)
     train_bars = fstrat._to_bars(cfg.train_window, bpd)
     step_bars = fstrat._to_bars(cfg.step, bpd)
     min_bars = min(int(cfg.min_train), train_bars)
@@ -1149,10 +1161,9 @@ class LivePredictor:
         回测里 `score.where(plan.mask).ffill()` 用的是 `mask`。用 `armed` 代替
         的话，冷却期内的 bar 也会刷新分数，和回测对不上（实测差 0.4 个 z）。
         """
-        # 窗口：配置是交易日，算的时候必须是根数。每根 bar 都现折一次 ——
-        # 夜盘收得早的品种 `bars_per_day` 会在 7 和 8 之间变，缓存住会让
-        # 「同一段历史的窗口」在实盘里慢慢漂
-        bcfg = _bound(self.cfg, df.index)
+        # 合并训练使用整篮子时钟，单腿预测也沿用训练时的密度。
+        df = fstrat.with_period(df, self.art.period, self.art.symbol, self.art.exchange)
+        bcfg = fstrat.bind_window(self.cfg, df, density=getattr(self.art, "density", 0.))
         self._bcfg = bcfg
         try:
             fmat = self._feature_cache.compute(df, self.keys, window=bcfg.window,
@@ -1455,7 +1466,8 @@ def train_fold_set(
     if not use:
         raise ValueError("选中的因子在这个标的上都没有足够数据")
     # 窗口按这份数据折成根数（配置本体保持交易日，摘要按交易日比）
-    bcfg = _bound(cfg, df.index)
+    df = fstrat.with_period(df, period, symbol, exchange)
+    bcfg = _bound(cfg, df)
 
     # ---- 触发计划（要和训练用同一份，否则样本集不一致）----
     mask = None
@@ -1507,9 +1519,10 @@ def train_fold_set(
 
     # 末折的模型 → 主产物（万一折清单丢了，至少还有最后一个能用）
     last_model = folds[-1].model if folds else None
-    state = _extract_state(out, pack, cfg, plan)
+    state = _extract_state(out, pack, bcfg, plan)
 
     art = MlArtifact(
+        density=bcfg._density,
         sid=sid or "",
         name=name or "",
         symbol=symbol or "",
@@ -1569,12 +1582,10 @@ def train_fold_set_pooled(
         raise ValueError("合并训练至少要 2 个品种")
     _no_cross_periods(cfg, keys)
 
-    # 合并训练：密度取第一个品种（同池同一周期），和 `pooled_score` 一致
-    _idx0 = next((d.index for d in frames.values() if d is not None and len(d)), None)
-    bcfg = _bound(cfg, _idx0) if _idx0 is not None else cfg
+    bcfg = fstrat.bind_panel_window(cfg, frames, period)
     collected: list = []
     outs = fstrat.run_pooled_strategy(
-        frames, keys, bcfg, progress=progress, cancel=cancel,
+        frames, keys, bcfg, progress=progress, cancel=cancel, base_period=period,
         collect_models=collected,
     )
     if not collected:
@@ -1628,6 +1639,7 @@ def train_fold_set_pooled(
     notes.insert(0, f"合并训练：{len(frames)} 个品种，{len(folds)} 折")
 
     art = MlArtifact(
+        density=bcfg._density,
         sid=sid or "",
         name=name or "",
         symbol="",

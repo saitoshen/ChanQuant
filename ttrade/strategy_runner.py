@@ -66,6 +66,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 import queue
@@ -79,7 +80,7 @@ import numpy as np
 from ttrade import cross_live
 from ttrade import cross_ml
 from ttrade import factor_strategy as fstrat
-from ttrade import ml_artifact, live_profile, roll_cache
+from ttrade import ml_artifact, live_profile, roll_cache, live_compute
 from ttrade import replay
 from ttrade import (barclock, daylimit, hubreg, live_data, orderbook,
                     positionbook, topup, tqdata, tqstore)
@@ -1126,7 +1127,8 @@ def hole_days(df: pd.DataFrame) -> list:
         return []
     # 上限卡到日历最后一根：当天的日线还没落库，别把「今天」当成缺口
     hi = min(max(have), max(cal))
-    return sorted(d for d in cal if min(have) <= d <= hi and d not in have)
+    lo = min(have)
+    return sorted(d for d in cal if lo <= d <= hi and d not in have)
 
 
 # `expected_last_bar` 的实现在 `ttrade/barclock.py`：补库、合并、算信号三处
@@ -1547,6 +1549,11 @@ class PortfolioRunner:
         # 机器学习实盘的信号缓存（后台线程，见 `MlSignals`）
         self._diag = LiveLog()
         self._profile_enabled = live_profile.enabled()
+        self._jobs = {}
+        self._signal_ready = threading.Event()
+        self._history = {}
+        self._history_tried = set()
+        self._parallel = False
         self._ml = MlSignals(log=self._log, diag=self._diag)
         # 机器学习「只预测」快路径的预测器缓存：槽位键 -> ("ok", 预测器) 或
         # ("miss", None, 试过的时刻)。见 `_predictor_for`
@@ -1805,17 +1812,10 @@ class PortfolioRunner:
             if not self.feed.ready:
                 self._log(f"行情源未连上（{self.feed.error or '原因不明'}）："
                           "先按最后一根已完成的 bar 算信号，不进新仓")
-        # 🔴 先把整批品种**一次投进**行情源（2026-12-03）：`feed.kline()` 是
-        # 「投一个等一个」的串行语义，35 个品种就要等 35 轮泵（0.12s 限速 +
-        # wait_update 0.5s + 每次往返）≈ 20~40 秒，用户看到的就是「每订阅一个
-        # 品种要好几秒」。`prefetch()` 一次投递、一个 deadline，总耗时与品种数
-        # 基本无关。订阅失败也不影响后面：各槽位照旧用本地历史算信号。
-        self._prefetch_all()
-        # 前复权历史**并行预读**（2026-12-03「每 5~10 秒多一个品种」）：
-        # `_signal_frame()` 现在是一条一条 `load_main()`（DuckDB 全表读 + 前复权），
-        # 一个品种 2~8 秒，35 个就是几分钟。这里在 tick 循环起来之前，用几条线程
-        # 把 `_qfq_base` 先填好 —— 只读 + 填缓存，不碰任何策略状态、不发单。
-        self._warm_qfq()
+        # 由 tick 非阻塞投递订阅、分批读库，首屏与账户不等整组预热。
+        self._parallel = live_compute.SIGNALS is not None
+        if not self._parallel:
+            self._prefetch_all()
         # 衍生数据（展期 / 期权）是**策略的输入**，跟有没有账户无关：不接账户
         # 也要算因子。但补齐很慢 —— 2026-11-20 实测 `_ensure_aux()` **15.1 秒**，
         # 放在 `start()` 里同步跑，「启动全部」时界面会僵在那儿。
@@ -1926,70 +1926,51 @@ class PortfolioRunner:
         self._sweep_orders()
         return True
 
-    #: 并行预读历史用几条线程。DuckDB 读是并发的，但盘是单块 SSD —— 4 条足够，
-    #: 再多只会互相抢页缓存（实测 8 条和 4 条几乎一样）。
-    WARM_THREADS = 4
-
     def _warm_qfq(self) -> None:
-        """并行把每个槽位的**前复权历史**读进 `_qfq_base`（只读，不发单）。
+        """Pump bounded history reads. Workers never write a runner cache."""
+        self._refresh_db_stamp()
+        for key, (future, stamp) in list(self._history.items()):
+            if not future.done():
+                continue
+            del self._history[key]
+            if stamp != self._qfq_stamp:
+                continue
+            self._history_tried.add(key)
+            try:
+                df = future.result()
+                if df is not None and not df.empty:
+                    self._qfq_base.setdefault(key, df)
+            except Exception as exc:
+                self._log(f"{key} 预读失败，按原路径重试：{exc}")
+        # Prefer symbols with a live bar; other symbols may warm in spare capacity.
+        for st in sorted(self._slots.values(),
+                         key=lambda s: (not s.based,
+                                        self._klines.get(self._skey(s.cfg)) is None)):
+            if len(self._history) >= live_compute.HISTORY.size:
+                break
+            if not st.running or (st.based and not st.due_since):
+                continue
+            cfg = st.cfg
+            key = self._skey(cfg)
+            if key in self._qfq_base or key in self._history or key in self._history_tried:
+                continue
+            future = live_compute.HISTORY.submit(live_compute.read_history,
+                                                  cfg.symbol, cfg.exchange, cfg.period)
+            if future is None:
+                break
+            self._history[key] = future, self._qfq_stamp
 
-        `_signal_frame()` 里代价最大的一步就是 `tqdata.load_main(..., adjust="qfq")`：
-        DuckDB 整表读 + 前复权计算，单品种 2~8 秒。它是**按 (品种, 周期) 缓存**的，
-        所以提前填好之后，第一轮 tick 就是命中缓存。
+    def _warming(self, st):
+        key = self._skey(st.cfg)
+        return key not in self._qfq_base and key not in self._history_tried
 
-        🔴 边界：只往 `_qfq_base` 写、只在**没缓存**时写。策略状态（`signal` /
-        `target` / `based`）一个都不碰，所以预热期间不可能发单，也不会和
-        `_rebalance` 抢。读失败就当没预热，`_signal_frame` 自己还会重试。
-        """
-        try:
-            from concurrent.futures import ThreadPoolExecutor
-
-            from ttrade import tqdata
-
-            jobs = []
-            for st in list(getattr(self, "_slots", {}).values()):
-                cfg = getattr(st, "cfg", None)
-                if cfg is None:
-                    continue
-                # 🔴 缓存键**必须带周期**，和读那一侧 `self._skey(st.cfg)` 一致。
-                #
-                # 这里原来是 `f"{symbol}_{exchange}"`（不带周期），而读的地方是
-                # `_qfq_base.get(self._skey(st.cfg))`（带 `@1h`）—— 两边永远对不上，
-                # 预读白做、每次都在 `_signal_frame` 里现读一遍。
-                #
-                # 更要命的是**同一品种挂了多个周期**时（JD_DCE 上有 15m / 1h / 2h
-                # 三条鸡蛋策略）：不带周期的键会让后写的那份覆盖前一份，1h 策略
-                # 拿到 15m 的历史帧。2026-12-07 用户现场就是它 —— 鸡蛋那三条
-                # 1h 策略的理论仓一直是 −6，而回测（走 `load_main` 拿的是真 1h）
-                # 12-07 10:00 就平了。实测：15m 帧 + 1h 实时段 ⇒ 10:00~13:00
-                # signal 恒 −1（＝理论 −6）；换成真 1h 帧 ⇒ 12-04 14:00 就该收 0。
-                key = self._skey(cfg)
-                if key in self._qfq_base:
-                    continue
-                jobs.append((key, str(cfg.symbol), str(cfg.exchange),
-                             str(cfg.period)))
-            if not jobs:
-                return
-            t0 = time.monotonic()
-            got = [0]
-
-            def _one(job):
-                key, sym, ex, period = job
-                try:
-                    df = tqdata.load_main(sym, ex, period, adjust="qfq")
-                except Exception:                      # noqa: BLE001
-                    return
-                if df is not None and not df.empty and key not in self._qfq_base:
-                    self._qfq_base[key] = df               # 只写缓存
-                    got[0] += 1
-
-            with ThreadPoolExecutor(max_workers=self.WARM_THREADS,
-                                    thread_name_prefix="warm") as pool:
-                list(pool.map(_one, jobs))
-            self._log(f"历史预读：{got[0]}/{len(jobs)} 个品种已进缓存"
-                      f"（{time.monotonic() - t0:.1f}s，{self.WARM_THREADS} 路并行）")
-        except Exception as exc:                       # noqa: BLE001
-            self._log(f"历史预读跳过（不影响运行）：{type(exc).__name__}: {exc}")
+    def _discard_job(self, sid, reason):
+        job = getattr(self, "_jobs", {}).pop(sid, None)
+        if job is not None:
+            if job.future is not None:
+                job.future.cancel()
+            if self._profile_enabled:
+                live_profile.emit("discard", runner=id(self), sid=sid, reason=reason)
 
     def _prefetch_all(self) -> None:
         """把本 runner 下所有槽位的 (合约, 周期) 一次性预订阅。失败静默 —— 只是慢。"""
@@ -2123,6 +2104,11 @@ class PortfolioRunner:
             self._log(f"撤掉上次遗留的 {n} 笔委托（程序上次没有正常退出）")
 
     def close(self) -> None:
+        for sid in list(getattr(self, "_jobs", {})):
+            self._discard_job(sid, "close")
+        for future, _ in getattr(self, "_history", {}).values():
+            future.cancel()
+        getattr(self, "_history", {}).clear()
         # 退之前把在途单撤掉。程序都退出了还留着限价单，等于「没人管的仓位」：
         # 下次打开账户，用户没点任何按钮，委托却照样成交 —— 那其实就是上一次
         # 留下的单。强杀时这一段跑不到，靠下次启动的 `_sweep_orders()` 兜底。
@@ -2472,6 +2458,8 @@ class PortfolioRunner:
         self.add(cfg)
 
     def _remove_one(self, sid: str) -> None:
+        if getattr(self, "_jobs", None):
+            self._discard_job(sid, "remove")
         st = self._slots.pop(sid, None)
         if st is not None:
             self._cancel_all(st)
@@ -2510,6 +2498,8 @@ class PortfolioRunner:
         st = self._slots.get(cfg.sid)
         if st is None:
             return
+        if getattr(self, "_jobs", None):
+            self._discard_job(cfg.sid, "config")
         old = st.cfg
         st.cfg = cfg
         # 🔴 **只有「定手数的输入」变了才重算这一笔的手数**。改个名字、改个快线
@@ -2704,6 +2694,8 @@ class PortfolioRunner:
                 st.running = False
                 self._log(f"{st.title()}：{st.error}")
                 return
+        if getattr(self, "_jobs", None):
+            self._discard_job(sid, "enable")
         was = bool(st.running)
         st.running = bool(on)
         if on and not was:
@@ -2742,6 +2734,10 @@ class PortfolioRunner:
             return False
         # 切了行情源：手里那些 serial 全是上一条连接的活引用，已经不会再更新了。
         # 不清掉的话策略会一直读一份冻住的 K 线，看着「没信号」而不报任何错。
+        if (getattr(self, "_jobs", None) or getattr(self, "_history", None)
+                or (getattr(self, "_parallel", False) and
+                    any(st.running and st.due_since for st in self._slots.values()))):
+            timeout = min(timeout, 0.05)
         gen = self.feed.generation
         if gen != self._feed_gen:
             self._feed_gen = gen
@@ -2772,6 +2768,12 @@ class PortfolioRunner:
                 except Exception as exc:  # noqa: BLE001 - 查询失败不能拖累调仓
                     self.last_error = f"{type(exc).__name__}: {exc}"
         try:
+            event = getattr(self, "_signal_ready", None)
+            if event is not None and self._jobs:
+                # MarketFeed runs independently. Poll its generation on every wake.
+                if event.wait(min(timeout, 0.02)):
+                    return True
+                timeout = 0.
             return bool(self.feed.wait(timeout))
         except Exception as exc:  # noqa: BLE001
             self.last_error = f"{type(exc).__name__}: {exc}"
@@ -2800,7 +2802,13 @@ class PortfolioRunner:
             else:
                 st.due_since = 0.0
             order.append(st)
-        order.sort(key=lambda s: (-(s.due_since or 0.0), s.last_proc))
+        jobs = getattr(self, "_jobs", {})
+        def priority(s):
+            job = jobs.get(s.cfg.sid)
+            ready = job and job.future and job.future.done()
+            # Monotonic timestamps increase: the smallest positive timestamp is oldest.
+            return (not s.based, not ready, s.due_since or float("inf"), s.last_proc)
+        order.sort(key=priority)
         return order
 
     def tick(self) -> None:
@@ -2812,6 +2820,43 @@ class PortfolioRunner:
         self._tick_frame_cache = {}
         self._tick_aux_cache = {}
         self._tick_filter_cache = {}
+        parallel = getattr(self, "_parallel", False)
+        collect = False
+        if parallel:
+            scan = time.monotonic()
+            gap = scan - getattr(self, "_last_tick_exit", scan)
+            if getattr(self, "_profile_enabled", False) and gap > 2:
+                live_profile.emit("tick_gap", runner=id(self), elapsed_ms=round(gap*1000, 1))
+            if not hasattr(self, "_signal_ready"):
+                self._signal_ready = threading.Event()
+            self._signal_ready.clear()
+            completed = {sid for sid, j in self._jobs.items()
+                         if j.future is not None and j.future.done()}
+            backlog = any(s.running and s.due_since and s.cfg.sid not in self._jobs
+                          for s in self._slots.values())
+            collect = bool(completed and not backlog and scan - getattr(self, "_last_scan", 0.) < .15)
+            if collect:
+                self._refresh_db_stamp()
+            else:
+                self._last_scan = scan
+                self._warm_qfq()
+            for st in self._slots.values():
+                if collect and st.cfg.sid not in completed:
+                    continue
+                if not st.running:
+                    self._discard_job(st.cfg.sid, "disabled")
+                    continue
+                try:
+                    _subscribe_slot(self, st)
+                except Exception as exc:
+                    self._discard_job(st.cfg.sid, "subscription")
+                    st.running = False
+                    st.error = f"{type(exc).__name__}: {exc}"
+                    self._log(f"{st.title()} 订阅出错停机：{st.error}")
+            scan_ms = (time.monotonic() - scan) * 1000
+            if getattr(self, "_profile_enabled", False) and scan_ms > 100:
+                live_profile.emit("scan", runner=id(self), elapsed_ms=round(scan_ms, 1),
+                                  collect=collect, slots=len(self._slots))
         profile_on = getattr(self, "_profile_enabled", False)
         if profile_on:
             if not getattr(self, "_profile_started", False):
@@ -2823,6 +2868,10 @@ class PortfolioRunner:
                 slots = [s for s in self._slots.values() if s.running]
                 feeds = [self._klines.get(self._skey(s.cfg)) for s in slots]
                 live_profile.emit("status", runner=id(self), running=len(slots),
+                                  inflight=len(getattr(self, "_jobs", {})),
+                                  history=len(getattr(self, "_history", {})),
+                                  workers=live_compute.WORKERS if parallel else 0,
+                                  live_waiting=sum(bool(s.due_since and s.based) for s in slots),
                                   based=sum(bool(s.based) for s in slots),
                                   waiting=sum(bool(s.due_since) for s in slots),
                                   no_feed=sum(k is None or len(k) == 0 for k in feeds))
@@ -2832,8 +2881,15 @@ class PortfolioRunner:
         # 截面先算：一篮子同时出权重、把目标手数分给各腿，然后下面的逐槽位循环
         # 只做它本来就擅长的那件事（下单 / 追单 / 记账）。顺序不能反 —— 腿先跑
         # 的话这一轮用的还是上一根 bar 的目标，永远慢一拍
-        if self._cross:
+        if parallel:
+            order = ([st for st in self._slots.values() if st.cfg.sid in completed]
+                     if collect else self._due_order())
+        if self._cross and not collect:
+            cross_begin = time.monotonic()
             self._cross_refresh()
+            cross_ms = (time.monotonic()-cross_begin)*1000
+            if profile_on and cross_ms > 100:
+                live_profile.emit("cross_refresh", runner=id(self), elapsed_ms=round(cross_ms, 1))
         # 没接账户：信号、理论仓位、台账全照常算，只是**一笔不发**。以前这里
         # 直接 return，策略跟着账户一起停 —— 实盘日终登出就等于策略断线
         can_trade = self.api is not None
@@ -2849,7 +2905,9 @@ class PortfolioRunner:
         # 只在条与条之间生效，切不断单条，所以尾部永远被饿死。等得越久越先算，
         # 同样久的按上次处理时间轮转，至少让滞留时间均摊到所有策略。
         _due = getattr(self, "_due_order", None)
-        order = _due() if callable(_due) else list(self._slots.values())
+        if not parallel:
+            order = _due() if callable(_due) else list(self._slots.values())
+        seeded = False
         for st in order:
             if not st.running:
                 # 🔴 2026-12-01 起停机策略也**不再**顺手补库：`topup.save()` 会和
@@ -2859,17 +2917,62 @@ class PortfolioRunner:
                 # 里做（不写库）。换月那种必须重刷全历史因子的，走
                 # `_maybe_switch_topup()`，一天一次。
                 continue
-            if done >= SIG_BUDGET_MAX or spent >= SIG_BUDGET_SEC:
-                # 这一轮时间预算（或条数硬上限）用完了。重算分摊到后面几轮，
-                # 首屏信号照样陆续出来，界面不至于一口气卡住十几秒。
-                # 但**订阅照投**（非阻塞、几乎不花时间）：不投的话排在后面的
-                # 品种要等好几轮才开始回填
-                try:
-                    _subscribe_slot(self, st)
-                except Exception:  # noqa: BLE001
-                    pass
-                continue
+            ready = None
+            dispatch = False
+            t0 = time.monotonic()
             try:
+                exhausted = done >= SIG_BUDGET_MAX or spent >= SIG_BUDGET_SEC
+                if parallel:
+                    sid = st.cfg.sid
+                    job = self._jobs.get(sid)
+                    cross = self._child_of.get(sid) in self._cross
+                    if job is not None:
+                        if not self._job_valid(st, job):
+                            self._discard_job(sid, "version")
+                            continue
+                        if not job.submit():
+                            if can_trade and st.pending and self._open_now(st.cfg):
+                                self._chase(st)
+                            continue
+                        ready = self._jobs.pop(sid)
+                        work = ready.inputs
+                        if isinstance(work, _FrameWork):
+                            result, _ = ready.future.result()
+                            if result is None:
+                                # Bad frame or too few bars: preserve owner retry/log semantics.
+                                st.factor_signal_cache = work.slot.factor_signal_cache
+                                ready = None
+                            else:
+                                ready.frame_ms += work.frame_ms
+                                ready.prepare_ms = work.prepare_ms
+                    elif cross:
+                        if self._cross[self._child_of[sid]].sig is None:
+                            continue
+                    else:
+                        cold = not st.based
+                        if ((cold and seeded) or ((cold or st.due_since) and self._warming(st))):
+                            if can_trade and st.pending and self._open_now(st.cfg):
+                                self._chase(st)
+                            continue
+                        if cold or st.due_since:
+                            pending = self._jobs.values()
+                            if (exhausted or len(self._jobs) >= live_compute.WORKERS
+                                    or any(j.future is None and j.seed == cold for j in pending)
+                                    or (cold and sum(j.seed for j in pending)
+                                        >= max(1, live_compute.WORKERS // 2))):
+                                if can_trade and st.pending and self._open_now(st.cfg):
+                                    self._chase(st)
+                                continue
+                            dispatch = (st.cfg.family in ("factor", "rule")
+                                        and not self._is_ml(st.cfg) and not self._ib_on(st))
+                            if cold and st.due_since:
+                                seeded = True
+                elif exhausted:
+                    try:
+                        _subscribe_slot(self, st)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
                 before = st.last_bar
                 _diag_on = profile_on
                 _was_based = st.based
@@ -2891,8 +2994,17 @@ class PortfolioRunner:
                 st._profile_signal_ms = 0.0
                 st._profile_post_ms = 0.0
                 _frame_t0 = time.monotonic()
-                self._refresh_signal(st)
+                if dispatch or ready is not None:
+                    if self._refresh_signal(st, dispatch=dispatch, ready=ready) is False:
+                        spent += time.monotonic() - t0
+                        done += 1
+                        continue
+                else:
+                    self._refresh_signal(st)
                 _refresh_ms = (time.monotonic() - _frame_t0) * 1000.0
+                if ready is not None:
+                    _queue_ms = ready.queue_ms
+                    _refresh_ms += (_frame_t0 - ready.started) * 1000
                 if st.based:
                     # `st.based` 为假的加载首轮跳过：那一下 target 是从 0 摆成
                     # 「回测末态」，不是今天的交易
@@ -2903,7 +3015,8 @@ class PortfolioRunner:
                 # 一次性（`_seed_theo` 自己把 based 立起来），后面不会再补种。
                 if not st.based:
                     self._seed_theo(st)
-                cost = time.monotonic() - t0
+                owner_cost = time.monotonic() - t0
+                cost = time.monotonic() - ready.started if ready is not None else owner_cost
                 new_bar = st.last_bar != before
                 if _diag_on and (new_bar or cost >= 0.25 or st.error):
                     _kl = self._klines.get(self._skey(st.cfg))
@@ -2932,13 +3045,21 @@ class PortfolioRunner:
                     # 不该让它占掉慢策略的预算（否则一堆没来行情的策略就能把
                     # 名额耗光，真正要算的那条反而排到下一轮）
                     done += 1
-                    spent += cost
+                    spent += owner_cost
                     # 这根 bar 已经算完了，等待计时归零；下一根来了会重新起算
                     st.due_since = 0.0
                 diag = getattr(self, "_diagw", None)
                 if diag is not None and cost >= SLOW_SIGNAL_SEC:
                     diag("SIG", f"{st.title()} 信号重算 {cost:.2f} 秒"
                                 f"（{'新 bar' if new_bar else '同 bar 快检'}）")
+                if ready is not None:
+                    # A bar may advance during owner-side trade attribution. Never
+                    # submit this result once its source has changed.
+                    if can_trade:
+                        _subscribe_slot(self, st)
+                    if not self._current_bar(st, ready.version):
+                        st.last_bar = None
+                        continue
                 if not can_trade:
                     # 没接账户：目标已经算好、台账已经记了，只是**不下单也不追单**。
                     # 在途单直接丢掉 —— 账户都登出了，那些单不可能在本地落地
@@ -2964,6 +3085,8 @@ class PortfolioRunner:
                 self._rebalance(st)
                 self._chase(st)
             except Exception as exc:  # noqa: BLE001
+                if parallel:
+                    self._discard_job(st.cfg.sid, "error")
                 st.error = f"{type(exc).__name__}: {exc}"
                 st.running = False
                 if profile_on:
@@ -2973,6 +3096,12 @@ class PortfolioRunner:
                 self._log(f"{st.title()} 出错停机：{st.error}")
 
         # 对齐发出的单也要追、也要撤。它不属于任何策略，单独走一遍。
+        if parallel:
+            self._last_tick_exit = time.monotonic()
+            if profile_on and self._last_tick_exit - scan > 1:
+                live_profile.emit("slow_tick", runner=id(self),
+                                  elapsed_ms=round((self._last_tick_exit-scan)*1000, 1),
+                                  scan_ms=round(scan_ms, 1), done=done, inflight=len(self._jobs))
         if self._align_slot.pending:
             oldest = min(o.ts for o in self._align_slot.pending)
             timeout = self._align_timeout()
@@ -3118,7 +3247,8 @@ class PortfolioRunner:
         # ③ 换月：`_maybe_switch_topup()` 当天一次，写库 + 重读。
         # `topup.save()` 会和 tick 抢 DuckDB 写锁，写锁冲突时那条
         # 「库被别的连接锁着」会一整天反复重试。
-        self._ensure_live_data(st)
+        if not getattr(self, "_parallel", False) or st.based:
+            self._ensure_live_data(st)
 
     def _seed_live_tail(self, st: SlotState, tq: str, dur: int, kl) -> None:
         """柜台源：用基础行情（天勤）末根给当前这根 bar 播种（同一根 bar 只播一次）。
@@ -3361,9 +3491,13 @@ class PortfolioRunner:
             if st.underlying and st.underlying not in st.retired:
                 st.retired.append(st.underlying)
                 self._log(f"{st.title()}：换月 {st.underlying} → {und}，老合约待清仓")
+            if st.underlying:
+                self._qfq_base.pop(key, None)
+                getattr(self, "_history_tried", set()).discard(key)
+                pending = getattr(self, "_history", {}).pop(key, None)
+                if pending:
+                    pending[0].cancel()
             st.underlying = und
-            # 换月带来新的换月跳空，前复权基准要按新数据重算
-            self._qfq_base.pop(key, None)
 
     # ------------------------------------------------------------ 截面实盘
     #
@@ -3448,7 +3582,15 @@ class PortfolioRunner:
                     pending += 1
             if not (pending or missing or x.sig is None):
                 continue
-            jobs.append((pending > 0,
+            cold = x.sig is None
+            if cold and getattr(self, "_parallel", False):
+                if any(s.running and self._warming(s) for s in sts):
+                    continue
+                if any(s.running and s.based and s.due_since
+                       and self._child_of.get(s.cfg.sid) not in self._cross
+                       for s in self._slots.values()):
+                    continue
+            jobs.append(((cold, not pending),
                          -(now - self._cross_last.get(pid, 0.0)),
                          pid, x, sts))
         jobs.sort(key=lambda j: (j[0], j[1]))
@@ -3897,8 +4039,31 @@ class PortfolioRunner:
             s.sig_ok = True
         x.last_calc_at = pd.Timestamp.now()
 
-    def _refresh_signal(self, st: SlotState) -> None:
-        _subscribe_slot(self, st)
+    def _signal_version(self, st, kl):
+        """Compare the live bar boundary and most recent closed input, not live ticks."""
+        key = self._skey(st.cfg)
+        if kl is None or not len(kl):
+            return None
+        tail = tuple(str(kl[c].iloc[-2]) for c in ("datetime", "open", "high", "low",
+                     "close", "volume", "open_oi", "close_oi") if c in kl) if len(kl) > 1 else ()
+        quote = self._quotes.get(key)
+        return (id(st), key, int(kl["datetime"].iloc[-1]), tail,
+                self.feed.generation, self._qfq_stamp, st.underlying,
+                getattr(quote, "underlying_symbol", ""), id(self.api),
+                self._open_now(st.cfg))
+
+    def _current_bar(self, st, version):
+        kl = self._klines.get(self._skey(st.cfg))
+        return (st.running and self._slots.get(st.cfg.sid) is st
+                and version == self._signal_version(st, kl))
+
+    def _job_valid(self, st, job):
+        return (st.based != job.seed and st.cfg == job.inputs.cfg
+                and self._current_bar(st, job.version))
+
+    def _refresh_signal(self, st: SlotState, *, dispatch=False, ready=None):
+        if not getattr(self, "_parallel", False):
+            _subscribe_slot(self, st)
         pid = self._child_of.get(st.cfg.sid, "")
         if pid in self._cross:
             # 截面腿**不算自己的信号**：它的 target 是父级按一篮子权重算好后直接
@@ -3923,6 +4088,13 @@ class PortfolioRunner:
                 st, f"行情未就绪（{src}）：算不出信号，理论仓位保持上次值"
                     f"{'，原因：' + self.feed.error if self.feed is not None and self.feed.error else ''}")
             return
+        if getattr(self, "_parallel", False) and not st.based and ready is None:
+            checked_at = time.monotonic()
+            self._ensure_live_data(st)
+            check_ms = (time.monotonic()-checked_at)*1000
+            if self._profile_enabled and check_ms >= 100:
+                live_profile.emit("freshness", runner=id(self), sid=st.cfg.sid,
+                                  elapsed_ms=round(check_ms, 1))
         self._sync_underlying(st, key)
         # 必须 `.iloc[-1]`：天勤的 kline 是 DataFrame，`kl["datetime"]` 是带
         # RangeIndex 的 Series，`series[-1]` 走的是**按标签**取值，直接抛
@@ -3937,96 +4109,159 @@ class PortfolioRunner:
             if self._is_ml(st.cfg) and not st.ml_ready:
                 self._pick_ml_signal(st)
             return
-        st.last_bar = last
-
-        _prof_t0 = time.monotonic()
-        df = self._signal_frame_cached(st, kl)
-        st._profile_frame_ms = (time.monotonic() - _prof_t0) * 1000.0
-        if not st.frame_ok:
-            # 🔴 降级帧（没有本地前复权历史 / 库没补上 / 库里有断口）：**这一轮
-            # 不算信号、不动目标仓、不写理论值**，等下一轮重读成功再恢复。
-            #
-            # 为什么不再「将就用原始价」：用户 2026-11-23 报「白银基本面分位组合
-            # 回测最后一笔 11-18 就平了、持仓应该是 0，界面理论还显示 −2」——
-            # 那条策略当时跑的就是「没有本地历史，用实时原始价 2643 根」。原始价
-            # 带着换月跳空，算出来的 signal 和回测压根不是两回事。同一类事故
-            # 2026-11-20 也发生过（铅按 15,740 记建仓，回测是 15,545）。
-            #
-            # `target` 保持上一次的值是**故意**的：写成 0 会让 `_rebalance` 把仓
-            # 全平掉，一次读库失败就清仓比不交易糟糕得多。
-            self._note_once(
-                st, f"{st.frame_note} ⇒ 本轮暂停算信号（理论列与下单都不动，"
-                    "等本地历史读回来）")
-            return
-        # 最后一根是正在走的活 bar，**K 线内策略要用它**（「当日开盘价」在一天
-        # 的第一根上就是它自己）。下面那行 `iloc[:-1]` 只是给「收盘定信号」的
-        # 老策略用的副本，`full` 留给 `_ib_arm`
-        full = df
-        # 🔴 只有**还在走**的最后一根才切。原来无条件 `iloc[:-1]`，收盘之后那条
-        # 已经走完了还照样切掉 —— 日线策略最惨：11-19 收盘后实时序列里已经有
-        # 11-19 那根，切掉就还在用 11-18 的信号，而回测用的是 11-19（2026-11-19
-        # 17:53 的 live.log 实测：末根=2026-11-18 00:00，当天是 11-19）。这就是
-        # 「盘中出信号、更新数据/重载之后又没了」的一条直接来源。
-        #
-        # 🔴 **非交易时段也要切**（2026-12-02 用户）：最后一根刚收盘，它的信号
-        # 要到**下一根开盘**才执行 —— 理论仓必须和发单同一时刻才变。
-        # 现场（棕榈油日线）：12-01 15:07 收盘后账户重连，重载那一刻拿已经收盘
-        # 的 12-01 那根算出「+0 → −2」，理论仓提前变了；`_seed_theo()` 又把发单
-        # 基线（`based_target`）一起落成 −2 ⇒ 21:00 夜盘开盘 `delta = −2 −(−2) = 0`，
-        # **一单没发**，账户一直是 0，界面却写着理论 −2（live.log 20:42 那条
-        # `[MM] 目标 −2 账户 净+0`）。
-        #
-        # 切掉之后：收盘后 `target` = 决定「当前持仓」的那根（signal(t−1)），
-        # 下一根开盘 `live_tail` 变真、只切一根 ⇒ 拿到 signal(t) ⇒ target 才变、
-        # 才发单。顺带把重启基线也修正了（种下的是真持仓，不是明天的仓）。
-        #
-        # ⚠ 盘中尾根**不是** live（断流 / 补数滞后，11-19 那种）时仍按老规矩不切：
-        # 那时手里最后一根是「上一根」，它就是当前持仓的依据，多切一根等于倒退两根。
-        live_tail = bool(len(df)) and barclock.tail_is_live(
-            df.index[-1], st.cfg.symbol, st.cfg.exchange, st.cfg.period)
-        if len(df) > 1 and (live_tail or not open_now):
-            df = df.iloc[:-1]
-        if len(df) < MIN_BARS:
-            # 静默 return 是最糟的一种：界面上只看到「理论 0 手」，谁也想不到
-            # 是因为手上只有几根 bar。柜台账户尤其容易撞上 —— 它没有回填历史的
-            # 能力，序列全靠本地库种进去的 300 根。
-            if len(df):
-                note = f"K 线只有 {len(df)} 根（要 {MIN_BARS} 根），先不算信号"
-                if st.last_action != note:
-                    st.last_action = note
-                    self._log(f"{st.title()}：{note}")
-            return
-        if self._is_ml(st.cfg):
-            # 机器学习：整段历史重走一遍要几十秒，交给后台线程，这一 tick 只读缓存
-            # 有训练产物时走「只预测」快路径（几秒），没有才退回后台重训（几十秒）
-            #
-            # 手数先在这里算好：它和信号无关，只跟价格 / ATR 有关；而信号从后台
-            # 回来时**往往没有新 bar**（收盘之后更是永远等不到），那一刻现算手数
-            # 既没有 df 也没有意义
-            # 基准手数用**已收盘帧的末根收盘价**，不用实时盘口最新价
-            # （后者每 tick 都变，重载/刷新一次手数就变一个数）
-            try:
-                _px0 = float(df["close"].iloc[-1])
-            except Exception:                # noqa: BLE001
-                _px0 = self._mark_price(st, df)
-            st.lots = self._lots(st, _px0,
-                                 atr(df, st.cfg.stop_atr_n))
-            pred = self._predictor_for(st)
-            st.ml_fast = pred is not None
-            _fc = replay.factor_config(st.cfg.factor_cfg or {})
-            self._ml.submit(self._skey(st.cfg), self._with_aux(st, df), st.cfg,
-                            list(st.cfg.factor_keys or []), predictor=pred,
-                            extra=self._period_extra(st, _fc))
-            if not self._pick_ml_signal(st):
-                return
+        if (getattr(self, "_parallel", False) and not st.due_since and ready is None):
+            # A bar arrived after the scheduling snapshot. Defer to the next turn
+            # rather than bypassing the budget through the same-bar fast path.
+            st.due_since = time.monotonic()
+            return False
+        if ready is not None:
+            # All state changes, including theoretical position and logging, stay
+            # on the account thread. Do not rebuild a different frame on resume.
+            if not self._job_valid(st, ready):
+                return False
+            result, finished = ready.future.result()
+            if isinstance(ready.inputs, _FrameWork):
+                work = ready.inputs
+                # Corrections may land further back than the latest closed bar.
+                if (self._qfq_base.get(key) is not work._qfq_base.get(key)
+                        or not work.kl.iloc[:-1].equals(kl.iloc[:-1])):
+                    if self._profile_enabled:
+                        live_profile.emit("discard", runner=id(self), sid=st.cfg.sid,
+                                          reason="history_revision")
+                    return False
+                work.commit(self, st)
+                st._profile_details.update(frame_worker=True,
+                                           snapshot_ms=round(ready.frame_ms-ready.inputs.frame_ms, 1))
+            df = full = ready.inputs.frame
+            st.last_bar = last
+            st._profile_frame_ms = ready.frame_ms
+            begin = time.monotonic()
+            st.signal = self._apply_signal(st, ready.inputs, result)
+            st._profile_signal_ms = ready.prepare_ms + result[-1] + (time.monotonic()-begin)*1000
+            st._profile_details.update(parallel=True, prepare_ms=round(ready.prepare_ms, 1),
+                                       worker_wait_ms=round(max(0., (finished-ready.started)*1000
+                                           - ready.frame_ms - ready.prepare_ms - result[-1]), 1),
+                                       collect_ms=round((begin-finished)*1000, 1))
         else:
+            previous = st.last_bar
+            version = self._signal_version(st, kl) if dispatch else None
+            if (dispatch and type(self)._signal_frame_cached is PortfolioRunner._signal_frame_cached
+                    and self._qfq_base.get(key) is not None):
+                work = _FrameWork(self, st, kl, key, open_now)
+                if not self._current_bar(st, version) or self._signal_version(st, work.kl) != version:
+                    return False
+                st.factor_signal_cache = None
+                job = live_compute.Pending(
+                    work, None, version, st.last_proc,
+                    max(0., st.last_proc-st.due_since)*1000 if st.due_since else 0.,
+                    (time.monotonic()-st.last_proc)*1000, 0., not st.based, self._signal_ready)
+                job.submit()
+                self._jobs[st.cfg.sid] = job
+                return False
+            st.last_bar = last
             _prof_t0 = time.monotonic()
-            st._filter_frame_token = (id(full), len(df))
-            try:
-                st.signal = self._signal(st, df)
-            finally:
-                st._filter_frame_token = None
-            st._profile_signal_ms = (time.monotonic() - _prof_t0) * 1000.0
+            df = self._signal_frame_cached(st, kl)
+            st._profile_frame_ms = (time.monotonic() - _prof_t0) * 1000.0
+            if not st.frame_ok:
+                # 🔴 降级帧（没有本地前复权历史 / 库没补上 / 库里有断口）：**这一轮
+                # 不算信号、不动目标仓、不写理论值**，等下一轮重读成功再恢复。
+                #
+                # 为什么不再「将就用原始价」：用户 2026-11-23 报「白银基本面分位组合
+                # 回测最后一笔 11-18 就平了、持仓应该是 0，界面理论还显示 −2」——
+                # 那条策略当时跑的就是「没有本地历史，用实时原始价 2643 根」。原始价
+                # 带着换月跳空，算出来的 signal 和回测压根不是两回事。同一类事故
+                # 2026-11-20 也发生过（铅按 15,740 记建仓，回测是 15,545）。
+                #
+                # `target` 保持上一次的值是**故意**的：写成 0 会让 `_rebalance` 把仓
+                # 全平掉，一次读库失败就清仓比不交易糟糕得多。
+                self._note_once(
+                    st, f"{st.frame_note} ⇒ 本轮暂停算信号（理论列与下单都不动，"
+                        "等本地历史读回来）")
+                return
+            # 最后一根是正在走的活 bar，**K 线内策略要用它**（「当日开盘价」在一天
+            # 的第一根上就是它自己）。下面那行 `iloc[:-1]` 只是给「收盘定信号」的
+            # 老策略用的副本，`full` 留给 `_ib_arm`
+            full = df
+            # 🔴 只有**还在走**的最后一根才切。原来无条件 `iloc[:-1]`，收盘之后那条
+            # 已经走完了还照样切掉 —— 日线策略最惨：11-19 收盘后实时序列里已经有
+            # 11-19 那根，切掉就还在用 11-18 的信号，而回测用的是 11-19（2026-11-19
+            # 17:53 的 live.log 实测：末根=2026-11-18 00:00，当天是 11-19）。这就是
+            # 「盘中出信号、更新数据/重载之后又没了」的一条直接来源。
+            #
+            # 🔴 **非交易时段也要切**（2026-12-02 用户）：最后一根刚收盘，它的信号
+            # 要到**下一根开盘**才执行 —— 理论仓必须和发单同一时刻才变。
+            # 现场（棕榈油日线）：12-01 15:07 收盘后账户重连，重载那一刻拿已经收盘
+            # 的 12-01 那根算出「+0 → −2」，理论仓提前变了；`_seed_theo()` 又把发单
+            # 基线（`based_target`）一起落成 −2 ⇒ 21:00 夜盘开盘 `delta = −2 −(−2) = 0`，
+            # **一单没发**，账户一直是 0，界面却写着理论 −2（live.log 20:42 那条
+            # `[MM] 目标 −2 账户 净+0`）。
+            #
+            # 切掉之后：收盘后 `target` = 决定「当前持仓」的那根（signal(t−1)），
+            # 下一根开盘 `live_tail` 变真、只切一根 ⇒ 拿到 signal(t) ⇒ target 才变、
+            # 才发单。顺带把重启基线也修正了（种下的是真持仓，不是明天的仓）。
+            #
+            # ⚠ 盘中尾根**不是** live（断流 / 补数滞后，11-19 那种）时仍按老规矩不切：
+            # 那时手里最后一根是「上一根」，它就是当前持仓的依据，多切一根等于倒退两根。
+            live_tail = bool(len(df)) and barclock.tail_is_live(
+                df.index[-1], st.cfg.symbol, st.cfg.exchange, st.cfg.period)
+            if len(df) > 1 and (live_tail or not open_now):
+                df = df.iloc[:-1]
+            if len(df) < MIN_BARS:
+                # 静默 return 是最糟的一种：界面上只看到「理论 0 手」，谁也想不到
+                # 是因为手上只有几根 bar。柜台账户尤其容易撞上 —— 它没有回填历史的
+                # 能力，序列全靠本地库种进去的 300 根。
+                if len(df):
+                    note = f"K 线只有 {len(df)} 根（要 {MIN_BARS} 根），先不算信号"
+                    if st.last_action != note:
+                        st.last_action = note
+                        self._log(f"{st.title()}：{note}")
+                return
+            if self._is_ml(st.cfg):
+                # 机器学习：整段历史重走一遍要几十秒，交给后台线程，这一 tick 只读缓存
+                # 有训练产物时走「只预测」快路径（几秒），没有才退回后台重训（几十秒）
+                #
+                # 手数先在这里算好：它和信号无关，只跟价格 / ATR 有关；而信号从后台
+                # 回来时**往往没有新 bar**（收盘之后更是永远等不到），那一刻现算手数
+                # 既没有 df 也没有意义
+                # 基准手数用**已收盘帧的末根收盘价**，不用实时盘口最新价
+                # （后者每 tick 都变，重载/刷新一次手数就变一个数）
+                try:
+                    _px0 = float(df["close"].iloc[-1])
+                except Exception:                # noqa: BLE001
+                    _px0 = self._mark_price(st, df)
+                st.lots = self._lots(st, _px0,
+                                     atr(df, st.cfg.stop_atr_n))
+                pred = self._predictor_for(st)
+                st.ml_fast = pred is not None
+                _fc = replay.factor_config(st.cfg.factor_cfg or {})
+                self._ml.submit(self._skey(st.cfg), self._with_aux(st, df), st.cfg,
+                                list(st.cfg.factor_keys or []), predictor=pred,
+                                extra=self._period_extra(st, _fc))
+                if not self._pick_ml_signal(st):
+                    return
+            else:
+                _prof_t0 = time.monotonic()
+                if dispatch:
+                    inputs = self._signal_inputs(st, df, snapshot=True)
+                    if inputs is not None:
+                        # The worker owns this cache until commit. A discarded job can
+                        # never mutate a later computation or its account state.
+                        st.last_bar = previous
+                        st.factor_signal_cache = None
+                        job = live_compute.Pending(
+                            inputs, None, version, st.last_proc,
+                            max(0., st.last_proc - st.due_since) * 1000 if st.due_since else 0.,
+                            st._profile_frame_ms, (time.monotonic() - _prof_t0) * 1000,
+                            not st.based, self._signal_ready)
+                        job.submit()
+                        self._jobs[st.cfg.sid] = job
+                        return False
+                st._filter_frame_token = (id(full), len(df))
+                try:
+                    st.signal = self._signal(st, df)
+                finally:
+                    st._filter_frame_token = None
+                st._profile_signal_ms = (time.monotonic() - _prof_t0) * 1000.0
         if st.cfg.note != "short":
             st.signal = max(0, st.signal)     # 不允许做空时把空头信号裁掉
         elif getattr(st.cfg, "short_only", False):
@@ -4480,6 +4715,7 @@ class PortfolioRunner:
             return
         first = self._qfq_stamp == 0.0
         self._qfq_stamp = stamp
+        getattr(self, "_history_tried", set()).clear()
         if first:
             return                       # 第一次：缓存本来就是空的
         if self._qfq_base:
@@ -4967,7 +5203,7 @@ class PortfolioRunner:
             last = int(kl["datetime"].iloc[-1]) if kl is not None and len(kl) else 0
         except Exception:  # noqa: BLE001
             last = 0
-        key = (self._skey(cfg), id(kl), last,
+        key = (self._skey(cfg), id(kl), last, replay.warmup_spec(cfg),
                float(getattr(cfg, "range_years", 0) or 0),
                str(getattr(cfg, "bt_start", "") or ""),
                str(getattr(cfg, "bt_end", "") or ""))
@@ -5149,7 +5385,10 @@ class PortfolioRunner:
                     prefixes.pop(next(iter(prefixes)))
                 prefixes[key] = LiveFramePrefix()
             prefix_cache = prefixes[key]
-            merged = prefix_cache.merge(base, live)
+            local = prefix_cache.for_window(base, st.cfg, self._hole_days)
+            merged = prefix_cache.merge(local, live)
+            if hasattr(st, "_profile_details"):
+                st._profile_details.update(history_rows=len(base), merge_rows=len(local))
         # 🔴 实时补数段只有 OHLCV、没有 amount（2026-12-22 用户现场）：合并后
         # 那几行是 NaN，`f_log_amount_20` 的 rolling(20) 整窗被带崩，实盘因子
         # 跟着变 NaN。只填空、不覆盖本地真实成交额，口径同 tqdata.load_bars。
@@ -5300,6 +5539,12 @@ class PortfolioRunner:
         `orient="auto"` 在实时段有个天然缺陷：方向是按全样本 IC 的符号定的，
         样本一变就可能翻。用户要是没显式指定方向，日志里会看到它翻。
         """
+        inputs = self._signal_inputs(st, df)
+        if inputs is None:
+            return 0
+        return self._apply_signal(st, inputs, inputs.compute())
+
+    def _signal_inputs(self, st, df, *, snapshot=False):
         mode = st.cfg.factor_mode or ""
         # 要算因子的三种情况：因子策略本身、规则 + 因子过滤。衍生列（展期 /
         # 期权）得先挂上，不然那几个因子整列 NaN，过滤会把所有信号都否掉
@@ -5312,45 +5557,39 @@ class PortfolioRunner:
                 self._note_once(
                     st, f"数据不足 {len(df)}/{FACTOR_MIN_BARS} 根："
                         "因子全是 NaN，暂按空仓处理（等历史补齐）")
-                return 0
+                return None
             df = self._with_aux(st, df)
+            df = fstrat.with_period(df, st.cfg.period, st.cfg.symbol, st.cfg.exchange)
 
-        if st.cfg.family == "factor":
-            fc = replay.factor_config(st.cfg.factor_cfg or {})
-            if st.factor_signal_cache is None:
-                st.factor_signal_cache = fstrat.FactorSignalCache()
-            out = fstrat.run_factor_strategy(
-                df, mode or "single", list(st.cfg.factor_keys or []),
-                fc, extra=self._period_extra(st, fc), base_period=st.cfg.period,
-                signal_cache=st.factor_signal_cache,
-            )
+        cfg = copy.deepcopy(st.cfg) if snapshot else st.cfg
+        fc, extra = None, {}
+        if needs_factor and (cfg.family == "factor" or not getattr(cfg, "strategy_filter_sid", "")):
+            fc = replay.factor_config(cfg.factor_cfg or {})
+            extra = self._period_extra(st, fc)
+        cache = getattr(st, "factor_signal_cache", None)
+        if cache is None:
+            cache = fstrat.FactorSignalCache()
+        if snapshot:
+            df = df.copy(deep=True)
+            extra = {k: v.copy(deep=True) for k, v in extra.items()} if extra else {}
+        return live_compute.Inputs(df, cfg, fc, extra, cache)
+
+    def _apply_signal(self, st, inputs, result):
+        """Only the owner thread may commit caches, theoretical entries and trade notes."""
+        rule, out, rule_ms, compute_ms = result
+        st.factor_signal_cache = inputs.cache
+        df = inputs.frame
+        details = getattr(st, "_profile_details", None)
+        if details is not None:
+            details["compute_ms"] = round(compute_ms, 1)
+            if rule_ms is not None:
+                details["rule_ms"] = rule_ms
+        if out is not None:
             self._note_dropped(st, list(st.cfg.factor_keys or []), out)
             self._note_theo_entry(st, df, out.df["signal"])
-            # 策略列表的颜色：今天最后一笔是开还是平（从这份 signal 序列切）
             self._note_frame_trade(st, out.df["signal"])
             sig = out.df["signal"].iloc[-1]
             return 0 if pd.isna(sig) else int(sig)
-
-        _rule_t0 = time.monotonic()
-        from ttrade.rule_incremental import RuleCache
-        if getattr(st, "factor_signal_cache", None) is None:
-            st.factor_signal_cache = fstrat.FactorSignalCache()
-        if st.factor_signal_cache.rule_cache is None:
-            st.factor_signal_cache.rule_cache = RuleCache()
-        rule = st.factor_signal_cache.rule_cache.compute(
-            df, st.cfg.rule_key, st.cfg.rule_params,
-            bool(getattr(st.cfg, "rule_reverse", False)))
-        from ttrade.rule_incremental import terminal_holding
-        st.factor_signal_cache.held_bars = terminal_holding(rule["signal"])
-        st.factor_signal_cache.reused = st.factor_signal_cache.rule_cache.reused
-        details = getattr(st, "_profile_details", None)
-        if details is not None:
-            details["rule_ms"] = round((time.monotonic() - _rule_t0) * 1000, 1)
-
-        # 规则 + 按策略过滤：和研究页/回放走 `run_rule_with_strategy_filter`
-        # 同一个函数、同一份策略库参考策略；只在开仓那一刻按参考策略的持仓
-        # 方向放行，已有仓位的出场仍由规则自己决定。校验失败绝不静默退回
-        # 「不过滤」，而是记一句原因并空仓等数据/配置修好。
         if getattr(st.cfg, "strategy_filter_sid", ""):
             aux_df = self._with_aux(st, df)
 
@@ -5401,35 +5640,15 @@ class PortfolioRunner:
             sig = out.df["signal"].iloc[-1]
             return 0 if pd.isna(sig) else int(sig)
 
-        if not needs_factor:
-            # K 线内那一族要带上策略自己给的止损距离、触发价和出场标志：
-            # `risk` 口径的手数必须用**触发那一根**的止损距离算（`stop_mult × ATR`
-            # 反推要求两个配置和策略参数一字不差），开仓那一根也要按回测那台
-            # 状态机找（进出场都会改变「当前这笔是哪根开的」），不能假设
-            # 「信号下一根就成交」，也不能只看 signal 列
-            self._note_theo_entry(
-                st, df, rule["signal"],
-                rule["stop_dist"] if "stop_dist" in rule.columns else None,
-                rule["entry_long"] if "entry_long" in rule.columns else None,
-                rule["entry_short"] if "entry_short" in rule.columns else None,
-                rule["exit_long"] if "exit_long" in rule.columns else None,
-                rule["exit_short"] if "exit_short" in rule.columns else None)
-            self._note_frame_trade(st, rule["signal"])
-            sig = rule["signal"].iloc[-1]
-            return 0 if pd.isna(sig) else int(sig)
-
-        # 规则 + 因子过滤：规则信号是「原料」，过滤只做减法（否决 / 延后 / 离场）
-        fc = replay.factor_config(st.cfg.factor_cfg or {})
-        out = fstrat.run_rule_with_filter(
-            df, rule["signal"].to_numpy(int), mode or "single",
-            list(st.cfg.factor_keys or []), fc,
-            extra=self._period_extra(st, fc), base_period=st.cfg.period,
-            signal_cache=st.factor_signal_cache,
-        )
-        self._note_dropped(st, list(st.cfg.factor_keys or []), out)
-        self._note_theo_entry(st, df, out.df["signal"])
-        self._note_frame_trade(st, out.df["signal"])
-        sig = out.df["signal"].iloc[-1]
+        self._note_theo_entry(
+            st, df, rule["signal"],
+            rule["stop_dist"] if "stop_dist" in rule.columns else None,
+            rule["entry_long"] if "entry_long" in rule.columns else None,
+            rule["entry_short"] if "entry_short" in rule.columns else None,
+            rule["exit_long"] if "exit_long" in rule.columns else None,
+            rule["exit_short"] if "exit_short" in rule.columns else None)
+        self._note_frame_trade(st, rule["signal"])
+        sig = rule["signal"].iloc[-1]
         return 0 if pd.isna(sig) else int(sig)
 
     def _period_extra(self, st: SlotState, fc) -> dict:
@@ -9153,3 +9372,124 @@ class PortfolioRunner:
 PortfolioRunner._attach_shadow = PortfolioRunner._attach_base
 PortfolioRunner._shadow_segment = PortfolioRunner._base_segment
 PortfolioRunner._shadow_note = PortfolioRunner._base_note
+
+
+class _FrameWork(PortfolioRunner):
+    """Isolated frame builder. Do not initialise a runner or retain its SDK/slots.
+
+    The history is a replace-only snapshot, shared for LiveFramePrefix identity.
+    Mutable prefix and signal caches have one owner until commit or discard.
+    """
+
+    def __init__(self, owner, st, kl, key, open_now):
+        from types import SimpleNamespace
+
+        self.cfg = cfg = copy.deepcopy(st.cfg)
+        self.slot = SlotState(cfg=cfg, running=True, based=st.based)
+        self.slot.factor_signal_cache = st.factor_signal_cache
+        self.slot._profile_details = {}
+        self.key, self.open_now = key, open_now
+        lock = getattr(owner.feed, "lock", None)
+        if callable(lock):
+            with lock():
+                self.kl = kl.copy(deep=True)
+        else:
+            self.kl = kl.copy(deep=True)
+        self.slot.last_bar = int(self.kl["datetime"].iloc[-1])
+        base = owner._qfq_base[key]
+        self._qfq_base = {key: base}
+        self.segment = None
+        if not getattr(owner, "_feed_is_tq", True):
+            segment = owner._base_segment(st, base)
+            if segment is not None:
+                self.segment = segment.copy(deep=True)
+        self._live_frame_prefix = {}
+        prefix = getattr(owner, "_live_frame_prefix", {}).pop(key, None)
+        if prefix is not None:
+            self._live_frame_prefix[key] = prefix
+        self._switch_seen = dict(getattr(owner, "_switch_seen", {}))
+        self._gap_note = {}
+        self._aux_warned = set(getattr(owner, "_aux_warned", ()))
+        self.messages = []
+        self.topup = False
+        self.feed = None
+        self.aux_key = f"{cfg.symbol}_{cfg.exchange}"
+        aux = getattr(owner, "_live_aux", {}).get(self.aux_key)
+        if aux and aux.quote_syms and live_data.is_intraday(cfg.period):
+            self._live_aux = {self.aux_key: copy.deepcopy(aux)}
+            self._data_need = {key: copy.copy(getattr(owner, "_data_need", {}).get(key))}
+            quotes = {}
+            for sym in aux.quote_syms:
+                try:
+                    q = owner.feed.peek_quote(sym)
+                    if q is not None:
+                        price, oi = aux._px(q)
+                        quotes[sym] = dict(last_price=price, open_interest=oi)
+                except Exception:
+                    continue
+            self.feed = SimpleNamespace(peek_quote=quotes.get)
+
+    def _refresh_db_stamp(self):
+        pass  # checked on the owner before dispatch and collection
+
+    def _base_segment(self, st, base):
+        return self.segment
+
+    def _maybe_switch_topup(self, st):
+        self.topup = True
+
+    def _log(self, msg):
+        self.messages.append(msg)
+
+    def _note_once(self, st, msg):
+        self.messages.append((msg,))
+
+    def run_timed(self):
+        begin = time.monotonic()
+        st = self.slot
+        base = self._qfq_base[self.key]
+        df = self._signal_frame(st, self.kl)
+        self.frame_ms = (time.monotonic()-begin)*1000
+        if not st.frame_ok or self._qfq_base.get(self.key) is not base or len(df) < MIN_BARS:
+            return None, time.monotonic()
+        begin = time.monotonic()
+        cfg = self.cfg
+        if not self.open_now or barclock.tail_is_live(
+                df.index[-1], cfg.symbol, cfg.exchange, cfg.period):
+            df = df.iloc[:-1]
+        inputs = self._signal_inputs(st, df) if len(df) >= MIN_BARS else None
+        if inputs is None:
+            return None, time.monotonic()
+        self.frame, self.cache = inputs.frame, inputs.cache
+        self.prepare_ms = (time.monotonic()-begin)*1000
+        return inputs.run_timed()
+
+    def commit(self, owner, st):
+        st.frame_ok, st.frame_note = self.slot.frame_ok, self.slot.frame_note
+        st._profile_details.update(self.slot._profile_details)
+        owner._gap_note.pop(self.key, None)
+        owner._aux_warned.update(self._aux_warned)
+        if len(owner._live_frame_prefix) >= 256 and self.key not in owner._live_frame_prefix:
+            owner._live_frame_prefix.pop(next(iter(owner._live_frame_prefix)))
+        owner._live_frame_prefix.update(self._live_frame_prefix)
+        if not hasattr(owner, "_switch_seen"):
+            owner._switch_seen = {}
+        for key, entry in self._switch_seen.items():
+            if key[0] == self.aux_key and entry[0] > owner._switch_seen.get(key, (0,))[0]:
+                owner._switch_seen[key] = entry
+        if len(owner._switch_seen) > 400:
+            owner._switch_seen.clear()
+        if self.topup:
+            owner._maybe_switch_topup(st)
+        aux = getattr(owner, "_live_aux", {}).get(self.aux_key)
+        if aux and self.feed is not None:
+            local = self._live_aux[self.aux_key]
+            if aux.quote_syms == local.quote_syms:
+                for sym, pair in local.open_px.items():
+                    if sym not in aux.open_px or aux.open_px[sym][0] < pair[0]:
+                        aux.open_px[sym] = pair
+        for msg in self.messages:
+            if isinstance(msg, tuple):
+                owner._note_once(st, msg[0])
+            else:
+                owner._log(msg)

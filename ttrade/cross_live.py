@@ -347,7 +347,7 @@ class CrossLive:
             return False, "行情不足 2 根"
         period = str(getattr(self.cfg, "period", "") or "")
         ccfg = replay.cross_config(self.cfg, self.bt, period=period)
-        self.bpd = fstrat.bars_per_day(idx)
+        self.bpd = fstrat.panel_density(frames, period, idx)
         self.step = max(1, int(ccfg.step(self.bpd)))
         L = len(idx) + int(self.drop or 0)
         # 当前应该持有的是「最近一个已过的调仓行」那组仓位（回测里 `_place` 把

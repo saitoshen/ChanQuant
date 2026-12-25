@@ -32,6 +32,8 @@ CU/RB/M 三个品种的 60 日动量 IC 分别是 -0.021 / -0.039 / 和 120 日�
 
 from __future__ import annotations
 
+from ttrade.bar_density import bars_per_day, panel_density, with_period
+
 from dataclasses import dataclass, field
 from copy import copy
 
@@ -112,7 +114,7 @@ class FactorConfig:
     #
     # window 的口径是**交易日**（也是 IC 统计窗口）。`window=252` 在日线上是
     # 一年、在 5 分钟图上自动折成约一万两千根（同样是一年），不用自己乘 48。
-    # 换算在 `bind_window()` 里按**这份数据自己的**密度做（`bars_per_day`），
+    # 按品种交易时段、周期换算；无时段信息时使用观测密度。
     # 计算层拿到的 `cfg.window` 已经是 bar 根数。
     #
     # 🔴 `window_unit == "bar"` 只是**兼容老存档**：库里 778 条老策略的 window
@@ -311,6 +313,7 @@ class FactorConfig:
     # 「窗口变成天文数字 ⇒ 因子全空 ⇒ 策略静默空仓」，最难查的那一类。
     # 它是 dataclass 字段，`normalized()` 里那句整表复制会自动带走它。
     _window_resolved: bool = False
+    _density: float = 0.0  # 合并训练和逐折预测共用
 
     def reversed_keys(self) -> set[str]:
         """真正打开反转的因子。顺手把非真值过滤掉，调用方不用自己判。"""
@@ -568,7 +571,7 @@ def _warmup_note(score: pd.Series | None, n_bars: int, cfg: FactorConfig) -> str
     """
     if score is None or len(score) == 0 or int(score.notna().sum()) > 0:
         return ""
-    bpd = max(1e-9, F.bars_per_day(score.index))
+    bpd = max(1e-9, cfg._density or F.bars_per_day(score.index))
     days = int(round(int(n_bars) / bpd))
     nb = F.win_bars(cfg.window)
     need = int(min(nb, max(60, nb // 4)))
@@ -1433,7 +1436,7 @@ def factor_matrix(
     """
     # 窗口的单位在这里落地：配置里是交易日，算的时候必须是根数。放在最外层
     # 这一处 + `_window_resolved` 标记，`build_score` 已经换过的话这里不换第二遍
-    cfg = bind_window(cfg, df.index)
+    cfg = bind_window(cfg, df, base_period)
     # 去重但保序：同一个实例重复出现（配置手改过）不该算两遍
     seen: set[str] = set()
     inst: list[tuple[str, str, str]] = []      # (实例 id, 因子键, 周期)
@@ -1463,6 +1466,9 @@ def factor_matrix(
         if frame is None or frame.empty:
             missing[p] = [spec for spec, _b in items]
             continue
+        frame = with_period(frame, p or base_period)
+        # 兼容已有策略：各周期列使用已按基准周期折算的同一根数。
+        window = cfg.window
         active_groups.add(p)
         bases = list(dict.fromkeys(base for _spec, base in items))
         group = None
@@ -1491,11 +1497,11 @@ def factor_matrix(
             r = raw_values[base] if base in raw_values else F.raw(frame, base)
             method = cfg.method_for(spec)
             if group is not None:
-                zkey = (spec, int(cfg.window), method)
-                z = standardize_cached(r, cfg.window, method, group["z"].get(zkey))
+                zkey = (spec, int(window), method)
+                z = standardize_cached(r, window, method, group["z"].get(zkey))
                 next_z[zkey] = (r.copy(), z.copy())
             else:
-                z = F.standardize(r, window=cfg.window, method=method)
+                z = F.standardize(r, window=window, method=method)
             if cross:
                 r = align_to_base(r, df.index, base_period, p)
                 z = align_to_base(z, df.index, base_period, p)
@@ -1559,7 +1565,7 @@ def build_score(
     `base_period` 是策略本身的周期（见 `period_frames`）。不配跨周期因子时
     两个都不用传，走的就是原来那条单周期路径。
     """
-    cfg = bind_window(cfg, df.index)
+    cfg = bind_window(cfg, df, base_period)
     keys = [str(k) for k in keys if F.is_factor(k)]
     if not keys:
         raise ValueError("没有选中任何可用因子")
@@ -1803,7 +1809,7 @@ def build_score(
                     "这段一笔都不做 —— 拉长回测区间，或把训练窗口 / 首次训练根数调小"
                 )
         covered = int(pred.notna().sum())
-        _bpd = _bars_per_day(fmat.index)
+        _bpd = cfg._density or _bars_per_day(fmat.index)
         notes.append(
             f"{ML.MODELS.get(cfg.model, {}).get('label', cfg.model)} · "
             f"{n_folds} 折滚动训练，训练窗口 {cfg.train_window} 个交易日"
@@ -1855,7 +1861,7 @@ def trigger_signal(df: pd.DataFrame, cfg: FactorConfig,
     idx = df.index
     # 触发强度是 `_rolling_z(raw, cfg.window)`，这里的 window 必须是**根数**。
     # 调用方（`build_score` / 实盘）多数已经换过，`_window_resolved` 保证不换第二遍
-    cfg = bind_window(cfg, idx)
+    cfg = bind_window(cfg, df, base_period)
     strength = pd.Series(np.nan, index=idx, dtype=float)
     armed = pd.Series(False, index=idx)
     rule_sig = pd.Series(0.0, index=idx, dtype=float)
@@ -1882,6 +1888,7 @@ def trigger_signal(df: pd.DataFrame, cfg: FactorConfig,
             frame = (extra or {}).get(p)
             if frame is None or frame.empty:
                 continue
+        frame = with_period(frame, p or base_period)
         try:
             raw = F.raw(frame, key)
         except Exception:      # noqa: BLE001
@@ -2001,21 +2008,7 @@ def trigger_mask(strength: pd.Series, armed: pd.Series,
 
 
 # ---------------------------------------------------------------- Walk-forward
-def bars_per_day(idx) -> float:
-    """平均每个交易日几根 bar。日线 1、1h 约 7~9、5m 约 48~68（含夜盘）。
-
-    截面策略的「调仓间隔」要按**天 / 月**给（选品种不能频繁换仓），落地时得靠
-    这个密度换算成根数；机器学习那边的「训练窗口（交易日）」同理。
-    """
-    idx = pd.DatetimeIndex(idx)
-    if len(idx) < 2:
-        return 1.0
-    nd = idx.normalize().nunique()
-    return len(idx) / float(max(1, nd))
-
-
-# 老名字，包内和冒烟测试里都在用
-_bars_per_day = bars_per_day
+_bars_per_day = bars_per_day  # compatibility for existing callers
 
 
 def _to_bars(days: int, bpd: float) -> int:
@@ -2035,41 +2028,26 @@ def window_bars(days, bpd: float) -> int:
     「够算出有意义的均值方差」，20 根就够（`min_periods` 还会再取 1/4），没必要
     像训练窗口那样卡 60。
 
-    🔴 `bpd` 必须来自**这份数据自己的**密度（`bars_per_day`），不能写死 48：
-    日线是 1、小时线七八根、5 分钟 48~68（夜盘收盘晚的品种更多），周线上还是
-    **0.2**（一周五分之一根/天）。写死会让「252 个交易日」在周线上变成 252 周。
+    `bpd` 来自对应品种的交易时段，不能写死 48：
+    日线及更粗周期保持原有的一根口径，日内按品种交易时段和合成方式计算。
     """
     return int(max(20, round(float(days) * max(float(bpd or 0.0), 1e-9))))
 
 
-def bind_window(cfg: "FactorConfig", index) -> "FactorConfig":
-    """把 `cfg.window`（交易日）按这份数据的密度折成 bar 根数，返回**副本**。
-
-    配置层（界面 / 策略库）的单位是**交易日**：`window=252` 就是一年，换到 5
-    分钟图上自动变成 12,096 根，不用用户自己乘 48。真正参与计算的地方拿到的
-    必须是 bar 根数，所以统一在这里换一次。
-
-    **老存档照旧按根用**（`window_unit == "bar"`）：库里 778 条策略存的是
-    「252 × 每天根数」，1h 的 1764、30m 的 2822。当交易日读就变成七八年历史、
-    因子整条全空，而界面上只能看到「策略没信号」—— 一个数字都不许动。
-
-    **幂等**：换过之后打一个 `_window_resolved` 标记，`normalized()` 会带着它
-    复制。`build_score` → `factor_matrix` 这种嵌套调用不会换两遍（换两遍等于
-    把窗口乘成一个天文数字，而且不报错，表现是「因子全空」）。
-    """
+def bind_window(cfg: "FactorConfig", index, period="", *, density=None) -> "FactorConfig":
+    """一次换算标准化窗口并保存同一训练时钟。老配置按根保留。"""
     if getattr(cfg, "_window_resolved", False):
         return cfg
     c = cfg.normalized()
-    if str(c.window_unit or "day") == "bar":
-        # 老口径：`window` 本来就是根数，原样用（`normalized()` 的 60 根下限
-        # 也和改口径之前一致）
-        c._window_resolved = True
-        return c
-    # 用**原始**的天数算，不能被 `normalized()` 里那道下限钳住 —— 那道钳位是
-    # 按天写的，60 天对 5 分钟图是 2880 根，两回事
-    c.window = window_bars(cfg.window, bars_per_day(index))
+    c._density = float(density or bars_per_day(index, period))
+    if c.window_unit != "bar":
+        c.window = window_bars(cfg.window, c._density)
     c._window_resolved = True
     return c
+
+
+def bind_panel_window(cfg, frames, period=""):
+    return bind_window(cfg, None, density=panel_density(frames, period))
 
 
 def walk_forward(
@@ -2115,7 +2093,7 @@ def walk_forward(
     pred = np.full(n, np.nan)
 
     # 配置里是交易日，这里按数据的 bar 密度换成根数
-    bpd = _bars_per_day(fmat.index)
+    bpd = cfg._density or _bars_per_day(fmat.index)
     train_bars = _to_bars(cfg.train_window, bpd)
     step_bars = _to_bars(cfg.step, bpd)
     # min_train 是根数，不换算；只保证不超过训练窗口
@@ -2311,7 +2289,7 @@ def run_factor_strategy(
     """
     # 顶层入口：窗口在这里折成根数（`build_score` / `trigger_hysteresis` 后面
     # 都直接读 `cfg.window`，拿到手必须是根数）
-    cfg = bind_window(cfg, df.index)
+    cfg = bind_window(cfg, df, base_period)
     pack = build_score(df, mode, keys, cfg, progress=progress, cancel=cancel,
                        collect_models=collect_models,
                        extra=extra, base_period=base_period,
@@ -2406,12 +2384,7 @@ def pooled_score(
     返回 `{品种: ScorePack}`，触发模式下每个 pack 都带自己的 `trigger` 计划
     （决策点 / 强度 / 规则信号都是逐品种的，训练才是合并的）。
     """
-    # 密度取**第一个有数据的品种**：同池里的品种是同一个周期，密度只差夜盘
-    # 收得早晚那几根（1h 上 7 和 8），不用逐品种各换一套 —— 那会让「同一个
-    # 窗口」在池子里变成几种长度，训练出来的模型没法解释
-    _idx = next((df.index for df in (frames or {}).values()
-                 if df is not None and len(df)), None)
-    cfg = bind_window(cfg, _idx) if _idx is not None else cfg.normalized()
+    cfg = bind_panel_window(cfg, frames, base_period)
     keys = [k for k in (keys or []) if F.is_factor(k)]
     if len(keys) < 2:
         raise ValueError("机器学习多因子至少需要 2 个因子")
@@ -2425,6 +2398,8 @@ def pooled_score(
     for sym, df in frames.items():
         # 跨周期因子：每个品种的「别的周期」行情是各自一份（`extras[sym]`）
         ex = (extras or {}).get(sym) or {}
+        symbol, _, exchange = str(sym).rpartition("_")
+        df = with_period(df, base_period, symbol, exchange)
         fmat, _raw, use, _gone, _miss = factor_matrix(
             df, keys, cfg, extra=ex, base_period=base_period)
         if len(use) < 2:
@@ -2488,7 +2463,7 @@ def pooled_score(
     ts = long.index.get_level_values(0).unique()
     pos = np.searchsorted(ts, long.index.get_level_values(0).to_numpy())
     n_ts = len(ts)
-    bpd = _bars_per_day(pd.DatetimeIndex(ts))
+    bpd = cfg._density or _bars_per_day(pd.DatetimeIndex(ts))
     train_bars = _to_bars(cfg.train_window, bpd)
     step_bars = _to_bars(cfg.step, bpd)
     min_bars = min(int(cfg.min_train), train_bars)
@@ -2602,9 +2577,7 @@ def run_pooled_strategy(
 
     `extras` 是逐品种的跨周期行情（`{品种: {周期: 行情}}`），见 `period_frames`。
     """
-    _idx = next((df.index for df in (frames or {}).values()
-                 if df is not None and len(df)), None)
-    cfg = bind_window(cfg, _idx) if _idx is not None else cfg.normalized()
+    cfg = bind_panel_window(cfg, frames, base_period)
     packs = pooled_score(frames, keys, cfg, progress=progress, cancel=cancel,
                          collect_models=collect_models,
                          extras=extras, base_period=base_period)
@@ -2791,7 +2764,7 @@ def combo_ic(df: pd.DataFrame, pack: ScorePack,
     返回 `ic_stats()` 的字典，另加 `label`（给界面写行名用）。
     """
     fwd = M.forward_return(df, cfg.horizon)
-    c = bind_window(cfg, df.index)
+    c = bind_window(cfg, df)
     score = getattr(pack, "score", None)
     if score is None or not len(score):
         return {}
@@ -2822,7 +2795,7 @@ def outcome_report(df: pd.DataFrame, pack: ScorePack, cfg: FactorConfig) -> pd.D
     fwd = M.forward_return(df, cfg.horizon)
     # IC 的统计窗口也是「交易日」口径，落到这里必须已经是根数（和 `score`
     # 用的是同一个窗口，两处口径不同会让「IC 好但策略不赚」看着像矛盾）
-    cfg = bind_window(cfg, df.index)
+    cfg = bind_window(cfg, df)
     rows = []
     for c in pack.fmat.columns:
         base, _p = F.split_spec(c)

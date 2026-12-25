@@ -116,6 +116,7 @@ class CrossMlArtifact:
     label_mode: str = "volret"
     # 训练时 bind_window 后的配置：实盘重算因子必须用它，不能拿未绑定的配置
     fcfg: object = None
+    feature_period: str = ""
     symbols: list[str] = field(default_factory=list)
     cfg_digest: dict = field(default_factory=dict)
     cfg_hash: str = ""
@@ -151,7 +152,7 @@ class CrossMlArtifact:
     def age_days(self) -> float:
         return max(0.0, (time.time() - float(self.trained_at or 0.0)) / 86400.0)
 
-    def mismatch_reason(self, fcfg, keys, label_mode, symbols) -> str:
+    def mismatch_reason(self, fcfg, keys, label_mode, symbols, period="") -> str:
         """配置 / 品种池对不上就拒绝加载，别拿错模型下单。
 
         🔴 `keys` 要比的是「配置原本选了哪些因子」，不是「模型实际吃到几列」：
@@ -170,6 +171,14 @@ class CrossMlArtifact:
                     "请在组合页点「训练模型」重新训练一次即可启动")
         want = _digest(fcfg, keys, label_mode, symbols)   # keys = 当前配置
         got = dict(self.cfg_digest or {})
+        if period and self.feature_period and period != self.feature_period:
+            return "截面模型特征周期已改变，请重新训练"
+        # Legacy daily models already used a one-bar clock. Preserve every
+        # existing digest check and verify the stored, resolved window too.
+        if ("density_version" not in got and period in ("1d", "1d_tq")
+                and self.fcfg is not None
+                and self.fcfg.window == fstrat.bind_window(fcfg, None, period).window):
+            want.pop("density_version", None)
         if want == got:
             return ""
         diffs = []
@@ -198,7 +207,7 @@ def train_artifact(frames: dict, sid: str, name: str, fcfg, keys: list[str],
     collect: dict = {}
     CX.score_panel(frames, list(keys or []), mode="ml", fcfg=fcfg,
                    progress=progress, cancel=cancel, label_mode=label_mode,
-                   base_period=base_period, ml_collect=collect)
+                   base_period=base_period or period, ml_collect=collect)
     models = list(collect.get("models") or [])
     if not models:
         raise ValueError("截面 ML 一折都没训出来（样本不足或模型跑不起来）")
@@ -214,8 +223,8 @@ def train_artifact(frames: dict, sid: str, name: str, fcfg, keys: list[str],
     # 剔掉，产物 5 列 / 配置 6 列，启动时被拒）。
     keys_requested = list(keys or [])
     got_fcfg = collect.get("fcfg")
-    fcfg_bound = got_fcfg if got_fcfg is not None else fstrat.bind_window(
-        fcfg, next(iter(frames.values())).index)
+    fcfg_bound = got_fcfg if got_fcfg is not None else fstrat.bind_panel_window(
+        fcfg, frames, base_period or period)
     got_ts = collect.get("ts")
     ts = list(got_ts) if got_ts is not None else []
     b = int(models[-1][2])
@@ -226,7 +235,7 @@ def train_artifact(frames: dict, sid: str, name: str, fcfg, keys: list[str],
         model=model, model_key=str(getattr(fcfg, "model", "") or ""),
         keys=keys_used, requested_keys=keys_requested,
         label_mode=str(label_mode or "volret"),
-        fcfg=fcfg_bound, symbols=list(frames),
+        fcfg=fcfg_bound, symbols=list(frames), feature_period=base_period or period,
         cfg_digest=dig, cfg_hash=MLA._hash_obj(dig),
         trained_at=time.time(),
         train_until=(str(ts[b]) if b < len(ts) and b >= 0 else ""),
@@ -345,6 +354,9 @@ class CrossMlPredictor:
 
         parts = {}
         for key, df in (frames or {}).items():
+            if df is not None:
+                sym, _, ex = str(key).rpartition("_")
+                df = fstrat.with_period(df, self.art.feature_period, sym, ex)
             s = _row_predict(df)
             if s is not None and not s.empty:
                 parts[str(key)] = s
@@ -375,6 +387,8 @@ class CrossMlPredictor:
         for key, df in (frames or {}).items():
             if df is None or df.empty:
                 continue
+            sym, _, ex = str(key).rpartition("_")
+            df = fstrat.with_period(df, self.art.feature_period, sym, ex)
             window = int(getattr(self.fcfg, "window", 252) or 252)
             method = str(getattr(self.fcfg, "method", "z") or "z")
             fm = (incremental.feature(key, df, self.keys, window, method)
@@ -425,7 +439,10 @@ def check_artifact(cfg) -> str:
     fcfg = CX._factor_cfg(cfg)
     return art.mismatch_reason(fcfg, list(getattr(cfg, "factor_keys", None) or []),
                                getattr(cfg, "label_mode", "volret"),
-                               list(getattr(cfg, "symbols", None) or []))
+                               list(getattr(cfg, "symbols", None) or []),
+                               period=(getattr(cfg, "cross_step2_period", "")
+                                       or getattr(cfg, "step2_period", "")
+                                       or getattr(cfg, "period", "")))
 
 
 def load_for_live(cfg) -> tuple[CrossMlPredictor | None, str]:

@@ -435,14 +435,63 @@ def range_of(cfg, live: bool = False) -> tuple[float, str, str]:
     return years, start, end
 
 
+def warmup_spec(cfg) -> tuple[int, int]:
+    """原始指标预热根数 + 标准化历史。返回 (根数, 完整交易日数)。
+
+    未启用因子的规则保留原来的预热。因子先生成原始序列，再做滚动标准化，
+    两段串行依赖，不能只取较大的一个。老策略缺单位按根解释。
+    """
+    if cfg is None:
+        return WARMUP_BARS, 0
+    family = getattr(cfg, "family", "")
+    if family not in ("factor", "cross") and not getattr(cfg, "factor_mode", ""):
+        return WARMUP_BARS, 0
+    raw = getattr(cfg, "factor_cfg", None) or {}
+    fc = factor_config(raw) if isinstance(raw, dict) else raw
+    try:
+        n = max(1, int(fc.window))
+    except (ValueError, TypeError, OverflowError):
+        n = 252
+    if getattr(fc, "_window_resolved", False) or str(fc.window_unit).strip().lower() == "bar":
+        return WARMUP_BARS + max(60, n), 0
+    return WARMUP_BARS, n
+
+
+def _warm_start(df, i, spec):
+    bars, days = spec
+    if days and i:
+        from ttrade.tqdata import trading_days
+
+        # 只数窗口前已经结束的交易日。若首日的夜盘落在切点左边，
+        # 它也属于首日，不能占用一个预热交易日的名额。
+        td = df.get("trading_day")
+        if td is not None:
+            td = pd.to_datetime(td, errors="coerce")
+        if td is None or td.isna().any():
+            inferred = trading_days(df.index)
+            inferred.index = df.index
+            td = inferred if td is None else td.fillna(inferred)
+        td = td.dt.normalize()
+        if not td.is_monotonic_increasing:
+            return 0  # 异常交易日标签时保留原始历史
+        prior = td.iloc[:i]
+        if i < len(df):
+            prior = prior.iloc[:int(prior.searchsorted(td.iloc[i]))]
+        unique = prior.unique()
+        if len(unique) < days:
+            return 0
+        i = int(prior.searchsorted(unique[-days]))
+    return max(0, i - bars)
+
+
 def window_of(df: pd.DataFrame | None, cfg, live: bool = False):
     """`window()` 的配置版：一条策略从配置到区间只走这一个入口。"""
     years, start, end = range_of(cfg, live=live)
-    return window(df, years, start=start, end=end, live=live)
+    return window(df, years, start=start, end=end, live=live, cfg=cfg)
 
 
 def window(df: pd.DataFrame | None, years: float = 0,
-           start=None, end=None, live: bool = False) -> pd.DataFrame | None:
+           start=None, end=None, live: bool = False, *, cfg=None) -> pd.DataFrame | None:
     """截一段行情。三档区间，按优先级：
 
     1. `start` 给了就用它（`years` 作废）—— 用户在界面上填了精确日期；
@@ -452,7 +501,7 @@ def window(df: pd.DataFrame | None, years: float = 0,
     `end` 空 = 到最新一根（**默认就是这样**，也是绝大多数人的用法）；给了就
     **含当日**（当天 5 分钟的所有 bar 都算）。`live=True` 时忽略 `end`。
 
-    前面多留 `WARMUP_BARS` 根：直接从窗口起点开始算，MA200 之类要空转 200 根，
+    基础预热留 `WARMUP_BARS` 根，因子再按标准化单位向前扩展：直接从窗口起点开始算，MA200 之类要空转 200 根，
     日线近一年就只剩 40 根有信号 —— 图上看起来像「策略一直空仓」。
     留出预热段之后，窗口内的每一根都是有信号的；代价是窗口前那一段也进了
     指标计算，收益从预热段开始累计（预热段不开仓，对总收益几乎没有影响）。
@@ -479,7 +528,7 @@ def window(df: pd.DataFrame | None, years: float = 0,
     out = df
     if st is not None and st > pd.Timestamp(df.index[0]):
         i = int(df.index.searchsorted(st))
-        out = df.iloc[max(0, i - WARMUP_BARS):]
+        out = df.iloc[_warm_start(df, i, warmup_spec(cfg)):]
     if en is not None:
         # 含当日：切到 `end` 的**次日零点之前**。直接拿 `end` 去 searchsorted
         # 会把当天第一根之后的全砍掉（日线上等于一根都不剩）
@@ -964,7 +1013,7 @@ def run_cross(cfg, frames: dict[str, pd.DataFrame], market: str = "",
     fcn = {"single": "单因子", "multi": "多因子", "ml": "机器学习"}.get(
         ccfg.factor_mode, ccfg.factor_mode)
     label = (f"{mode_cn} · {fcn} · {len(frames)} 品种 · "
-             f"{ccfg.step_text(fstrat.bars_per_day(panel.index))}调仓")
+             f"{ccfg.step_text(fstrat.panel_density(frames, ccfg.period, panel.index))}调仓")
     # 下面这几段和研究页一个字不差地拼一遍。**不写出来就没法解释同一个策略
     # 为什么两条曲线差一倍**：以前这里只写到「每 10 天调仓」，先筛池 / 跨周期 /
     # 杠杆三件事全看不见，用户只能怀疑程序算错

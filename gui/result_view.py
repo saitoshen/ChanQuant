@@ -3398,7 +3398,7 @@ class ResultView(QObject):
             try:
                 # 窗口口径和 ① 一致：`factor_report` 收的是**根数**，
                 # 配置里存的是「交易日 / 根」，先折一次再喂进去
-                _cfg = fstrat.bind_window(cfg, df.index)
+                _cfg = fstrat.bind_window(cfg, df)
                 rep = factor_metrics.factor_report(
                     df, keys, horizon=_cfg.horizon,
                     window=int(_cfg.window), method=_cfg.method,
@@ -3678,7 +3678,7 @@ class ResultView(QObject):
         # 窗口写**根数**：配置里存的是「交易日 / 根」两档，这里直接写「根」
         # 会让「252 交易日」在 1 小时线上显示成 252 根，看着像只回看了 10 天
         try:
-            _wb = int(fstrat.bind_window(cfg, df.index).window)
+            _wb = int(fstrat.bind_window(cfg, df).window)
         except Exception:                        # noqa: BLE001
             _wb = int(getattr(cfg, "window", 0) or 0)
         # 说清楚这一页列的是「全市场」还是「这条策略用到的」—— 两页的用途不同，
@@ -3772,7 +3772,7 @@ class ResultView(QObject):
 
         # 窗口在这里折成根数，理由同四格图（252 交易日 ≠ 252 根 1 小时 bar）
         try:
-            cfg = fstrat.bind_window(cfg, df.index)
+            cfg = fstrat.bind_window(cfg, df)
         except Exception:                        # noqa: BLE001
             pass
 
@@ -4073,7 +4073,7 @@ class ResultView(QObject):
         # 直接喂给 `standardize` / `ic_series` 等于把 252 交易日当 252 根，
         # 1 小时线上只回看 10 天 —— 四格图和上面那张表的 IC 会对不上
         try:
-            cfg = fstrat.bind_window(cfg, df.index)
+            cfg = fstrat.bind_window(cfg, df)
         except Exception:                        # noqa: BLE001
             pass
         fig = self.canvas_f.fresh()

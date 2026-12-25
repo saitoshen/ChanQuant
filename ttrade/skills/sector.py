@@ -171,12 +171,12 @@ def _frame(ctx, key: str, period: str) -> pd.DataFrame:
 
 
 def _bpd(period: str, df: pd.DataFrame | None = None) -> float:
-    """每个交易日几根 bar。优先从数据里数（夜盘、半天的差异都算进去）。"""
+    """每个交易日几根 bar。优先按品种交易时段和周期换算。"""
     if df is not None and len(df) > 2:
         try:
-            from ttrade.factors import bars_per_day
+            from ttrade.bar_density import bars_per_day
 
-            v = float(bars_per_day(df.index))
+            v = float(bars_per_day(df, period))
             if v > 0:
                 return v
         except Exception:  # noqa: BLE001

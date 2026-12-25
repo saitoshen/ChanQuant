@@ -441,7 +441,7 @@ def score_panel(frames: dict[str, pd.DataFrame], keys: list[str],
                 + "）：把周期改回「本周期」，或者用单因子 / 多因子"
             )
         return ml_score_panel(frames, keys, fcfg, progress=progress, cancel=cancel,
-                              label_mode=label_mode, collect=ml_collect,
+                              label_mode=label_mode, collect=ml_collect, base_period=base_period,
                               incremental=incremental)
 
     parts = []
@@ -478,6 +478,8 @@ def score_panel(frames: dict[str, pd.DataFrame], keys: list[str],
                     continue
             try:
                 period = p or base_period
+                symbol, _, exchange = str(sym).rpartition("_")
+                src = fstrat.with_period(src, period, symbol, exchange)
                 token = (sym, period)
                 if incremental is not None and period in groups:
                     if token not in computed:
@@ -526,7 +528,7 @@ def score_panel(frames: dict[str, pd.DataFrame], keys: list[str],
 
 def ml_score_panel(frames: dict[str, pd.DataFrame], keys: list[str], fcfg,
                    progress=None, cancel=None, label_mode: str = "volret",
-                   collect: dict | None = None, incremental=None) -> pd.DataFrame:
+                   collect: dict | None = None, incremental=None, base_period="") -> pd.DataFrame:
     """横截面机器学习打分：把所有品种的样本堆成一张长表，滚动训练。
 
     和时序 ML 的区别在**标签**。这里预测的是「同期比别的品种强多少」：每根 bar
@@ -569,17 +571,14 @@ def ml_score_panel(frames: dict[str, pd.DataFrame], keys: list[str], fcfg,
         raise ValueError("这批品种上没有共同可用的 2 个因子（各自缺的数据不一样）")
 
     fcfg = fcfg or fstrat.FactorConfig()
-    # 窗口按这份数据的密度折成根数（配置里是交易日）。密度取第一个品种：
-    # 同一个池子是同一个周期，1h 上各品种的差别只有夜盘收得早晚那几根
-    _idx0 = next((df.index for df in frames.values()
-                  if df is not None and len(df)), None)
-    if _idx0 is not None:
-        fcfg = fstrat.bind_window(fcfg, _idx0)
+    fcfg = fstrat.bind_panel_window(fcfg, frames, base_period)
     horizon = max(1, int(fcfg.horizon or 1))
 
     blocks = []
     lm = str(label_mode or "volret").lower()
     for sym, df in frames.items():
+        symbol, _, exchange = str(sym).rpartition("_")
+        df = fstrat.with_period(df, base_period, symbol, exchange)
         fm = (incremental.feature(sym, df, use, fcfg.window, fcfg.method)
               if incremental is not None else
               factors.factor_frame(df, use, window=fcfg.window, method=fcfg.method))
@@ -624,7 +623,7 @@ def ml_score_panel(frames: dict[str, pd.DataFrame], keys: list[str], fcfg,
     pos = np.searchsorted(ts, long.index.get_level_values(0).to_numpy())
     n = len(ts)
 
-    bpd = fstrat.bars_per_day(pd.DatetimeIndex(ts))
+    bpd = fcfg._density or fstrat.panel_density(frames, base_period, pd.DatetimeIndex(ts))
     train_bars = fstrat._to_bars(fcfg.train_window, bpd)
     step_bars = fstrat._to_bars(fcfg.step, bpd)
     min_bars = min(int(fcfg.min_train), train_bars)
@@ -1278,8 +1277,8 @@ def run(frames: dict[str, pd.DataFrame], cfg: CrossConfig, bt: BacktestConfig,
     vol = vol_panel(frames, score.index, incremental) if cfg.weight == "risk" else None
     _bail()
     # 调仓间隔要换算成**根数**：选品种模式按天 / 月给，得靠数据的实际密度落地。
-    # 密度按分数面板的索引算（它就是回测的时钟），不能写死 48
-    bpd = fstrat.bars_per_day(score.index)
+    # 所有品种交易时刻的并集与实盘调仓共用。
+    bpd = fstrat.panel_density(frames, cfg.period, score.index)
     step = cfg.step(bpd)
     if cfg.mode == "select":
         weights = _select_weights(frames, score, cfg, vol, step=step,

@@ -295,7 +295,7 @@ class _Worker(QObject):
                 raw, keys, horizon=cfg.horizon,
                 # 统计口径同样要折成**根数**：`factor_report` 收的是根数，
                 # 直接把 252（交易日）喂进去在 1 小时线上等于只回看 10 天
-                window=int(fstrat.bind_window(cfg, raw.index).window),
+                window=int(fstrat.bind_window(cfg, raw).window),
                 method=cfg.method)
             # ② 选中因子单独当策略跑一遍 → 绩效对比曲线（和界面里换因子同一段代码）
             got = run_single(raw, self.market, self.key, self.factor_key,

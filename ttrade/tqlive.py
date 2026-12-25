@@ -331,6 +331,32 @@ class LiveFramePrefix:
         self.prefix = None
         self.amount_prefix = None
         self.amount_key = None
+        self._window_source = self._window_key = self._window_base = None
+
+    def for_window(self, base, cfg, check_gaps=None):
+        """Cache a read-only slice of the replace-only QFQ base before merging.
+
+        Anchor on the local tail. Appending live rows can only advance the start.
+        The final window_of on the merged frame makes the exact cut. Never use
+        this shortcut on a roll (its price anchor needs the unsliced history).
+        """
+        from ttrade import replay
+
+        if cfg is None or base is None or len(base) < 2:
+            return base
+        years, start, _ = replay.range_of(cfg, live=True)
+        if not (years or start) or not base.index.is_monotonic_increasing or not base.index.is_unique:
+            return base
+        key = (years, start, replay.warmup_spec(cfg), bool(check_gaps))
+        if self._window_source is base and self._window_key == key:
+            return self._window_base
+        cut = replay.window_of(base, cfg, live=True)
+        # Preserve the seam even for custom starts beyond the last local row.
+        # A pre-existing gap must still go through the normal full validation.
+        if len(cut) < 2 or (len(cut) < len(base) and check_gaps and check_gaps(base)):
+            cut = base
+        self._window_source, self._window_key, self._window_base = base, key, cut
+        return cut
 
     def merge(self, local: pd.DataFrame, live: pd.DataFrame) -> pd.DataFrame:
         # 已复权实时段可以覆盖整个重叠区，必须使用完整合并。

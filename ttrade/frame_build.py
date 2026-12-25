@@ -452,7 +452,7 @@ def merge_for_signal(base: pd.DataFrame, live: pd.DataFrame,
                      symbol: str, exchange: str, period: str = "",
                      *, rolled: bool | None = None,
                      rec: pd.DataFrame | None = None,
-                     prefix_cache=None) -> pd.DataFrame:
+                     prefix_cache=None, cfg=None, check_gaps=None) -> pd.DataFrame:
     """按引擎 `_signal_frame` 的顺序把实时段接到本地前复权历史上。
 
     `rolled=True`（库尾之后跨换月）→ `roll_merge`，折不出来退回 `merge_live`；
@@ -488,6 +488,8 @@ def merge_for_signal(base: pd.DataFrame, live: pd.DataFrame,
         if merged is None or merged.empty:
             merged = merge_live(base, live)
     else:
+        if cfg is not None and prefix_cache is not None:
+            base = prefix_cache.for_window(base, cfg, check_gaps)
         merged = (prefix_cache.merge(base, live) if prefix_cache is not None
                   else merge_live(base, live))
     try:
@@ -552,7 +554,7 @@ def build_frame(base: pd.DataFrame, live: pd.DataFrame | None,
             return pd.DataFrame() if base is None else base
         base = live.iloc[0:0]
     out = merge_for_signal(base, live, symbol, exchange, period,
-                           prefix_cache=prefix_cache) \
+                           prefix_cache=prefix_cache, cfg=cfg) \
         if live is not None and len(live) else base
     if cfg is not None:
         try:

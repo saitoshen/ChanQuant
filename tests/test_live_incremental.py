@@ -3,7 +3,9 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from ttrade import factor_strategy as fs
+from types import SimpleNamespace
+
+from ttrade import factor_strategy as fs, replay
 from ttrade.frame_build import fill_amount
 from ttrade.tqlive import LiveFramePrefix, merge_live
 
@@ -20,6 +22,46 @@ def frame(n=400):
 
 
 class IncrementalTests(unittest.TestCase):
+    def test_lookback_units_and_filter(self):
+        days = pd.bdate_range("2023-01-02", periods=450)
+        index = pd.DatetimeIndex([ts for d in days for ts in (
+            d - pd.offsets.BDay(1) + pd.Timedelta(hours=21), d + pd.Timedelta(hours=10))])
+        df = pd.DataFrame({"trading_day": days.repeat(2), "close": 1.}, index=index)
+        cfg = SimpleNamespace(bt_start=str(days[400].date()), family="rule",
+                              factor_mode="", factor_cfg={"window": 100, "window_unit": "day"})
+        self.assertEqual(replay.window_of(df, cfg).index[0], index[801 - 250])
+        cfg.factor_mode = "multi"
+        for data in (df, df.drop(columns="trading_day")):
+            cut = replay.window_of(data, cfg)
+            self.assertEqual(cut.index[0], index[800 - 200 - 250])
+            pd.testing.assert_frame_equal(cut, replay.window_of(cut, cfg))
+        del cfg.factor_cfg["window_unit"]
+        self.assertEqual(replay.window_of(df, cfg).index[0], index[801 - 100 - 250])
+        cfg.factor_cfg.update(window_unit="day", window=600)
+        pd.testing.assert_frame_equal(replay.window_of(df, cfg), df)
+
+    def test_early_window_parity(self):
+        source = frame(5000)
+        source["trading_day"] = source.index.normalize()
+        source.attrs["symbol"] = "TEST"
+        base = source.iloc[:4800].copy()
+        cache = LiveFramePrefix()
+        cfg = SimpleNamespace(family="factor", range_years=.15, bt_end="2024-02-01",
+                              factor_cfg={"window": 20, "window_unit": "day"})
+        for unit in ("day", "bar"):
+            cfg.factor_cfg["window_unit"] = unit
+            local = cache.for_window(base, cfg)
+            self.assertLess(len(local), len(base))
+            self.assertIs(local, cache.for_window(base, cfg))
+            for end in (4800, 4801, 4880, 5000):
+                tail = source.iloc[4770:end].copy()
+                expected = replay.window_of(merge_live(base, tail), cfg, live=True)
+                actual = replay.window_of(cache.merge(local, tail), cfg, live=True)
+                pd.testing.assert_frame_equal(actual, expected)
+        self.assertIs(cache.for_window(base, cfg, lambda _: ["gap"]), base)
+        cfg.range_years = 0
+        self.assertIs(cache.for_window(base, cfg), base)
+
     def test_frame_merge(self):
         source = frame()
         base = source.iloc[:250].copy()

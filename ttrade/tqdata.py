@@ -299,6 +299,7 @@ def load_main(
             df = df[df.index <= pd.Timestamp(end)]
         df.attrs["symbol"] = symbol
         df.attrs["exchange"] = exchange
+        df.attrs["period"] = period
         return df
     src, n = PERIODS.get(period, (period, 1))
     df = tqstore.load_bars(symbol, exchange, src, start, end) if tqstore.exists() else pd.DataFrame()
@@ -358,6 +359,7 @@ def load_main(
     # 计算，只当元数据；merge_bars 里 copy 过，所以放在最后挂。
     out.attrs["symbol"] = symbol
     out.attrs["exchange"] = exchange
+    out.attrs["period"] = period
     if "partial_tail" in df.attrs:
         out.attrs["partial_tail"] = df.attrs["partial_tail"]
     return out
@@ -644,6 +646,7 @@ def _load_multiday(
         out = out[out.index <= pd.Timestamp(end)]
     out.attrs["symbol"] = symbol
     out.attrs["exchange"] = exchange
+    out.attrs["period"] = period
     return out
 
 

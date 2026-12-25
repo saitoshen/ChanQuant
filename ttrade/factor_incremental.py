@@ -115,18 +115,21 @@ def _leg_choice(frame, key):
     return None
 
 
-def _vol_tail(frame, key, prev, old_frame, start):
-    # The annualization coefficient is a property of the entire index.
-    old_scale, scale = F._ann_scale(old_frame), F._ann_scale(frame)
-    prior_vol = prev.iloc[:start].copy()
-    if key == "iv_rv":
-        prior_vol = F._col(old_frame, "iv_near").iloc[:start] - prior_vol
-    prior_vol = prior_vol * (scale / old_scale)
+def _vol_tail(frame, key, prev, old_frame, start, old_scale, scale):
+    # Session clocks are stable. Reuse the prefix verbatim, including IV-RV,
+    # unless session settings or the fallback density actually changed.
+    prior = prev.iloc[:start]
+    if old_scale != scale:
+        iv = F._col(old_frame, "iv_near").iloc[:start] if key == "iv_rv" else None
+        vol = prior if iv is None else iv - prior
+        vol = vol * (scale / old_scale)
+        prior = vol if iv is None else iv - vol
     context = max(0, start - 21)
     r = frame["close"].iloc[context:].pct_change().rolling(20, min_periods=20).std(ddof=1)
-    vol = pd.concat([prior_vol, r.iloc[start - context:] * scale])
-    result = F._col(frame, "iv_near") - vol if key == "iv_rv" else vol
-    return result.replace([np.inf, -np.inf], np.nan)
+    tail = r.iloc[start - context:] * scale
+    if key == "iv_rv":
+        tail = F._col(frame, "iv_near").iloc[start:] - tail
+    return pd.concat([prior, tail.replace([np.inf, -np.inf], np.nan)])
 
 
 def _obv_update(frame, start, old):
@@ -563,6 +566,7 @@ class RawFactorCache:
 
     def __init__(self):
         self.frame = None
+        self.vol_scale = None
         self.values = {}
         self.checkpoints = {}
         self.atr_streams = {}
@@ -581,14 +585,29 @@ class RawFactorCache:
 
     def _start(self, frame):
         old = self.frame
-        if (old is None or not old.index.is_unique or not frame.index.is_unique
-                or not frame.index.is_monotonic_increasing
-                or len(old) == 0 or len(old) > len(frame)
-                or not old.columns.equals(frame.columns)
-                or any(old.attrs.get(k) != frame.attrs.get(k) for k in ("symbol", "exchange"))
-                or not old.iloc[:-1].equals(frame.iloc[:len(old) - 1])):
-            return 0
-        return len(old) - 1
+        self.rebuild_reason = None
+        if old is None or len(old) == 0:
+            self.rebuild_reason = "cold"
+        elif (not old.index.is_unique or not frame.index.is_unique
+              or not frame.index.is_monotonic_increasing):
+            self.rebuild_reason = "invalid_index"
+        elif len(old) > len(frame):
+            self.rebuild_reason = "shorter"
+        elif not old.columns.equals(frame.columns):
+            self.rebuild_reason = "schema"
+        elif any(old.attrs.get(k) != frame.attrs.get(k) for k in ("symbol", "exchange", "period")):
+            self.rebuild_reason = "instrument"
+        else:
+            left, right = old.iloc[:-1], frame.iloc[:len(old) - 1]
+            if left.equals(right):
+                return len(old) - 1
+            if not left.index.equals(right.index):
+                self.rebuild_reason = "index_changed"
+            else:
+                # Only inspect individual columns after the normal exact check fails.
+                changed = [str(c) for c in left if not left[c].equals(right[c])]
+                self.rebuild_reason = "revision:" + ",".join(changed[:5])
+        return 0
 
     def _atr_update(self, frame, start, kind):
         previous = self.atr_streams.get(kind)
@@ -607,6 +626,7 @@ class RawFactorCache:
         if not start:
             self.stats["rebuild"] += 1
         kinds = {k: _kind(k) for k in keys}
+        scale = F._ann_scale(frame) if _GLOBAL_VOL.intersection(keys) else None
         trade_keys = [k for k in keys if kinds[k] == "trade"]
         trade_days = F._trade_day(frame) if trade_keys else None
         choices = {k: _leg_choice(frame, k) for k in trade_keys}
@@ -725,7 +745,8 @@ class RawFactorCache:
                 out[key] = F.raw(frame, key)
                 self.stats["rebuild"] += 1
             elif kind == "global_vol":
-                out[key] = _vol_tail(frame, key, prev, self.frame, start_key)
+                out[key] = _vol_tail(frame, key, prev, self.frame, start_key,
+                                     self.vol_scale or scale, scale)
                 self.stats["local"] += 1
             elif kind == "cumulative":
                 out[key] = (_obv_tail(frame, self.obv, prev, start_key) if key == "obv_slope"
@@ -789,6 +810,7 @@ class RawFactorCache:
                 out[key] = pd.concat([prev.iloc[:start_key], tail])
                 self.stats["local"] += 1
         self.frame = frame.copy(deep=True)
+        self.vol_scale = scale
         self.values = {k: v.copy() for k, v in out.items() if kinds[k] != "batch"}
         self.checkpoints = checkpoints
         self.functions = {k: F.FACTORS[k].func for k in keys}
@@ -849,6 +871,10 @@ def cache_stats(raw_cache):
         result["fallback_count"] = raw_cache["fallback_count"]
         result["last_fallback"] = raw_cache.get("last_fallback")
     for group in (raw_cache or {}).get("groups", {}).values():
+        reason = getattr(group["raw"], "rebuild_reason", None)
+        if reason:
+            key = "reset_" + reason
+            result[key] = result.get(key, 0) + 1
         for key, value in group["raw"].last_stats.items():
             result[key] = result.get(key, 0) + value
     return result

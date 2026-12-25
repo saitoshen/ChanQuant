@@ -655,16 +655,9 @@ def _ann_scale(df: pd.DataFrame) -> float:
     **日线必须逐位不变**（历史基线和 IC 都按 252 算过），所以只有每交易日
     明显多于 1 根时才按密度放缩。
     """
-    idx = df.index
-    if not isinstance(idx, pd.DatetimeIndex) or len(idx) < 2:
-        return float(np.sqrt(TRADING_DAYS))
-    nd = idx.normalize().nunique()
-    if nd < 2:
-        return float(np.sqrt(TRADING_DAYS))
-    bpd = len(idx) / float(nd)
-    if bpd <= 1.5:                       # 日线 / 更粗：维持原口径
-        return float(np.sqrt(TRADING_DAYS))
-    return float(np.sqrt(TRADING_DAYS * bpd))
+    from ttrade.bar_density import bars_per_day
+
+    return float(np.sqrt(TRADING_DAYS * bars_per_day(df)))
 
 
 def f_vol_20(df: pd.DataFrame) -> pd.Series:
@@ -1007,21 +1000,8 @@ def raw_frame(df: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
 
 
 def bars_per_day(idx) -> float:
-    """平均每个交易日几根 bar。日线 1、1h 约 5~9、5m 约 48~68（含夜盘）。
-
-    数「每个自然日落了多少根」而不是从相邻间隔反推：夜盘、半天交易日（春节前）、
-    停牌都会把间隔统计拉偏，而「这一天里有几根」是能直接数出来的。
-    """
-    try:
-        di = pd.DatetimeIndex(idx)
-    except (TypeError, ValueError):
-        return 1.0
-    if len(di) < 2:
-        return 1.0
-    nd = int(di.normalize().nunique())
-    if nd <= 0:
-        return 1.0
-    return len(di) / float(nd)
+    from ttrade.bar_density import bars_per_day as density
+    return density(idx)
 
 
 def win_bars(window) -> int:

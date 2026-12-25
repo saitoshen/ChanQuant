@@ -4288,7 +4288,7 @@ class PortfolioPage(QWidget):
                                             str(period or ""))
 
     def _merge_seg(self, base, live, title: str = "", key: str = "",
-                   period: str = "", prefix_cache=None):
+                   period: str = "", prefix_cache=None, cfg=None):
         """把实时段拼到本地历史上，再挂衍生列（和实盘引擎同函数同顺序）。
 
         顺序固定为（同 `strategy_runner._signal_frame` + `_with_aux`）：
@@ -4319,7 +4319,8 @@ class PortfolioPage(QWidget):
             return _aux_only(base)
         try:
             merged = frame_build.merge_for_signal(
-                base, live, sym, ex, _per, prefix_cache=prefix_cache)
+                base, live, sym, ex, _per, prefix_cache=prefix_cache,
+                cfg=cfg, check_gaps=hole_days)
         except Exception as exc:      # noqa: BLE001
             self._on_log(f"{title}：实时段拼不上（{type(exc).__name__}: {exc}），"
                          "回测只用本地历史")
@@ -5208,7 +5209,7 @@ class PortfolioPage(QWidget):
                 local = self._live_base
             df = self._merge_seg(local, live, cfg.title(), key=kk,
                                  period=period,
-                                 prefix_cache=self._view_cache().frame(kk, period))
+                                 prefix_cache=self._view_cache().frame(kk, period), cfg=cfg)
             if df is None or df.empty:
                 return
             # 图上不能把「中间缺了几天」画成连续走势：本地历史停在 11-10、实时段
@@ -5300,7 +5301,7 @@ class PortfolioPage(QWidget):
                     local = base[key]
                 merged = self._merge_seg(local, live, f"{cfg.title()} {key}",
                                          key=key, period=period,
-                                         prefix_cache=self._view_cache().frame(key, period))
+                                         prefix_cache=self._view_cache().frame(key, period), cfg=cfg)
                 if merged is None or merged.empty:
                     continue
                 base[key] = merged

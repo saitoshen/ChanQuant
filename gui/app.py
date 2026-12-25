@@ -4792,6 +4792,15 @@ class MainWindow(QMainWindow):
         years, start, end = self.cb_range.value()
         return {"range_years": years or None, "bt_start": start, "bt_end": end}
 
+    def _window_config(self):
+        """研究页的回测与实时合并共用当前区间、因子过滤和标准化单位。"""
+        from types import SimpleNamespace
+
+        active = self.family in (FAMILY_FACTOR, FAMILY_CROSS) or self._filter_active()
+        return SimpleNamespace(**self._range_ctx(), family=self.family,
+                               factor_mode="multi" if active else "",
+                               factor_cfg=self._factor_cfg() if active else None)
+
     def _sync_range(self, cfg):
         """把区间控件的当前值写进配置（回测和看图的唯一入口）。
 
@@ -4810,7 +4819,8 @@ class MainWindow(QMainWindow):
         if is_opt is None:
             is_opt = self.contract_pick.mode() == ContractPicker.MODE_OPTION
         label = f"{contract}（{'期权' if is_opt else '合约'}）"
-        df = replay.window_of(df, self._sync_range(self.cfg))
+        self._sync_range(self.cfg)
+        df = replay.window_of(df, self._window_config())
         self.cfg.bars_per_year = bars_per_year(df.index)
         self._apply_sizing(self.cfg)
         if self.market == "cn":
@@ -7118,7 +7128,8 @@ class MainWindow(QMainWindow):
         # 「回测区间」不只是显示窗口：策略和回测都只算这一段。5 分钟十年
         # 26 万根，因子评估 / 机器学习跑一遍要几十秒，而用户通常只想看最近两年。
         # 前面多留的预热段让均线一进入窗口就是暖的，图上会按区间裁掉。
-        df = replay.window_of(df, self._sync_range(self.cfg))
+        self._sync_range(self.cfg)
+        df = replay.window_of(df, self._window_config())
 
         # 年化口径必须跟着周期走：5 分钟一年约 1.2 万根，按 252 算会把波动
         # 低估一个数量级、夏普虚高一个数量级。
@@ -7216,7 +7227,7 @@ class MainWindow(QMainWindow):
 
     def _frames_for(self, keys: list[str], period: str) -> tuple[dict, list[str]]:
         """按一批品种键取行情，统一裁到「回测区间」。缺数据的单独记下来。"""
-        rng, start, end = self.cb_range.value()
+        window_cfg = self._window_config()
         frames: dict[str, pd.DataFrame] = {}
         missing: list[str] = []
         for key in keys:
@@ -7224,7 +7235,7 @@ class MainWindow(QMainWindow):
             if df is None or df.empty:
                 missing.append(self._key_label(key))
                 continue
-            frames[key] = replay.window(df, rng, start=start, end=end)
+            frames[key] = replay.window_of(df, window_cfg)
         return frames, missing
 
     def _backtest_job(self, key: str, df: pd.DataFrame,
@@ -7772,7 +7783,7 @@ class MainWindow(QMainWindow):
             ccfg.factor_mode, ccfg.factor_mode)
         # 调仓间隔按数据的实际密度说人话：「每 5 个交易日」比「每 240 根」好懂，
         # 但根数也一起给出来 —— 用户心里对「多少根」有个量
-        _bpd = fstrat.bars_per_day(panel.index)
+        _bpd = fstrat.panel_density(frames, ccfg.period, panel.index)
         label = (f"{mode_cn} · {fcn} · {len(frames)} 品种 · "
                  f"{ccfg.step_text(_bpd)}调仓")
         if ccfg.pool_keys:
@@ -8919,7 +8930,7 @@ class MainWindow(QMainWindow):
         if _sym_now and _ex_now:
             merged = frame_build.build_frame(
                 self._live_base, live_df, _sym_now, _ex_now, _period_now,
-                aux_dir=AUX_DIR,
+                aux_dir=AUX_DIR, cfg=self._window_config(), live_window=True,
                 prefix_cache=self._study_cache().frame(self._live_key, _period_now))
         else:
             merged = tqlive.merge_live(self._live_base, live_df)
@@ -8963,7 +8974,7 @@ class MainWindow(QMainWindow):
         `calc` 直接由「纯本地历史（`store.local`）+ 原始实时段（`live_tail`）」
         经 `frame_build.build_frame` 构造 —— 与实盘引擎 `_signal_frame` +
         `_with_aux` 同函数同顺序，还顺带避免状态叠加（P 12-04 尖峰 / 二次复权）。
-        显示仍是用户原来的窗口（`view.df` 索引 + 新 bar），算因子用全量历史。
+        显示仍是用户原来的窗口（`view.df` 索引 + 新 bar），计算保留同回测的预热段。
         """
         base = getattr(self.view, "df", None)
         if base is None or not len(base):
@@ -8985,6 +8996,7 @@ class MainWindow(QMainWindow):
                     and raw is not None and len(raw)):
                 calc = frame_build.build_frame(
                     local, raw, sym, ex, period, aux_dir=AUX_DIR,
+                    cfg=self._window_config(), live_window=True,
                     prefix_cache=self._study_cache().frame(key, period))
                 if self._live_aux_snap:
                     calc = live_data.overlay_snapshot(calc, self._live_aux_snap, period)
@@ -8992,6 +9004,7 @@ class MainWindow(QMainWindow):
             calc = merged
         # 纯行情帧（OHLCV + 衍生列，还没接旧结果列 / signal）：给下方
         # `_present_live_result()` 当 `raw`（换个 bar 的 IC / 买卖持有基准要用）
+        calc = replay.window_of(calc, self._window_config(), live=True)
         raw_all = calc
         # 把上一次回测的结果列（signal / factor_score / f_* / s_* / entry_*）
         # 接回历史段：`build_frame` 只产 OHLCV + 衍生列，历史 signal 按设计不
